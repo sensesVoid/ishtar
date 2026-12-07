@@ -6,6 +6,7 @@
 
 pub mod artifact_repository;
 pub mod audit_repository;
+pub mod memory_scope_repository;
 pub mod message_repository;
 pub mod migrate;
 pub mod project_repository;
@@ -15,6 +16,7 @@ pub mod tx;
 
 pub use artifact_repository::PgArtifactRepository;
 pub use audit_repository::PgAuditRepository;
+pub use memory_scope_repository::PgMemoryScopeRepository;
 pub use message_repository::PgMessageRepository;
 pub use migrate::{MIGRATOR, ensure_current, run};
 pub use project_repository::PgProjectRepository;

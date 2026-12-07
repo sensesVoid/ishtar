@@ -7,14 +7,15 @@ pub mod services;
 
 pub use ports::{
     ActionError, ArtifactCreator, ArtifactRepository, AuditRepository, BlobError, BlobRef,
-    BlobStore, CreateGatewaySession, CreatedArtifact, EventError, EventStore, ExtractedColumn,
-    ExtractedField, ExtractedForm, ExtractedTable, GatewayError, GatewayEvent, GatewayEventKind,
-    GatewayHealth, GatewayMessage, GatewayPrompt, GatewaySession, GatewaySkillRef, GenerativeUi,
-    InstructionEntry, MAX_BLOB_BYTES, MessageRepository, MirroredMessage, MirroredPart,
-    ModelGateway, ModelRef, ModelSummary, NewAuditRecord, NewEvent, OpenUiPartUpdate,
-    ProjectRepository, PromptReceipt, ProviderSummary, PutBlobRequest, Readiness, RepoError,
-    ResponseValidationError, SessionRepository, UiContext, ValidatedAction, ValidatedResponse,
-    openui_parse_status,
+    BlobStore, CreateGatewaySession, CreatedArtifact, DEFAULT_RECALL_BUDGET_TOKENS, EventError,
+    EventStore, ExtractedColumn, ExtractedField, ExtractedForm, ExtractedTable, GatewayError,
+    GatewayEvent, GatewayEventKind, GatewayHealth, GatewayMessage, GatewayPrompt, GatewaySession,
+    GatewaySkillRef, GenerativeUi, InstructionEntry, MAX_BLOB_BYTES, MAX_RECALL_BUDGET_TOKENS,
+    MemoryError, MemoryItem, MemoryPort, MemoryScope, MemoryScopeRepository, MessageRepository,
+    MirroredMessage, MirroredPart, ModelGateway, ModelRef, ModelSummary, NewAuditRecord, NewEvent,
+    OpenUiPartUpdate, ProjectRepository, PromptReceipt, ProviderSummary, PutBlobRequest, Readiness,
+    RecallPacket, RecallRequest, RepoError, ResponseValidationError, ScopeRef, SessionRepository,
+    SkillDetail, SkillSummary, UiContext, ValidatedAction, ValidatedResponse, openui_parse_status,
 };
 pub use services::{
     ACTION_RATE_WINDOW, ActionContext, ActionRateRegistry, ChatService, ChatServiceError,

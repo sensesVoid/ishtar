@@ -32,10 +32,10 @@ use tracing::warn;
 
 use crate::error::MemoryError;
 use crate::protocol::{
-    CorrectParams, CorrectResponse, EXPECTED_SCHEMA_VERSION, GetFactParams, GetFactResponse,
-    GetSkillParams, GetSkillResponse, HealthParams, HealthReport, ListSkillsParams,
-    ListSkillsResponse, OkResponse, PROTOCOL_VERSION, RecallParams, RecallResponse, RememberParams,
-    RememberResponse, ReverseParams, SearchParams, SearchResponse,
+    CorrectParams, CorrectResponse, EXPECTED_SCHEMA_VERSION, EnsureDbParams, EnsureDbResponse,
+    GetFactParams, GetFactResponse, GetSkillParams, GetSkillResponse, HealthParams, HealthReport,
+    ListSkillsParams, ListSkillsResponse, OkResponse, PROTOCOL_VERSION, RecallParams,
+    RecallResponse, RememberParams, RememberResponse, ReverseParams, SearchParams, SearchResponse,
 };
 
 /// Supervisor configuration. Production values come from [`SidecarConfig::from_env`]
@@ -359,6 +359,15 @@ impl Sidecar {
     pub async fn health(&self, db_paths: &[PathBuf]) -> Result<HealthReport, MemoryError> {
         self.call_typed("health", &HealthParams::from_paths(db_paths), None)
             .await
+    }
+
+    /// `ensure_db` RPC: create/open one scope database (schema v1) under
+    /// the request deadline. Idempotent; safe to race across callers.
+    pub async fn ensure_db(
+        &self,
+        params: &EnsureDbParams,
+    ) -> Result<EnsureDbResponse, MemoryError> {
+        self.call_typed("ensure_db", params, None).await
     }
 
     /// `recall` RPC under the recall deadline (`MEM_GODS_RECALL_TIMEOUT_MS`).
