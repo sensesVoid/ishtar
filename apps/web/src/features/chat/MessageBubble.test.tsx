@@ -161,4 +161,39 @@ describe("MessageBubble markdown", () => {
     expect(onRetry).toHaveBeenCalledTimes(1);
     expect(onRetry.mock.calls[0][0].id).toBe(MESSAGE_ID);
   });
+
+  it("renders a persisted structured error part with its stable code (COR-07)", () => {
+    const onRetry = vi.fn();
+    render(
+      <MessageBubble
+        message={makeMessage({
+          status: "failed",
+          parts: [
+            {
+              id: "0192f0c0-0000-7000-8000-0000000000c6",
+              message_id: MESSAGE_ID,
+              ordinal: 0,
+              part_type: "error",
+              content: {
+                error: "model gateway rate limited: slow down",
+                code: "rate_limited",
+                message: "model gateway rate limited: slow down",
+                retry_after: "7",
+                reason: "failed",
+                status: "failed",
+              },
+              created_at: "2026-12-07T10:00:00Z",
+            },
+          ],
+        })}
+        onRetry={onRetry}
+      />,
+    );
+
+    const part = screen.getByTestId("error-part");
+    expect(part).toBeVisible();
+    expect(part).toHaveTextContent(/rate-limiting/);
+    expect(part).toHaveTextContent(/Try again in 7 seconds/);
+    expect(part).toHaveTextContent("rate_limited");
+  });
 });

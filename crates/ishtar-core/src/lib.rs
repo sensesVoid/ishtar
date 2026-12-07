@@ -14,7 +14,8 @@ pub use ports::{
     RepoError, SessionRepository,
 };
 pub use services::{
-    ChatService, ChatServiceError, CreateSession, ProjectService, ProjectServiceError,
-    PromptOutcome, PromptRequest, SessionService, SessionServiceError, UpdateProject,
-    UpdateSession, cleared_project_context_entries, project_context_entries,
+    ChatService, ChatServiceError, CreateSession, InFlightRegistry, ProjectService,
+    ProjectServiceError, PromptOutcome, PromptRequest, SessionService, SessionServiceError,
+    UpdateProject, UpdateSession, cleared_project_context_entries, new_in_flight_registry,
+    project_context_entries,
 };

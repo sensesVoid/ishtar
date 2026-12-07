@@ -5,13 +5,14 @@ import { toast } from "sonner";
 
 import { useEventStreamContext } from "@/app/event-stream";
 import { Badge } from "@/components/ui/badge";
-import { Button } from "@/components/ui/button";
 import { ApiError } from "@/lib/api";
+import { describeApiError } from "@/lib/errors";
 
 import { listProjects } from "@/features/projects/api";
 import { uploadArtifact } from "@/features/artifacts/api";
 import { getSession, listModelCatalogue, listSessions } from "@/features/chat/api";
 import { Composer } from "@/features/chat/Composer";
+import { ErrorBanner } from "@/features/chat/ErrorBanner";
 import { ModelPicker } from "@/features/chat/ModelPicker";
 import { SessionList } from "@/features/chat/SessionList";
 import { Transcript } from "@/features/chat/Transcript";
@@ -59,7 +60,9 @@ export function ChatPage() {
   const { status: streamStatus } = useEventStreamContext();
 
   const [selectedModel, setSelectedModel] = useState<ModelRef | null>(null);
-  const [sendError, setSendError] = useState<string | null>(null);
+  // The raw thrown error, so ErrorBanner can map its stable COR-07 code
+  // (incl. Retry-After) to actionable copy instead of a bare string.
+  const [sendError, setSendError] = useState<unknown>(null);
   const [lastFailedSend, setLastFailedSend] = useState<{
     text: string;
     model?: ModelRef;
@@ -128,10 +131,10 @@ export function ChatPage() {
       await chat.send(text, model);
       setLastFailedSend(null);
     } catch (error) {
-      // Provider/gateway failures (e.g. 502) surface inline above the
-      // composer with a retry that re-sends the same text (COR-04; the
-      // stable error-code mapping lands in COR-07).
-      setSendError(errorMessage(error, "Could not send the message."));
+      // Provider/gateway failures surface inline above the composer via
+      // ErrorBanner: the stable COR-07 code maps to actionable copy with
+      // a retry that re-sends the same text.
+      setSendError(error);
       setLastFailedSend({ text, model });
     }
   }
@@ -147,7 +150,7 @@ export function ChatPage() {
     try {
       await chat.retry(message);
     } catch (error) {
-      toast.error(errorMessage(error, "Could not retry this turn."));
+      toast.error(describeApiError(error, "Could not retry this turn.").message);
     }
   }
 
@@ -155,7 +158,7 @@ export function ChatPage() {
     try {
       await chat.stop();
     } catch (error) {
-      toast.error(errorMessage(error, "Could not stop the response."));
+      toast.error(describeApiError(error, "Could not stop the response.").message);
     }
   }
 
@@ -246,26 +249,13 @@ export function ChatPage() {
         </div>
 
         {sendError ? (
-          <div
-            className="mx-4 mb-2 flex items-center gap-3 rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-sm"
-            role="alert"
-            data-testid="prompt-error"
-          >
-            <p className="min-w-0 flex-1 text-destructive">
-              {sendError} The gateway did not accept this message.
-            </p>
-            {lastFailedSend ? (
-              <Button
-                type="button"
-                size="sm"
-                variant="outline"
-                disabled={chat.isSending}
-                onClick={() => void handleRetrySend()}
-                aria-label="Retry send"
-              >
-                Retry
-              </Button>
-            ) : null}
+          <div className="mx-4 mb-2">
+            <ErrorBanner
+              error={sendError}
+              testId="prompt-error"
+              retryPending={chat.isSending}
+              onRetry={lastFailedSend ? () => void handleRetrySend() : undefined}
+            />
           </div>
         ) : null}
 
@@ -288,18 +278,15 @@ export function ChatPage() {
           <div>
             <h2 className="pb-1.5 text-sm font-semibold">Model</h2>
             {catalogue.isError ? (
-              <div role="alert" className="space-y-2">
-                <p className="text-sm text-destructive">
+              <div className="space-y-2">
+                <ErrorBanner
+                  error={catalogue.error}
+                  testId="catalogue-error"
+                  onRetry={() => void catalogue.refetch()}
+                />
+                <p className="text-sm text-muted-foreground">
                   Model catalogue unavailable from the gateway.
                 </p>
-                <Button
-                  type="button"
-                  size="sm"
-                  variant="outline"
-                  onClick={() => void catalogue.refetch()}
-                >
-                  Retry loading models
-                </Button>
               </div>
             ) : (
               <ModelPicker

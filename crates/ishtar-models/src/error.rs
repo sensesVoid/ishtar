@@ -23,6 +23,16 @@ pub(crate) fn snippet(body: &str) -> String {
 
 /// Map an HTTP status (with its body text) to a `GatewayError`.
 pub(crate) fn map_status_error(status: StatusCode, body: &str) -> GatewayError {
+    map_status_error_with_retry_after(status, body, None)
+}
+
+/// Map an HTTP status to a `GatewayError`, carrying the upstream
+/// `Retry-After` header value for rate-limit responses (COR-07).
+pub(crate) fn map_status_error_with_retry_after(
+    status: StatusCode,
+    body: &str,
+    retry_after: Option<&str>,
+) -> GatewayError {
     let code = status.as_u16();
     let text = snippet(body);
     match code {
@@ -37,15 +47,35 @@ pub(crate) fn map_status_error(status: StatusCode, body: &str) -> GatewayError {
         } else {
             text
         }),
+        429 => GatewayError::RateLimited {
+            retry_after: retry_after
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(ToOwned::to_owned),
+            message: if text.is_empty() {
+                "rate limited".to_owned()
+            } else {
+                text
+            },
+        },
         _ => GatewayError::Upstream(code, text),
     }
 }
 
 /// Map a transport failure (connect refused, DNS, timeout, reset, …). The
 /// reqwest error's `Display` names the URL and cause but never headers or
-/// bodies, so it is safe to surface to operators.
+/// bodies, so it is safe to surface to operators. Timeouts get their own
+/// variant so the API can answer 504 `gateway_timeout` (COR-07) instead
+/// of the generic provider-unavailable code.
 pub(crate) fn map_transport_error(error: reqwest::Error) -> GatewayError {
-    GatewayError::Unavailable(error.to_string())
+    // Connect failures (refused, DNS, connect timeout — e.g. OpenCode
+    // stopped) stay `Unavailable`; only a stall after connecting is a
+    // gateway timeout.
+    if error.is_timeout() && !error.is_connect() {
+        GatewayError::Timeout(error.to_string())
+    } else {
+        GatewayError::Unavailable(error.to_string())
+    }
 }
 
 #[cfg(test)]
@@ -79,6 +109,35 @@ mod tests {
             other => panic!("expected Upstream(502, _), got {other}"),
         }
         assert!(text_of(&map_status_error(StatusCode::INTERNAL_SERVER_ERROR, "x")).contains("500"));
+    }
+
+    #[test]
+    fn maps_429_with_retry_after() {
+        match map_status_error_with_retry_after(
+            StatusCode::TOO_MANY_REQUESTS,
+            "slow down",
+            Some("7"),
+        ) {
+            GatewayError::RateLimited {
+                retry_after,
+                message,
+            } => {
+                assert_eq!(retry_after.as_deref(), Some("7"));
+                assert_eq!(message, "slow down");
+            }
+            other => panic!("expected RateLimited, got {other}"),
+        }
+        // No (or blank) header: still rate-limited, without a retry hint.
+        match map_status_error(StatusCode::TOO_MANY_REQUESTS, "") {
+            GatewayError::RateLimited {
+                retry_after,
+                message,
+            } => {
+                assert_eq!(retry_after, None);
+                assert_eq!(message, "rate limited");
+            }
+            other => panic!("expected RateLimited, got {other}"),
+        }
     }
 
     #[test]

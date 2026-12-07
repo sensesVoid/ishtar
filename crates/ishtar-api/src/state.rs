@@ -17,7 +17,9 @@ use ishtar_core::config::Settings;
 use ishtar_core::ports::{
     EventStore, MessageRepository, ModelGateway, ProjectRepository, SessionRepository,
 };
-use ishtar_core::services::{ChatService, ProjectService, SessionService};
+use ishtar_core::services::{
+    ChatService, InFlightRegistry, ProjectService, SessionService, new_in_flight_registry,
+};
 use ishtar_events::EventBus;
 
 pub use ishtar_core::ports::Readiness;
@@ -51,6 +53,10 @@ pub struct AppState {
     events: Arc<dyn EventStore>,
     bus: EventBus,
     sse_heartbeat: Duration,
+    /// COR-07 busy-guard registry shared by every per-request
+    /// `ChatService` (the service itself is cheap and rebuilt per
+    /// handler, so the one-in-flight state must live here).
+    chat_in_flight: InFlightRegistry,
 }
 
 impl AppState {
@@ -79,6 +85,7 @@ impl AppState {
             events,
             bus,
             sse_heartbeat: DEFAULT_SSE_HEARTBEAT,
+            chat_in_flight: new_in_flight_registry(),
         }
     }
 
@@ -105,10 +112,11 @@ impl AppState {
 
     /// The chat streaming use case, assembled from the ports in state.
     pub fn chat_service(&self) -> ChatService {
-        ChatService::new(
+        ChatService::with_in_flight_registry(
             Arc::clone(&self.sessions),
             Arc::clone(&self.messages),
             Arc::clone(&self.gateway),
+            Arc::clone(&self.chat_in_flight),
         )
     }
 

@@ -18,14 +18,47 @@ export class ApiError extends Error {
   readonly status: number;
   readonly code: string;
   readonly details: unknown;
+  /**
+   * The upstream `Retry-After` value for rate-limited responses (COR-07),
+   * taken from the response header or the error `details`, when supplied.
+   */
+  readonly retryAfter: string | null;
 
-  constructor(status: number, code: string, message: string, details: unknown) {
+  constructor(
+    status: number,
+    code: string,
+    message: string,
+    details: unknown,
+    retryAfter: string | null = null,
+  ) {
     super(message);
     this.name = "ApiError";
     this.status = status;
     this.code = code;
     this.details = details;
+    this.retryAfter = retryAfter ?? retryAfterFromDetails(details);
   }
+}
+
+/** Read a `retry_after` string/number out of an error `details` payload. */
+function retryAfterFromDetails(details: unknown): string | null {
+  if (details == null || typeof details !== "object" || Array.isArray(details)) {
+    return null;
+  }
+  const value = (details as Record<string, unknown>).retry_after;
+  if (typeof value === "string" && value.trim() !== "") {
+    return value;
+  }
+  if (typeof value === "number" && Number.isFinite(value)) {
+    return String(value);
+  }
+  return null;
+}
+
+/** The `Retry-After` header of a response, when present and non-empty. */
+function retryAfterFromResponse(response: Response): string | null {
+  const value = response.headers.get("retry-after")?.trim();
+  return value ? value : null;
 }
 
 interface ErrorBody {
@@ -79,6 +112,7 @@ export async function apiFetch<T>(
       body?.code ?? "error",
       body?.message ?? `Request failed with status ${response.status}`,
       body?.details ?? {},
+      retryAfterFromResponse(response),
     );
   }
 
@@ -136,5 +170,6 @@ export async function apiFetchEmpty(
     body?.code ?? "error",
     body?.message ?? `Request failed with status ${response.status}`,
     body?.details ?? {},
+    retryAfterFromResponse(response),
   );
 }

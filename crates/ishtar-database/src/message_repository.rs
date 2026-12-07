@@ -794,6 +794,15 @@ impl MessageRepository for PgMessageRepository {
         message_id: Uuid,
         error: Option<String>,
     ) -> Result<bool, RepoError> {
+        self.mark_terminal(message_id, MessageStatus::Failed, error.map(Value::String))
+            .await
+    }
+
+    async fn mark_failed_with_details(
+        &self,
+        message_id: Uuid,
+        error: Option<Value>,
+    ) -> Result<bool, RepoError> {
         self.mark_terminal(message_id, MessageStatus::Failed, error)
             .await
     }
@@ -972,7 +981,7 @@ impl PgMessageRepository {
         &self,
         message_id: Uuid,
         target: MessageStatus,
-        error: Option<String>,
+        error: Option<Value>,
     ) -> Result<bool, RepoError> {
         let mut tx = self.pool.begin().await.map_err(db_err)?;
         let row = sqlx::query_as::<_, MessageRow>(&format!(
@@ -1010,7 +1019,7 @@ impl PgMessageRepository {
             .bind(Uuid::now_v7())
             .bind(message_id)
             .bind(next_ordinal(&parts))
-            .bind(json!({"error": error, "reason": "failed", "status": "failed"}))
+            .bind(error_part_content(error))
             .execute(&mut *tx)
             .await
             .map_err(db_err)?;
@@ -1021,7 +1030,7 @@ impl PgMessageRepository {
             .map_err(db_err)?;
 
         let (reason, error_value) = match target {
-            MessageStatus::Failed => ("failed", error.as_ref().map(|e| Value::String(e.clone()))),
+            MessageStatus::Failed => ("failed", error.clone()),
             _ => ("interrupted", None),
         };
         let event = event_row(
@@ -1033,6 +1042,28 @@ impl PgMessageRepository {
         tx.commit().await.map_err(db_err)?;
         self.publish(&event, &appended);
         Ok(true)
+    }
+}
+
+/// Build the persisted `error` part content for a failed message. A plain
+/// string keeps the legacy `{error, reason, status}` shape; a structured
+/// object (COR-07 gateway details) is stored with those fields plus an
+/// `error` mirror of its message, so a reload shows what happened.
+fn error_part_content(error: &Value) -> Value {
+    match error {
+        Value::String(text) => json!({"error": text, "reason": "failed", "status": "failed"}),
+        Value::Object(map) => {
+            let mut object = map.clone();
+            if !object.contains_key("error")
+                && let Some(message) = object.get("message").and_then(Value::as_str)
+            {
+                object.insert("error".to_owned(), json!(message));
+            }
+            object.insert("reason".to_owned(), json!("failed"));
+            object.insert("status".to_owned(), json!("failed"));
+            Value::Object(object)
+        }
+        other => json!({"error": other, "reason": "failed", "status": "failed"}),
     }
 }
 

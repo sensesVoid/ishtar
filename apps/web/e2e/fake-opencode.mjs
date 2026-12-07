@@ -57,11 +57,12 @@ function now() {
   return clock;
 }
 
-function sendJson(res, status, body) {
+function sendJson(res, status, body, extraHeaders = {}) {
   const payload = JSON.stringify(body);
   res.writeHead(status, {
     "content-type": "application/json",
     "content-length": Buffer.byteLength(payload),
+    ...extraHeaders,
   });
   res.end(payload);
 }
@@ -187,6 +188,31 @@ const server = createServer(async (req, res) => {
     return;
   }
 
+  // COR-05 project-context entries (PUT …/instructions/entries/{key}),
+  // plus a fake-only debug read so the Phase 1 gate demo can prove the
+  // entries landed on the OpenCode session.
+  const instructionsMatch = path.match(
+    /^\/api\/experimental\/session\/([^/]+)\/instructions\/entries\/([^/]+)$/,
+  );
+  if (req.method === "PUT" && instructionsMatch) {
+    const body = await readBody(req);
+    const session = sessions.get(decodeURIComponent(instructionsMatch[1]));
+    if (!session) {
+      return sendJson(res, 404, { error: "session not found" });
+    }
+    session.instructions[decodeURIComponent(instructionsMatch[2])] = body.value ?? "";
+    res.writeHead(204);
+    return res.end();
+  }
+  const debugMatch = path.match(/^\/debug\/sessions\/([^/]+)\/instructions$/);
+  if (req.method === "GET" && debugMatch) {
+    const session = sessions.get(decodeURIComponent(debugMatch[1]));
+    if (!session) {
+      return sendJson(res, 404, { error: "session not found" });
+    }
+    return sendJson(res, 200, { data: session.instructions });
+  }
+
   const sessionMatch = path.match(/^\/api\/session\/([^/]+)(\/.*)?$/);
   if (sessionMatch) {
     const sessionId = decodeURIComponent(sessionMatch[1]);
@@ -209,6 +235,14 @@ const server = createServer(async (req, res) => {
       const body = await readBody(req);
       session.promptCount += 1;
       const text = String(body.text ?? "");
+      // COR-07 failure triggers: deterministic upstream failures the UI
+      // must map onto stable codes (429 + Retry-After, 503 unavailable).
+      if (text.includes("rate-limit-trigger")) {
+        return sendJson(res, 429, { error: "slow down" }, { "retry-after": "7" });
+      }
+      if (text.includes("provider-unavailable-trigger")) {
+        return sendJson(res, 503, { error: "provider down" });
+      }
       session.messages.push({
         id: String(body.id ?? `msg_user_${session.promptCount}`),
         type: "user",
@@ -253,6 +287,7 @@ const server = createServer(async (req, res) => {
       promptCount: 0,
       activeTurn: null,
       sawInterrupt: false,
+      instructions: {},
     });
     return sendJson(res, 200, {
       data: { id, title: body.title ?? null, model: body.model ?? null },

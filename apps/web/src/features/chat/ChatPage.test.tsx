@@ -35,6 +35,8 @@ interface FakeChat {
   interrupts: string[];
   retries: string[];
   failNextPrompt: boolean;
+  /** One-shot structured COR-07 failure for the next prompt. */
+  nextPromptError: { status: number; code: string; message: string; retryAfter?: string } | null;
   turn: number;
 }
 
@@ -93,6 +95,7 @@ function installFake(): FakeChat {
     interrupts: [],
     retries: [],
     failNextPrompt: false,
+    nextPromptError: null,
     turn: 0,
   };
 
@@ -125,6 +128,24 @@ function installFake(): FakeChat {
     http.post(`/api/v1/sessions/${SESSION_ID}/messages`, async ({ request }) => {
       const body = (await request.json()) as Record<string, unknown>;
       fake.prompts.push(body);
+      if (fake.nextPromptError) {
+        const failure = fake.nextPromptError;
+        fake.nextPromptError = null;
+        return HttpResponse.json(
+          {
+            error: {
+              code: failure.code,
+              message: failure.message,
+              details: failure.retryAfter ? { retry_after: failure.retryAfter } : {},
+              request_id: "req-cor07",
+            },
+          },
+          {
+            status: failure.status,
+            headers: failure.retryAfter ? { "Retry-After": failure.retryAfter } : undefined,
+          },
+        );
+      }
       if (fake.failNextPrompt) {
         fake.failNextPrompt = false;
         return HttpResponse.json(
@@ -423,6 +444,54 @@ describe("ChatPage", () => {
     expect(await screen.findByText("hello gateway")).toBeVisible();
     await waitFor(() => expect(screen.queryByTestId("prompt-error")).toBeNull());
     expect(fake.prompts).toHaveLength(2);
+  });
+
+  it("shows provider_unavailable with actionable copy and recovers on retry (COR-07)", async () => {
+    const user = userEvent.setup();
+    const fake = installFake();
+    fake.nextPromptError = {
+      status: 503,
+      code: "provider_unavailable",
+      message: "model gateway unavailable: connection refused",
+    };
+    renderChat();
+
+    const box = await composer();
+    await user.click(box);
+    await user.type(box, "hello gateway");
+    await user.click(screen.getByRole("button", { name: /send message/i }));
+
+    const alert = await screen.findByTestId("prompt-error");
+    expect(alert).toBeVisible();
+    expect(alert).toHaveTextContent("provider_unavailable");
+    expect(alert).toHaveTextContent(/OpenCode is running/);
+
+    await user.click(screen.getByRole("button", { name: /retry send/i }));
+    expect(await screen.findByText("hello gateway")).toBeVisible();
+    await waitFor(() => expect(screen.queryByTestId("prompt-error")).toBeNull());
+    expect(fake.prompts).toHaveLength(2);
+  });
+
+  it("shows rate_limited with the Retry-After hint (COR-07)", async () => {
+    const user = userEvent.setup();
+    const fake = installFake();
+    fake.nextPromptError = {
+      status: 429,
+      code: "rate_limited",
+      message: "model gateway rate limited: slow down",
+      retryAfter: "7",
+    };
+    renderChat();
+
+    const box = await composer();
+    await user.click(box);
+    await user.type(box, "hello again");
+    await user.click(screen.getByRole("button", { name: /send message/i }));
+
+    const alert = await screen.findByTestId("prompt-error");
+    expect(alert).toBeVisible();
+    expect(alert).toHaveTextContent("rate_limited");
+    expect(alert).toHaveTextContent(/Try again in 7 seconds/);
   });
 
   it("surfaces project context not applied in the inspector (COR-05)", async () => {

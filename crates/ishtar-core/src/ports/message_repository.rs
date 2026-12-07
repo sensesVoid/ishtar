@@ -156,6 +156,27 @@ pub trait MessageRepository: Send + Sync {
     async fn mark_failed(&self, message_id: Uuid, error: Option<String>)
     -> Result<bool, RepoError>;
 
+    /// Like [`Self::mark_failed`], but the error payload is structured JSON
+    /// (COR-07: `{code, message, retry_after?}`). The default
+    /// implementation reduces the value to its message string and
+    /// delegates, so existing implementations keep working; the Postgres
+    /// implementation stores the structured value on the error part.
+    async fn mark_failed_with_details(
+        &self,
+        message_id: Uuid,
+        error: Option<Value>,
+    ) -> Result<bool, RepoError> {
+        let message = error.as_ref().and_then(|value| {
+            value
+                .get("message")
+                .and_then(Value::as_str)
+                .or_else(|| value.get("error").and_then(Value::as_str))
+                .or_else(|| value.as_str())
+                .map(ToOwned::to_owned)
+        });
+        self.mark_failed(message_id, message).await
+    }
+
     /// Move a `pending`/`streaming` message to `interrupted` and append
     /// `message.failed` with `reason: "interrupted"`. Returns whether the
     /// transition happened.

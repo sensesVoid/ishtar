@@ -145,6 +145,45 @@ async fn maps_auth_not_found_and_conflict_errors() {
 }
 
 #[tokio::test]
+async fn maps_upstream_429_with_retry_after_to_rate_limited() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/session/ses_test/prompt"))
+        .respond_with(
+            ResponseTemplate::new(429)
+                .insert_header("retry-after", "7")
+                .set_body_string("slow down"),
+        )
+        .mount(&server)
+        .await;
+
+    let key = Uuid::from_u128(0x0192_0000_0000_7000_8000_0000_0000_0003);
+    match gateway(&server)
+        .prompt(
+            "ses_test",
+            GatewayPrompt {
+                text: "hello".to_owned(),
+                model: None,
+                agent: None,
+                skills: Vec::new(),
+                files: Vec::new(),
+                idempotency_key: key,
+            },
+        )
+        .await
+    {
+        Err(GatewayError::RateLimited {
+            retry_after,
+            message,
+        }) => {
+            assert_eq!(retry_after.as_deref(), Some("7"));
+            assert_eq!(message, "slow down");
+        }
+        other => panic!("expected RateLimited with Retry-After, got {other:?}"),
+    }
+}
+
+#[tokio::test]
 async fn prompt_sends_idempotency_id_and_text() {
     let server = MockServer::start().await;
     Mock::given(method("POST"))
@@ -417,10 +456,18 @@ async fn unreachable_server_maps_to_unavailable() {
         timeout: Duration::from_secs(2),
     };
     let gateway = OpenCodeGateway::with_event_stream(config, false).unwrap();
-    assert!(matches!(
-        gateway.list_models().await,
-        Err(GatewayError::Unavailable(_))
-    ));
+    // Unreachable within the client timeout: reqwest reports this as a
+    // timeout on some platforms (the connect never answers) and as a
+    // connect failure on others — both are transport failures, never a
+    // successful response.
+    let result = gateway.list_models().await;
+    assert!(
+        matches!(
+            result,
+            Err(GatewayError::Unavailable(_) | GatewayError::Timeout(_))
+        ),
+        "expected a transport failure, got {result:?}"
+    );
 }
 
 /// Live smoke test against a standalone OpenCode server. Ignored by

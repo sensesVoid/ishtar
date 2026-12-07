@@ -5,7 +5,10 @@ pub mod chat_service;
 pub mod project_service;
 pub mod session_service;
 
-pub use chat_service::{ChatService, ChatServiceError, PromptOutcome, PromptRequest};
+pub use chat_service::{
+    ChatService, ChatServiceError, InFlightRegistry, PromptOutcome, PromptRequest,
+    new_in_flight_registry,
+};
 pub use project_service::{
     ProjectService, ProjectServiceError, UpdateProject, cleared_project_context_entries,
     project_context_entries,
