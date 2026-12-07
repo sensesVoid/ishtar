@@ -705,6 +705,20 @@ async fn retrievals_route_filters_by_session_and_task(pool: PgPool) {
 
     let other_session = Uuid::parse_str(&create_session(&app).await).unwrap();
     let task_id = Uuid::now_v7();
+    // AGT-04: memory_retrievals.task_id FK references tasks(id); insert
+    // a real task for this provenance row.
+    let agent_id = Uuid::now_v7();
+    sqlx::query("INSERT INTO agents (id, name, instructions) VALUES ($1, 'Recall', 'Do.')")
+        .bind(agent_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO tasks (id, agent_id, objective) VALUES ($1, $2, 'recall task')")
+        .bind(task_id)
+        .bind(agent_id)
+        .execute(&pool)
+        .await
+        .unwrap();
     sqlx::query(
         "INSERT INTO memory_retrievals (id, session_id, task_id, scope, query, items, tokens, degraded) \
          VALUES ($1, $2, $3, 'global', 'task query', '[]', 3, true)",

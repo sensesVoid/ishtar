@@ -214,7 +214,7 @@ impl crate::runner::ExecutionEventSink for EventStoreEventSink {
                 r#type: event.aggregate_type,
                 id: event.aggregate_id,
             },
-            event.data,
+            scrub_execution_token(event.data),
         );
         if let Err(error) = self.events.append(draft).await {
             tracing::warn!(error = %error, "failed to persist execution event");
@@ -332,12 +332,33 @@ pub fn payload_tool_input(payload: &Value) -> Option<Value> {
     ["input", "args", "arguments"]
         .iter()
         .find_map(|key| payload.get(*key).cloned())
+        .map(scrub_execution_token)
 }
 
 pub fn payload_tool_output(payload: &Value) -> Option<Value> {
     ["content", "output", "result"]
         .iter()
         .find_map(|key| payload.get(*key).cloned())
+        .map(scrub_execution_token)
+}
+
+/// Never persist the per-execution MCP token (or any other injected
+/// execution-token key); recursively scrub. Prompt text, transcripts,
+/// and tool payloads are otherwise preserved as emitted.
+pub fn scrub_execution_token(value: Value) -> Value {
+    match value {
+        Value::Object(mut map) => {
+            map.remove("_execution_token");
+            map.remove("execution_token");
+            for (_key, entry) in map.iter_mut() {
+                let taken = std::mem::take(entry);
+                *entry = scrub_execution_token(taken);
+            }
+            Value::Object(map)
+        }
+        Value::Array(items) => Value::Array(items.into_iter().map(scrub_execution_token).collect()),
+        other => other,
+    }
 }
 
 pub fn payload_usage(payload: &Value) -> Value {

@@ -1,18 +1,14 @@
-//! ISHTAR worker composition root (AGT-03): the first real execution
-//! wiring — Postgres, the OpenCode gateway, the Mem_Gods memory port,
-//! the tool registry, and [`ishtar_orchestrator::run_task`] over
-//! injected ports.
-//!
-//! Task claiming is intentionally **not** wired yet: the `tasks` table
-//! and task repository land in AGT-04 (Phase 4), and event/tool-call/
-//! approval persistence sinks are AGT-04/AGT-05 seams. Until then the
-//! worker assembles the full runner (so a missing dependency fails at
-//! startup, not mid-execution), logs the pending prerequisite, and
-//! parks until shutdown. `run_task` itself is exercised end-to-end by
-//! the orchestrator test suite against a fake gateway.
+//! ISHTAR worker composition root (AGT-04): Postgres, OpenCode
+//! gateway, Mem_Gods memory, tool registry, persistent task claiming
+//! (`CREATED` + `READY` retry; `FOR UPDATE SKIP LOCKED`; one execution
+//! per claim; `ISHTAR_WORKER_CONCURRENCY`, default 1), execution +
+//! tool-call persistence, event log, cancellation watching, retry,
+//! and worker-restart recovery. Approvals remain AGT-05; no scheduler.
+
+mod runtime;
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::sync::atomic::AtomicBool;
 
 use anyhow::Context;
 use ishtar_agents::MemorySkillResolver;
@@ -20,25 +16,27 @@ use ishtar_api::init_tracing;
 use ishtar_artifacts::{ArtifactService, FsBlobStore};
 use ishtar_core::config::{Environment, Settings};
 use ishtar_core::ports::{
-    ApprovedMemoryWriter, ArtifactCreator, EventStore, MemoryPort, MemoryRetrievalRepository,
-    MemoryWritePort, ModelGateway, ProjectRepository, SkillRepository,
+    ApprovedMemoryWriter, ArtifactCreator, MemoryPort, MemoryWritePort, ModelGateway,
+    ProjectRepository, SkillRepository,
 };
 use ishtar_core::services::MemoryAdminService;
 use ishtar_database::{
-    PgAgentRepository, PgArtifactRepository, PgMemoryAdminRepository, PgMemoryRetrievalRepository,
-    PgMemoryScopeRepository, PgProjectRepository, PgToolRepository, migrate,
+    PgArtifactRepository, PgMemoryAdminRepository, PgMemoryRetrievalRepository,
+    PgMemoryScopeRepository, PgProjectRepository, PgTaskStatusPort, PgToolRepository, migrate,
 };
 use ishtar_events::{EventBus, PgEventStore};
 use ishtar_memory::{
     MemGodsMemoryAdapter, MemGodsMemoryAdmin, MemoryRouter, Sidecar, SidecarConfig,
 };
 use ishtar_models::{OpenCodeGateway, OpenCodeGatewayConfig};
-use ishtar_orchestrator::{EventStoreEventSink, NoopSinks, RunnerDeps};
 use ishtar_tools::{
-    AuditedMemoryRemember, ReqwestWebFetcher, ToolDeps, UnavailableTaskStatusPort,
-    UnavailableWebSearchProvider, build_registry, sync_registry,
+    AuditedMemoryRemember, ReqwestWebFetcher, ToolDeps, UnavailableWebSearchProvider,
+    build_registry, sync_registry,
 };
 use sqlx::postgres::PgPoolOptions;
+
+#[cfg(test)]
+mod runtime_tests;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -139,7 +137,7 @@ async fn main() -> anyhow::Result<()> {
             web_fetcher: Arc::new(ReqwestWebFetcher::new().map_err(|error| {
                 anyhow::anyhow!("failed to create the web fetch client: {error}")
             })?),
-            task_status: Arc::new(UnavailableTaskStatusPort),
+            task_status: Arc::new(PgTaskStatusPort::new(pool.clone())),
             data_dir: settings.data_dir.clone(),
             shell_enabled: false,
         };
@@ -151,13 +149,9 @@ async fn main() -> anyhow::Result<()> {
         .context("failed to project the tool registry into Postgres")?;
     tracing::info!(tools = synced.len(), "registered built-in tools");
 
-    // The AGT-03 runner, fully assembled. Task transitions, tool-call
-    // persistence, and approval records stay no-op until AGT-04
-    // (tasks/executions/tool_calls tables) and AGT-05 (approvals)
-    // land; events already persist durably through EventStore.
-    let memory_retrievals: Option<Arc<dyn MemoryRetrievalRepository>> =
+    // AGT-04: persistent claiming + execution pipeline.
+    let memory_retrievals: Option<Arc<dyn ishtar_core::ports::MemoryRetrievalRepository>> =
         Some(Arc::new(PgMemoryRetrievalRepository::new(pool.clone())));
-    let _agent_repository = Arc::new(PgAgentRepository::new(pool.clone(), bus.clone()));
     let signer = ishtar_mcp::TokenSigner::from_env_or(
         std::env::var("ISHTAR_MCP_TOKEN_KEY").ok().as_deref(),
         &settings.auth_token,
@@ -165,35 +159,34 @@ async fn main() -> anyhow::Result<()> {
     if signer.is_none() {
         tracing::warn!("no MCP token key configured; executions will carry no tool token");
     }
-    let events_dyn: Arc<dyn EventStore> = events.clone();
-    let _runner = RunnerDeps {
+
+    let shared = runtime::WorkerShared {
+        pool: pool.clone(),
+        bus: bus.clone(),
+        events,
         gateway: gateway.clone(),
         skills: skill_resolver.clone(),
         memory: memory_sidecar
             .as_ref()
             .map(|(_, _, memory, _)| memory.clone()),
         retrievals: memory_retrievals,
-        transitions: Arc::new(NoopSinks),
-        events: Arc::new(EventStoreEventSink::new(events_dyn)),
-        tool_calls: Arc::new(NoopSinks),
-        approvals: Arc::new(NoopSinks),
         signer,
+        projects: projects.clone(),
+        registry: runtime::ExecutionRegistry::new(),
     };
-    // `run_task` is the entry point the claiming loop will call:
-    // ishtar_orchestrator::run_task(&_runner, request).await
+
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let shutdown_task = shutdown.clone();
+    let worker_task = tokio::spawn(runtime::run_worker(shared, shutdown_task));
 
     tracing::info!(
-        "ishtar-worker ready; task claiming awaits AGT-04 (tasks table/repository pending)"
+        concurrency = runtime::worker_concurrency(),
+        "ishtar-worker ready; claiming tasks"
     );
-    let mut tick = tokio::time::interval(Duration::from_secs(60));
-    loop {
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => break,
-            _ = tick.tick() => {
-                tracing::debug!("ishtar-worker idle; awaiting AGT-04 task repository");
-            }
-        }
-    }
+
+    let _ = tokio::signal::ctrl_c().await;
+    shutdown.store(true, std::sync::atomic::Ordering::SeqCst);
+    worker_task.abort();
 
     if let Some((sidecar, _, _, _)) = &memory_sidecar {
         sidecar.shutdown().await;

@@ -17,6 +17,7 @@ use tracing_subscriber::prelude::*;
 
 use crate::routes::{
     agents, artifacts, events, generative, health, memories, messages, models, projects, sessions,
+    tasks,
 };
 
 /// Build the API router.
@@ -118,6 +119,15 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/agents/{id}/versions", get(agents::versions))
         .route("/api/v1/skills", get(memories::list_skills))
         .route("/api/v1/skills/{id}", get(memories::get_skill))
+        // AGT-04: persistent tasks + executions.
+        .route("/api/v1/tasks", get(tasks::list).post(tasks::create))
+        .route("/api/v1/tasks/{id}", get(tasks::get))
+        .route("/api/v1/tasks/{id}/cancel", post(tasks::cancel))
+        .route("/api/v1/tasks/{id}/retry", post(tasks::retry))
+        .route("/api/v1/tasks/{id}/events", get(tasks::events))
+        .route("/api/v1/tasks/{id}/executions", get(tasks::executions))
+        .route("/api/v1/executions/{id}", get(tasks::execution))
+        .route("/api/v1/executions/{id}/tool-calls", get(tasks::tool_calls))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             auth_middleware,

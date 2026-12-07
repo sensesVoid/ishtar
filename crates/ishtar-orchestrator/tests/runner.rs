@@ -249,8 +249,14 @@ struct Recorders {
 
 #[async_trait]
 impl TaskTransitionPort for Recorders {
-    async fn transition(&self, _task_id: Uuid, to: TaskPhase, _detail: Value) {
+    async fn transition(
+        &self,
+        _task_id: Uuid,
+        to: TaskPhase,
+        _detail: Value,
+    ) -> Result<(), ishtar_domain::task::TaskError> {
         self.transitions.lock().await.push(to);
+        Ok(())
     }
 }
 
@@ -714,4 +720,210 @@ fn _noop_satisfies_ports() {
     let _: Arc<dyn ToolCallSink> = Arc::new(NoopSinks);
     let _: Arc<dyn ApprovalRequestSink> = Arc::new(NoopSinks);
     let _ = AgentConfig::default();
+}
+// ---------- AGT-04 fail() robustness ----------
+
+struct FailingTransitions {
+    error: ishtar_domain::task::TaskError,
+}
+
+#[async_trait]
+impl TaskTransitionPort for FailingTransitions {
+    async fn transition(
+        &self,
+        _task_id: Uuid,
+        to: TaskPhase,
+        _detail: Value,
+    ) -> Result<(), ishtar_domain::task::TaskError> {
+        if to == TaskPhase::Failed || to == TaskPhase::Cancelled {
+            Err(self.error.clone())
+        } else {
+            Ok(())
+        }
+    }
+}
+
+fn disabled_agent() -> Agent {
+    let mut agent = agent(vec![], json!({}));
+    agent.status = AgentStatus::Disabled;
+    agent
+}
+
+fn cancelled_invalid_transition(to: TaskPhase) -> ishtar_domain::task::TaskError {
+    ishtar_domain::task::TaskError::InvalidTransition(ishtar_domain::task::InvalidTransition {
+        from: ishtar_domain::task::TaskStatus::Cancelled,
+        to: to.task_status(),
+    })
+}
+
+#[tokio::test]
+async fn fail_tolerates_already_cancelled_noop() {
+    let harness = harness(vec![]);
+    let deps = RunnerDeps {
+        transitions: Arc::new(FailingTransitions {
+            error: cancelled_invalid_transition(TaskPhase::Failed),
+        }),
+        ..harness.deps
+    };
+    let outcome = run_task(&deps, request(disabled_agent(), json!({}))).await;
+    let err_text = format!("{:?}", outcome.error);
+    assert!(!err_text.contains("persistence_error"), "{err_text}");
+}
+
+#[tokio::test]
+async fn fail_does_not_hide_repository_errors() {
+    let harness = harness(vec![]);
+    let deps = RunnerDeps {
+        transitions: Arc::new(FailingTransitions {
+            error: ishtar_domain::task::TaskError::Database("boom repository".to_owned()),
+        }),
+        ..harness.deps
+    };
+    let outcome = run_task(&deps, request(disabled_agent(), json!({}))).await;
+    let err_text = serde_json::to_string(&outcome.error).unwrap();
+    assert!(err_text.contains("boom repository"), "{err_text}");
+    assert!(err_text.contains("persistence_error"), "{err_text}");
+    assert!(
+        err_text.contains("agent_not_active"),
+        "original error kept: {err_text}"
+    );
+}
+
+#[tokio::test]
+async fn cancelled_terminal_on_already_cancelled_is_noop() {
+    let harness = harness(vec![ev(GatewayEventKind::ExecutionStarted, json!({}))]);
+    let deps = RunnerDeps {
+        transitions: Arc::new(FailingTransitions {
+            error: cancelled_invalid_transition(TaskPhase::Cancelled),
+        }),
+        ..harness.deps
+    };
+    let mut req = request(agent(vec![], json!({})), json!({}));
+    req.cancel = Some(Arc::new(AtomicBool::new(true)));
+    let outcome = run_task(&deps, req).await;
+    assert_eq!(
+        outcome.status,
+        ishtar_orchestrator::OutcomeStatus::Cancelled
+    );
+    let err_text = serde_json::to_string(&outcome.error).unwrap();
+    assert!(!err_text.contains("persistence_error"), "{err_text}");
+}
+
+// ---------- AGT-04 claimed-start entry point ----------
+
+#[tokio::test]
+async fn claimed_planning_skips_planning_and_runs_ready_running() {
+    let harness = harness(vec![
+        ev(GatewayEventKind::TextDelta, json!({"delta": "ok"})),
+        ev(GatewayEventKind::ExecutionSucceeded, json!({})),
+    ]);
+    let recorder = harness.recorders.clone();
+    let outcome = ishtar_orchestrator::run_claimed_task(
+        &harness.deps,
+        request(agent(vec![], json!({})), json!({})),
+        ishtar_orchestrator::ClaimedStart::Planning,
+    )
+    .await;
+    assert_eq!(
+        outcome.status,
+        ishtar_orchestrator::OutcomeStatus::Completed,
+        "{outcome:?}"
+    );
+    let transitions = recorder.transitions.lock().await.clone();
+    assert!(
+        !transitions.contains(&TaskPhase::Planning),
+        "claimed PLANNING must not re-transition PLANNING: {transitions:?}"
+    );
+    // no CREATED->...; first applied transitions are READY + RUNNING
+    assert!(transitions.contains(&TaskPhase::Ready));
+    assert!(transitions.contains(&TaskPhase::Running));
+    assert!(!transitions.contains(&TaskPhase::Cancelled));
+}
+
+#[tokio::test]
+async fn claimed_running_retry_skips_ready_running_and_not_ready_planning() {
+    let harness = harness(vec![
+        ev(GatewayEventKind::TextDelta, json!({"delta": "ok"})),
+        ev(GatewayEventKind::ExecutionSucceeded, json!({})),
+    ]);
+    let recorder = harness.recorders.clone();
+    let outcome = ishtar_orchestrator::run_claimed_task(
+        &harness.deps,
+        request(agent(vec![], json!({})), json!({})),
+        ishtar_orchestrator::ClaimedStart::Running,
+    )
+    .await;
+    assert_eq!(
+        outcome.status,
+        ishtar_orchestrator::OutcomeStatus::Completed,
+        "{outcome:?}"
+    );
+    let transitions = recorder.transitions.lock().await.clone();
+    assert!(
+        !transitions.contains(&TaskPhase::Planning),
+        "{transitions:?}"
+    );
+    assert!(!transitions.contains(&TaskPhase::Ready), "{transitions:?}");
+    // `READY->READY` never; `READY->RUNNING` already applied by claim.
+    // The runner's first applied transition is VALIDATING.
+    assert_eq!(
+        transitions.first(),
+        Some(&TaskPhase::Validating),
+        "{transitions:?}"
+    );
+    assert!(transitions.contains(&TaskPhase::Completed));
+}
+
+#[tokio::test]
+async fn claimed_preflight_failure_from_planning_or_running_fails() {
+    // claimed planning preflight
+    let harness1 = harness(vec![]);
+    let rec1 = harness1.recorders.clone();
+    let outcome = ishtar_orchestrator::run_claimed_task(
+        &harness1.deps,
+        request(disabled_agent(), json!({})),
+        ishtar_orchestrator::ClaimedStart::Planning,
+    )
+    .await;
+    assert_eq!(outcome.status, ishtar_orchestrator::OutcomeStatus::Failed);
+    assert!(rec1.transitions.lock().await.contains(&TaskPhase::Failed));
+    assert!(
+        !rec1
+            .transitions
+            .lock()
+            .await
+            .contains(&TaskPhase::Cancelled)
+    );
+
+    // claimed running preflight
+    let harness2 = harness(vec![]);
+    let rec2 = harness2.recorders.clone();
+    let outcome = ishtar_orchestrator::run_claimed_task(
+        &harness2.deps,
+        request(disabled_agent(), json!({})),
+        ishtar_orchestrator::ClaimedStart::Running,
+    )
+    .await;
+    assert_eq!(outcome.status, ishtar_orchestrator::OutcomeStatus::Failed);
+    assert!(rec2.transitions.lock().await.contains(&TaskPhase::Failed));
+}
+
+#[tokio::test]
+async fn claimed_cancellation_short_circuits() {
+    let harness = harness(vec![ev(GatewayEventKind::ExecutionSucceeded, json!({}))]);
+    let rec = harness.recorders.clone();
+    let mut req = request(agent(vec![], json!({})), json!({}));
+    req.cancel = Some(Arc::new(AtomicBool::new(true)));
+    let outcome = ishtar_orchestrator::run_claimed_task(
+        &harness.deps,
+        req,
+        ishtar_orchestrator::ClaimedStart::Planning,
+    )
+    .await;
+    assert_eq!(
+        outcome.status,
+        ishtar_orchestrator::OutcomeStatus::Cancelled
+    );
+    let transitions = rec.transitions.lock().await.clone();
+    assert_eq!(transitions, vec![TaskPhase::Cancelled], "{transitions:?}");
 }

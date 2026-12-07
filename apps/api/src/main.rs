@@ -13,18 +13,20 @@ use ishtar_core::ports::{
 };
 use ishtar_core::services::MemoryAdminService;
 use ishtar_database::{
-    PgAgentRepository, PgArtifactRepository, PgAuditRepository, PgMemoryAdminRepository,
-    PgMemoryRetrievalRepository, PgMemoryScopeRepository, PgMessageRepository, PgProjectRepository,
-    PgReadiness, PgSessionRepository, PgToolRepository, migrate,
+    PgAgentRepository, PgArtifactRepository, PgAuditRepository, PgExecutionRepository,
+    PgMemoryAdminRepository, PgMemoryRetrievalRepository, PgMemoryScopeRepository,
+    PgMessageRepository, PgProjectRepository, PgReadiness, PgSessionRepository, PgTaskRepository,
+    PgTaskStatusPort, PgToolCallRepository, PgToolRepository, migrate,
 };
 use ishtar_events::{EventBus, PgEventStore};
 use ishtar_memory::{
     MemGodsMemoryAdapter, MemGodsMemoryAdmin, MemoryRouter, Sidecar, SidecarConfig,
 };
 use ishtar_models::{OpenCodeGateway, OpenCodeGatewayConfig};
+use ishtar_orchestrator::TaskService;
 use ishtar_tools::{
-    AuditedMemoryRemember, ReqwestWebFetcher, ToolDeps, UnavailableTaskStatusPort,
-    UnavailableWebSearchProvider, build_registry, sync_registry,
+    AuditedMemoryRemember, ReqwestWebFetcher, ToolDeps, UnavailableWebSearchProvider,
+    build_registry, sync_registry,
 };
 use sqlx::postgres::PgPoolOptions;
 
@@ -156,6 +158,13 @@ async fn main() -> anyhow::Result<()> {
         Arc::new(PgAgentRepository::new(pool.clone(), bus.clone())),
         skill_resolver.clone(),
     )));
+    // AGT-04: persistent tasks + execution/tool-call records.
+    let task_service = Arc::new(TaskService::new(
+        PgTaskRepository::new(pool.clone(), bus.clone()),
+        PgExecutionRepository::new(pool.clone()),
+        PgToolCallRepository::new(pool.clone()),
+    ));
+    state = state.with_tasks(task_service);
     if let Some((_, _, memory, writes)) = &memory_sidecar {
         state = state.with_memory_context(memory.clone(), memory_retrievals);
         // MEM-05: audited writes (corrections + events + audit rows)
@@ -192,7 +201,7 @@ async fn main() -> anyhow::Result<()> {
             web_fetcher: Arc::new(ReqwestWebFetcher::new().map_err(|error| {
                 anyhow::anyhow!("failed to create the web fetch client: {error}")
             })?),
-            task_status: Arc::new(UnavailableTaskStatusPort),
+            task_status: Arc::new(PgTaskStatusPort::new(pool.clone())),
             data_dir: data_dir.clone(),
             shell_enabled: false,
         };
