@@ -10,3 +10,4 @@ async-trait.workspace = true
 ishtar-domain = { path = "../ishtar-domain" }
 ishtar-protocol = { path = "../ishtar-protocol" }
 thiserror.workspace = true
+uuid.workspace = true

@@ -6,7 +6,10 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use ishtar_api::{AppState, Readiness, StaticReadiness, router};
 use ishtar_core::config::Settings;
+use ishtar_core::ports::{ProjectRepository, RepoError};
+use ishtar_domain::project::{NewProject, Project};
 use tower::ServiceExt;
+use uuid::Uuid;
 
 fn settings() -> Settings {
     Settings::from_iter([
@@ -16,8 +19,27 @@ fn settings() -> Settings {
     .unwrap()
 }
 
+/// Projects are irrelevant to health/readiness; this stub keeps `AppState`
+/// constructible without a database.
+struct NoProjects;
+
+#[async_trait::async_trait]
+impl ProjectRepository for NoProjects {
+    async fn create(&self, _new: NewProject) -> Result<Project, RepoError> {
+        Err(RepoError::Database("no projects in health tests".into()))
+    }
+
+    async fn get(&self, _id: Uuid) -> Result<Option<Project>, RepoError> {
+        Ok(None)
+    }
+
+    async fn list(&self, _include_archived: bool) -> Result<Vec<Project>, RepoError> {
+        Ok(Vec::new())
+    }
+}
+
 fn state(readiness: Arc<dyn Readiness>) -> AppState {
-    AppState::new(settings(), readiness)
+    AppState::new(settings(), readiness, Arc::new(NoProjects))
 }
 
 async fn body_json(response: axum::response::Response) -> serde_json::Value {

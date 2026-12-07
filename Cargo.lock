@@ -778,10 +778,13 @@ dependencies = [
  "async-trait",
  "axum",
  "ishtar-core",
+ "ishtar-database",
+ "ishtar-domain",
  "ishtar-events",
  "ishtar-protocol",
  "serde",
  "serde_json",
+ "sqlx",
  "thiserror",
  "tokio",
  "tower",
@@ -798,15 +801,21 @@ dependencies = [
  "ishtar-domain",
  "ishtar-protocol",
  "thiserror",
+ "uuid",
 ]
 
 [[package]]
 name = "ishtar-database"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
+ "chrono",
  "ishtar-core",
  "ishtar-domain",
+ "serde_json",
  "sqlx",
+ "tokio",
+ "uuid",
 ]
 
 [[package]]
@@ -815,6 +824,7 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "serde",
+ "serde_json",
  "thiserror",
  "uuid",
 ]
@@ -849,6 +859,7 @@ dependencies = [
  "ishtar-domain",
  "ishtar-events",
  "ishtar-protocol",
+ "sqlx",
  "tokio",
  "tracing",
  "tracing-subscriber",
