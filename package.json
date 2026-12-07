@@ -5,6 +5,8 @@
   "scripts": {
     "dev:web": "pnpm --filter web dev",
     "test:web": "pnpm --filter web test",
-    "build:web": "pnpm --filter web build"
+    "build:web": "pnpm --filter web build",
+    "openui:export": "pnpm --filter web openui:export",
+    "openui:check": "pnpm --filter web openui:check"
   }
 }
