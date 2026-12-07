@@ -87,3 +87,44 @@ export async function apiFetch<T>(
   }
   return parsed.data;
 }
+
+/**
+ * Fetch a `/api/v1<path>` endpoint that answers `204 No Content` (for
+ * example the chat interrupt endpoint). Throws the same typed
+ * {@link ApiError} as {@link apiFetch} on any non-2xx response.
+ */
+export async function apiFetchEmpty(
+  path: string,
+  init: RequestInit = {},
+): Promise<void> {
+  const headers = new Headers(init.headers);
+  const token = getAuthToken();
+  if (token) {
+    headers.set("Authorization", `Bearer ${token}`);
+  }
+  if (init.body != null && !headers.has("Content-Type")) {
+    headers.set("Content-Type", "application/json");
+  }
+
+  const response = await fetch(`/api/v1${path}`, { ...init, headers });
+  if (response.ok) {
+    return;
+  }
+
+  const text = await response.text();
+  let json: unknown;
+  if (text.length > 0) {
+    try {
+      json = JSON.parse(text);
+    } catch {
+      json = undefined;
+    }
+  }
+  const body = (json as ErrorBody | undefined)?.error;
+  throw new ApiError(
+    response.status,
+    body?.code ?? "error",
+    body?.message ?? `Request failed with status ${response.status}`,
+    body?.details ?? {},
+  );
+}

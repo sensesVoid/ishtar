@@ -2,6 +2,7 @@ import { createBrowserRouter } from "react-router-dom";
 
 import { Layout } from "@/app/layout";
 import { ActivityPage } from "@/features/activity/ActivityPage";
+import { ChatPage } from "@/features/chat/ChatPage";
 import { ProjectsPage } from "@/features/projects/ProjectsPage";
 
 function OverviewPage() {
@@ -23,6 +24,8 @@ export const router = createBrowserRouter([
     children: [
       { index: true, element: <OverviewPage /> },
       { path: "activity", element: <ActivityPage /> },
+      { path: "chat", element: <ChatPage /> },
+      { path: "chat/:sessionId", element: <ChatPage /> },
       { path: "projects", element: <ProjectsPage /> },
     ],
   },

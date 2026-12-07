@@ -15,7 +15,7 @@ use ishtar_core::config::{Environment, Settings};
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::prelude::*;
 
-use crate::routes::{events, health, messages, projects, sessions};
+use crate::routes::{events, health, messages, models, projects, sessions};
 
 /// Build the API router.
 ///
@@ -26,6 +26,8 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/health", get(health::health))
         .route("/api/v1/ready", get(health::ready))
         .route("/api/v1/events", get(events::stream))
+        .route("/api/v1/providers", get(models::list_providers))
+        .route("/api/v1/models", get(models::list_models))
         .route(
             "/api/v1/projects",
             get(projects::list).post(projects::create),
