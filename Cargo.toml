@@ -11,7 +11,7 @@ license = "MIT"
 anyhow = "1"
 async-stream = "0.3"
 async-trait = "0.1"
-axum = { version = "0.8", features = ["macros"] }
+axum = { version = "0.8", features = ["macros", "multipart"] }
 chrono = { version = "0.4", features = ["serde"] }
 dotenvy = "0.15"
 reqwest = { version = "0.12", default-features = false, features = [
@@ -21,6 +21,7 @@ reqwest = { version = "0.12", default-features = false, features = [
 ] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.10"
 sqlx = { version = "0.8", features = [
   "runtime-tokio-rustls", "postgres", "uuid", "chrono", "json", "migrate", "macros"
 ] }

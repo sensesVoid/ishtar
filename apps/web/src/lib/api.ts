@@ -50,7 +50,13 @@ export async function apiFetch<T>(
   if (token) {
     headers.set("Authorization", `Bearer ${token}`);
   }
-  if (init.body != null && !headers.has("Content-Type")) {
+  // FormData bodies carry their own multipart Content-Type (with boundary);
+  // only JSON payloads get the explicit header.
+  if (
+    init.body != null &&
+    !(init.body instanceof FormData) &&
+    !headers.has("Content-Type")
+  ) {
     headers.set("Content-Type", "application/json");
   }
 
@@ -102,7 +108,11 @@ export async function apiFetchEmpty(
   if (token) {
     headers.set("Authorization", `Bearer ${token}`);
   }
-  if (init.body != null && !headers.has("Content-Type")) {
+  if (
+    init.body != null &&
+    !(init.body instanceof FormData) &&
+    !headers.has("Content-Type")
+  ) {
     headers.set("Content-Type", "application/json");
   }
 

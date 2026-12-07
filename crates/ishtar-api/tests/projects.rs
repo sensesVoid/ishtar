@@ -6,13 +6,15 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use ishtar_api::{AppState, router};
+use ishtar_artifacts::{ArtifactService, FsBlobStore};
 use ishtar_core::config::Settings;
 use ishtar_core::ports::{
     CreateGatewaySession, GatewayError, GatewayEvent, GatewayHealth, GatewayMessage, GatewayPrompt,
     GatewaySession, InstructionEntry, ModelGateway, ModelSummary, PromptReceipt, ProviderSummary,
 };
 use ishtar_database::{
-    MIGRATOR, PgMessageRepository, PgProjectRepository, PgReadiness, PgSessionRepository,
+    MIGRATOR, PgArtifactRepository, PgMessageRepository, PgProjectRepository, PgReadiness,
+    PgSessionRepository,
 };
 use ishtar_events::{EventBus, PgEventStore};
 use sqlx::PgPool;
@@ -141,6 +143,13 @@ fn state_with_gateway(pool: PgPool, gateway: StubGateway) -> AppState {
     let projects = Arc::new(PgProjectRepository::new(pool.clone(), bus.clone()));
     let sessions = Arc::new(PgSessionRepository::new(pool.clone(), bus.clone()));
     let messages = Arc::new(PgMessageRepository::new(pool.clone(), bus.clone()));
+    let artifacts = Arc::new(ArtifactService::new(
+        Arc::new(PgArtifactRepository::new(pool.clone(), bus.clone())),
+        Arc::new(FsBlobStore::new(
+            std::env::temp_dir().join(format!("ishtar-test-{}", uuid::Uuid::now_v7())),
+        )),
+        projects.clone(),
+    ));
     let events = Arc::new(PgEventStore::new(pool, bus.clone()));
     AppState::new(
         settings(),
@@ -149,6 +158,7 @@ fn state_with_gateway(pool: PgPool, gateway: StubGateway) -> AppState {
         sessions,
         messages,
         Arc::new(gateway),
+        artifacts,
         events,
         bus,
     )

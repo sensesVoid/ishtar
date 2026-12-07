@@ -23,6 +23,8 @@ import {
   type UpdateProjectInput,
 } from "@/features/projects/api";
 import { ProjectSettings } from "@/features/projects/ProjectSettings";
+import { listProjectArtifacts } from "@/features/artifacts/api";
+import { ArtifactList } from "@/features/artifacts/ArtifactList";
 
 function errorMessage(error: unknown, fallback: string): string {
   return error instanceof Error ? error.message : fallback;
@@ -51,8 +53,8 @@ function eventBelongsToProject(event: EventEnvelope, projectId: string): boolean
 
 /**
  * Project detail (COR-05): settings (name/description/instructions), the
- * project's sessions, an artifacts placeholder (artifacts land in COR-06),
- * and recent events for the project from the live stream.
+ * project's sessions, its artifacts (COR-06), and recent events for the
+ * project from the live stream.
  */
 export function ProjectDetailPage() {
   const { projectId } = useParams<{ projectId: string }>();
@@ -68,6 +70,11 @@ export function ProjectDetailPage() {
   const sessions = useQuery({
     queryKey: ["project-sessions", projectId ?? ""],
     queryFn: () => listProjectSessions(projectId as string),
+    enabled: projectId != null,
+  });
+  const artifacts = useQuery({
+    queryKey: ["project-artifacts", projectId ?? ""],
+    queryFn: () => listProjectArtifacts(projectId as string),
     enabled: projectId != null,
   });
 
@@ -235,9 +242,14 @@ export function ProjectDetailPage() {
           <CardDescription>Files saved to this project.</CardDescription>
         </CardHeader>
         <CardContent>
-          <p className="text-sm text-muted-foreground">
-            No artifacts yet. Artifact upload arrives in COR-06.
-          </p>
+          <ArtifactList
+            artifacts={artifacts.data?.items ?? []}
+            projectId={current.id}
+            showUpload={current.status !== "archived"}
+            loading={artifacts.isPending}
+            error={artifacts.isError ? artifacts.error : undefined}
+            onRetry={() => void artifacts.refetch()}
+          />
         </CardContent>
       </Card>
 

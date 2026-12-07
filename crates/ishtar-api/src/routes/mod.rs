@@ -1,5 +1,6 @@
 //! HTTP route modules.
 
+pub mod artifacts;
 pub mod events;
 pub mod health;
 pub mod messages;

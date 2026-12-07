@@ -5,13 +5,15 @@ use std::sync::Arc;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use ishtar_api::{AppState, Readiness, StaticReadiness, router};
+use ishtar_artifacts::{ArtifactService, FsBlobStore};
 use ishtar_core::config::Settings;
 use ishtar_core::ports::{
-    CreateGatewaySession, EventError, EventStore, GatewayError, GatewayEvent, GatewayHealth,
-    GatewayMessage, GatewayPrompt, GatewaySession, InstructionEntry, MessageRepository,
-    MirroredMessage, ModelGateway, ModelSummary, NewEvent, ProjectRepository, PromptReceipt,
-    ProviderSummary, RepoError, SessionRepository,
+    ArtifactRepository, CreateGatewaySession, EventError, EventStore, GatewayError, GatewayEvent,
+    GatewayHealth, GatewayMessage, GatewayPrompt, GatewaySession, InstructionEntry,
+    MessageRepository, MirroredMessage, ModelGateway, ModelSummary, NewEvent, ProjectRepository,
+    PromptReceipt, ProviderSummary, RepoError, SessionRepository,
 };
+use ishtar_domain::artifact::{Artifact, ArtifactVersion, NewArtifact, NewArtifactVersion};
 use ishtar_domain::message::{Message, MessagePart, MessageWithParts, NewMessage, PartType};
 use ishtar_domain::project::{NewProject, Project, ProjectPatch};
 use ishtar_domain::session::{NewSession, Session, SessionStatus};
@@ -290,7 +292,58 @@ impl ModelGateway for StubGateway {
     }
 }
 
+/// Artifacts are irrelevant to health/readiness; this stub keeps
+/// `AppState` constructible without a database.
+struct NoArtifacts;
+
+#[async_trait::async_trait]
+impl ArtifactRepository for NoArtifacts {
+    async fn create(
+        &self,
+        _new: NewArtifact,
+        _version: NewArtifactVersion,
+    ) -> Result<Artifact, RepoError> {
+        Err(RepoError::Database("no artifacts in health tests".into()))
+    }
+
+    async fn add_version(
+        &self,
+        _artifact_id: Uuid,
+        _mime: &str,
+        _version: NewArtifactVersion,
+    ) -> Result<Artifact, RepoError> {
+        Err(RepoError::Database("no artifacts in health tests".into()))
+    }
+
+    async fn get(&self, _id: Uuid) -> Result<Option<Artifact>, RepoError> {
+        Ok(None)
+    }
+
+    async fn list(&self, _project_id: Option<Uuid>) -> Result<Vec<Artifact>, RepoError> {
+        Ok(Vec::new())
+    }
+
+    async fn get_version(
+        &self,
+        _artifact_id: Uuid,
+        _version: i32,
+    ) -> Result<Option<ArtifactVersion>, RepoError> {
+        Ok(None)
+    }
+
+    async fn list_versions(&self, _artifact_id: Uuid) -> Result<Vec<ArtifactVersion>, RepoError> {
+        Ok(Vec::new())
+    }
+}
+
 fn state(readiness: Arc<dyn Readiness>) -> AppState {
+    let artifacts = Arc::new(ArtifactService::new(
+        Arc::new(NoArtifacts),
+        Arc::new(FsBlobStore::new(
+            std::env::temp_dir().join(format!("ishtar-test-{}", Uuid::now_v7())),
+        )),
+        Arc::new(NoProjects),
+    ));
     AppState::new(
         settings(),
         readiness,
@@ -298,6 +351,7 @@ fn state(readiness: Arc<dyn Readiness>) -> AppState {
         Arc::new(NoSessions),
         Arc::new(NoMessages),
         Arc::new(StubGateway::new()),
+        artifacts,
         Arc::new(NoEvents),
         EventBus::new(),
     )
