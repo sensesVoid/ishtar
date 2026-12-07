@@ -6,17 +6,20 @@ pub mod ports;
 pub mod services;
 
 pub use ports::{
-    ActionError, ArtifactRepository, BlobError, BlobRef, BlobStore, CreateGatewaySession,
-    EventError, EventStore, GatewayError, GatewayEvent, GatewayEventKind, GatewayHealth,
-    GatewayMessage, GatewayPrompt, GatewaySession, GatewaySkillRef, GenerativeUi, InstructionEntry,
-    MAX_BLOB_BYTES, MessageRepository, MirroredMessage, MirroredPart, ModelGateway, ModelRef,
-    ModelSummary, NewEvent, ProjectRepository, PromptReceipt, ProviderSummary, PutBlobRequest,
-    Readiness, RepoError, ResponseValidationError, SessionRepository, UiContext, ValidatedAction,
-    ValidatedResponse,
+    ActionError, ArtifactCreator, ArtifactRepository, AuditRepository, BlobError, BlobRef,
+    BlobStore, CreateGatewaySession, CreatedArtifact, EventError, EventStore, ExtractedColumn,
+    ExtractedField, ExtractedForm, ExtractedTable, GatewayError, GatewayEvent, GatewayEventKind,
+    GatewayHealth, GatewayMessage, GatewayPrompt, GatewaySession, GatewaySkillRef, GenerativeUi,
+    InstructionEntry, MAX_BLOB_BYTES, MessageRepository, MirroredMessage, MirroredPart,
+    ModelGateway, ModelRef, ModelSummary, NewAuditRecord, NewEvent, ProjectRepository,
+    PromptReceipt, ProviderSummary, PutBlobRequest, Readiness, RepoError, ResponseValidationError,
+    SessionRepository, UiContext, ValidatedAction, ValidatedResponse,
 };
 pub use services::{
-    ChatService, ChatServiceError, CreateSession, InFlightRegistry, ProjectService,
-    ProjectServiceError, PromptOutcome, PromptRequest, SessionService, SessionServiceError,
-    UpdateProject, UpdateSession, cleared_project_context_entries, new_in_flight_registry,
-    project_context_entries,
+    ACTION_RATE_WINDOW, ActionContext, ActionRateRegistry, ChatService, ChatServiceError,
+    CreateSession, EventOnlyAuditRepository, GenerativeActionRequest, GenerativeActionService,
+    GenerativeActionServiceError, InFlightRegistry, MAX_ACTIONS_PER_MINUTE, MAX_EXPORT_BYTES,
+    ProjectService, ProjectServiceError, PromptOutcome, PromptRequest, SessionService,
+    SessionServiceError, UpdateProject, UpdateSession, cleared_project_context_entries,
+    new_action_rate_registry, new_in_flight_registry, project_context_entries,
 };

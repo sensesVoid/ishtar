@@ -5,6 +5,7 @@
 //! `query_as` (never the compile-time macros) so no `.sqlx` cache is checked in.
 
 pub mod artifact_repository;
+pub mod audit_repository;
 pub mod message_repository;
 pub mod migrate;
 pub mod project_repository;
@@ -13,6 +14,7 @@ pub mod session_repository;
 pub mod tx;
 
 pub use artifact_repository::PgArtifactRepository;
+pub use audit_repository::PgAuditRepository;
 pub use message_repository::PgMessageRepository;
 pub use migrate::{MIGRATOR, ensure_current, run};
 pub use project_repository::PgProjectRepository;

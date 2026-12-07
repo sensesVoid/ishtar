@@ -6,6 +6,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
 import { SubmitForm } from "../actions";
+import { triggerComponentAction, useOptionalTriggerAction } from "../use-action";
 
 const fieldSchema = z.object({
   name: z.string().min(1),
@@ -106,16 +107,63 @@ function FieldInput({ field }: { field: FormField }) {
 }
 
 /**
- * GUI-01 minimal form: schema-driven fields, no file uploads. Submit is
- * not dispatched yet; wiring SubmitForm through the GUI-04 action gateway
- * lands with the streaming renderer work.
+ * Collect one form's DOM values into the `SubmitForm` values record,
+ * coerced per field kind: numbers become numbers (empty stays
+ * empty), checkboxes booleans, multiselects string arrays, and
+ * everything else the raw string.
+ */
+function collectFormValues(
+  formData: FormData,
+  fields: readonly FormField[],
+): Record<string, unknown> {
+  const values: Record<string, unknown> = {};
+  for (const field of fields) {
+    switch (field.kind) {
+      case "checkbox":
+        values[field.name] = formData.get(field.name) !== null;
+        break;
+      case "multiselect":
+        values[field.name] = formData.getAll(field.name).map((value) => String(value));
+        break;
+      case "number": {
+        const raw = String(formData.get(field.name) ?? "");
+        if (raw.trim() === "") {
+          values[field.name] = "";
+        } else {
+          const parsed = Number(raw);
+          values[field.name] = Number.isFinite(parsed) ? parsed : raw;
+        }
+        break;
+      }
+      default:
+        values[field.name] = String(formData.get(field.name) ?? "");
+        break;
+    }
+  }
+  return values;
+}
+
+/**
+ * Schema-driven form (GUI-04 wiring): fields are uncontrolled DOM
+ * inputs named after their field; submit collects their values and
+ * fires the `submitAction` (a `SubmitForm` step) through the
+ * Renderer with `{formId, values}` — the server validates required
+ * fields against the extracted form definition. No file uploads.
+ * GUI-05 owns richer local validation/display states.
  */
 export function FormView({ id, fields, submitAction }: FormProps) {
+  const triggerAction = useOptionalTriggerAction();
   return (
     <form
       id={id}
       onSubmit={(event) => {
         event.preventDefault();
+        if (submitAction === undefined) return;
+        const values = collectFormValues(new FormData(event.currentTarget), fields);
+        triggerComponentAction(triggerAction, "Submit form", id, submitAction, {
+          formId: id,
+          values,
+        });
       }}
       className="space-y-4"
     >

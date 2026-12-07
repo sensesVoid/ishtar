@@ -13,7 +13,10 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
-use ishtar_core::{ResponseValidationError, ValidatedResponse};
+use ishtar_core::{
+    ExtractedColumn, ExtractedField, ExtractedForm, ExtractedTable, ResponseValidationError,
+    ValidatedResponse,
+};
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
@@ -190,7 +193,7 @@ impl LibrarySpec {
 
 /// The OpenUI generation contract embedded from `contracts/openui/`
 /// (plan GUI-02 "Contract loading").
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct OpenUiContract {
     pub library: LibrarySpec,
     pub prompt: &'static str,
@@ -308,6 +311,132 @@ impl OpenUiContract {
             registry_hash: self.version.hash.clone(),
         })
     }
+
+    /// Extract every `DataTable` definition from a generated response
+    /// (GUI-04): parse the source, evaluate each statement leniently,
+    /// and collect props objects shaped like tables wherever they
+    /// appear in the evaluated trees. Unparsable source or a statement
+    /// that fails evaluation simply contributes nothing.
+    pub fn extract_tables(&self, source: &str) -> Vec<ExtractedTable> {
+        let (tables, _) = self.extract_definitions(source);
+        tables
+    }
+
+    /// Extract every `Form` definition from a generated response
+    /// (GUI-04); same lenient contract as [`Self::extract_tables`].
+    pub fn extract_forms(&self, source: &str) -> Vec<ExtractedForm> {
+        let (_, forms) = self.extract_definitions(source);
+        forms
+    }
+
+    fn extract_definitions(&self, source: &str) -> (Vec<ExtractedTable>, Vec<ExtractedForm>) {
+        let Ok(statements) = Parser::new(source).parse_program() else {
+            return (Vec::new(), Vec::new());
+        };
+        let mut by_name: HashMap<&str, &Expr> = HashMap::new();
+        for statement in &statements {
+            by_name
+                .entry(statement.name.as_str())
+                .or_insert(&statement.expr);
+        }
+        let mut tables: Vec<ExtractedTable> = Vec::new();
+        let mut forms: Vec<ExtractedForm> = Vec::new();
+        for statement in &statements {
+            let mut evaluator = Evaluator {
+                contract: self,
+                statements: &by_name,
+                memo: HashMap::new(),
+                resolving: vec![statement.name.clone()],
+                reachable: HashSet::from([statement.name.clone()]),
+            };
+            if let Ok(value) = evaluator.eval(&statement.expr, "$", 0) {
+                collect_definitions(&value, &mut tables, &mut forms);
+            }
+        }
+        (tables, forms)
+    }
+}
+
+/// Walk one evaluated tree collecting DataTable/Form props objects.
+fn collect_definitions(
+    value: &Value,
+    tables: &mut Vec<ExtractedTable>,
+    forms: &mut Vec<ExtractedForm>,
+) {
+    match value {
+        Value::Object(object) => {
+            if let Some(table) = as_extracted_table(object)
+                && !tables.iter().any(|existing| existing.id == table.id)
+            {
+                tables.push(table);
+            }
+            if let Some(form) = as_extracted_form(object)
+                && !forms.iter().any(|existing| existing.id == form.id)
+            {
+                forms.push(form);
+            }
+            for child in object.values() {
+                collect_definitions(child, tables, forms);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                collect_definitions(item, tables, forms);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// A props object shaped like a `DataTable`: string `id`, non-empty
+/// `columns` of `{key, label}`, and a `rows` array.
+fn as_extracted_table(object: &Map<String, Value>) -> Option<ExtractedTable> {
+    let id = object.get("id")?.as_str()?.to_owned();
+    let columns_value = object.get("columns")?.as_array()?;
+    if columns_value.is_empty() {
+        return None;
+    }
+    let rows = object.get("rows")?.as_array()?.clone();
+    let mut columns = Vec::with_capacity(columns_value.len());
+    for column in columns_value {
+        let column_object = column.as_object()?;
+        let key = column_object.get("key")?.as_str()?.to_owned();
+        let label = column_object
+            .get("label")
+            .and_then(Value::as_str)
+            .unwrap_or(&key)
+            .to_owned();
+        columns.push(ExtractedColumn { key, label });
+    }
+    Some(ExtractedTable { id, columns, rows })
+}
+
+/// A props object shaped like a `Form`: string `id` and a non-empty
+/// `fields` array of `{name, kind?, required?}`.
+fn as_extracted_form(object: &Map<String, Value>) -> Option<ExtractedForm> {
+    let id = object.get("id")?.as_str()?.to_owned();
+    let fields_value = object.get("fields")?.as_array()?;
+    if fields_value.is_empty() {
+        return None;
+    }
+    let mut fields = Vec::with_capacity(fields_value.len());
+    for field in fields_value {
+        let field_object = field.as_object()?;
+        let name = field_object.get("name")?.as_str()?.to_owned();
+        fields.push(ExtractedField {
+            name,
+            kind: field_object
+                .get("kind")
+                .and_then(Value::as_str)
+                .unwrap_or("text")
+                .to_owned(),
+            required: field_object
+                .get("required")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+        });
+    }
+    Some(ExtractedForm { id, fields })
 }
 
 fn check_registry_drift(library: &LibrarySpec) -> Result<(), ContractError> {

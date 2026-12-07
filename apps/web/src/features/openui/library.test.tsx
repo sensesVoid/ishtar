@@ -14,7 +14,13 @@ import {
   type RegistryVersionFile,
 } from "../../../scripts/export-openui";
 import { actions } from "./actions";
-import { components, library, libraryPromptOptions, REGISTRY_VERSION } from "./library";
+import {
+  components,
+  library,
+  libraryPromptOptions,
+  REGISTRY_HASH,
+  REGISTRY_VERSION,
+} from "./library";
 import {
   findDuplicateNames,
   schemaDepth,
@@ -199,6 +205,9 @@ describe("GUI-01 contract export", () => {
     expect(parsedLibrary.registry_hash).toBe(contents.hash);
     expect(contents.version.hash).toBe(contents.hash);
     expect(contents.hash).toMatch(/^sha256:[0-9a-f]{64}$/);
+    // GUI-04: the browser-side hash constant rides in every action
+    // call; it must pin to the same committed contract hash.
+    expect(REGISTRY_HASH).toBe(contents.hash);
   });
 
   it("fails when the hash changes without a registry version bump", () => {

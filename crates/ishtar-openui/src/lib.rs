@@ -59,4 +59,12 @@ impl GenerativeUi for OpenUiContract {
     fn validate_response(&self, source: &str) -> Result<ValidatedResponse, ResponseError> {
         OpenUiContract::validate_response(self, source)
     }
+
+    fn extract_tables(&self, source: &str) -> Vec<ishtar_core::ExtractedTable> {
+        OpenUiContract::extract_tables(self, source)
+    }
+
+    fn extract_forms(&self, source: &str) -> Vec<ishtar_core::ExtractedForm> {
+        OpenUiContract::extract_forms(self, source)
+    }
 }

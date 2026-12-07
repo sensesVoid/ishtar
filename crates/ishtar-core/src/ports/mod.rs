@@ -1,7 +1,9 @@
 //! Ports (traits) that adapters implement. The core crate defines the
 //! contracts; concrete adapters live in `ishtar-database`, `ishtar-events`, etc.
 
+pub mod artifact_creator;
 pub mod artifact_repository;
+pub mod audit_repository;
 pub mod blob_store;
 pub mod event_store;
 pub mod generative_ui;
@@ -11,12 +13,14 @@ pub mod project_repository;
 pub mod readiness;
 pub mod session_repository;
 
+pub use artifact_creator::{ArtifactCreator, CreatedArtifact};
 pub use artifact_repository::ArtifactRepository;
+pub use audit_repository::{AuditRepository, NewAuditRecord};
 pub use blob_store::{BlobError, BlobRef, BlobStore, MAX_BLOB_BYTES, PutBlobRequest};
 pub use event_store::{EventError, EventStore, NewEvent};
 pub use generative_ui::{
-    ActionError, GenerativeUi, ResponseValidationError, UiContext, ValidatedAction,
-    ValidatedResponse,
+    ActionError, ExtractedColumn, ExtractedField, ExtractedForm, ExtractedTable, GenerativeUi,
+    ResponseValidationError, UiContext, ValidatedAction, ValidatedResponse,
 };
 pub use message_repository::{MessageRepository, MirroredMessage, MirroredPart};
 pub use model_gateway::{

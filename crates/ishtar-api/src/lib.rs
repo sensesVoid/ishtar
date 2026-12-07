@@ -15,7 +15,7 @@ use ishtar_core::config::{Environment, Settings};
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::prelude::*;
 
-use crate::routes::{artifacts, events, health, messages, models, projects, sessions};
+use crate::routes::{artifacts, events, generative, health, messages, models, projects, sessions};
 
 /// Build the API router.
 ///
@@ -82,6 +82,10 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/api/v1/sessions/{id}/messages/{message_id}",
             get(messages::get),
+        )
+        .route(
+            "/api/v1/generative/actions",
+            post(generative::execute_action),
         )
         .route("/api/v1/sessions/{id}/interrupt", post(messages::interrupt))
         .route("/api/v1/sessions/{id}/retry", post(messages::retry))

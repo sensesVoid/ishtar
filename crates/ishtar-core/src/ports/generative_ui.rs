@@ -161,6 +161,41 @@ impl ResponseValidationError {
     }
 }
 
+/// One column of a table extracted from a generated interface (GUI-04):
+/// the `key` row-field name plus its display `label`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExtractedColumn {
+    pub key: String,
+    pub label: String,
+}
+
+/// A `DataTable` definition extracted from a generated interface's
+/// OpenUI Lang source (GUI-04). `rows` are the literal row objects the
+/// model emitted; `FilterTable`/`ExportTable` operate on them.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ExtractedTable {
+    pub id: String,
+    pub columns: Vec<ExtractedColumn>,
+    pub rows: Vec<Value>,
+}
+
+/// One field of a `Form` definition extracted from a generated
+/// interface (GUI-04).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExtractedField {
+    pub name: String,
+    pub kind: String,
+    pub required: bool,
+}
+
+/// A `Form` definition extracted from a generated interface's OpenUI
+/// Lang source (GUI-04). `SubmitForm` validates against it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExtractedForm {
+    pub id: String,
+    pub fields: Vec<ExtractedField>,
+}
+
 /// The generative-UI port: compose a generation prompt from the embedded
 /// registry prompt, and validate actions and Lang responses against it.
 pub trait GenerativeUi: Send + Sync {
@@ -186,6 +221,25 @@ pub trait GenerativeUi: Send + Sync {
     /// the registry before persistence.
     fn validate_response(&self, source: &str)
     -> Result<ValidatedResponse, ResponseValidationError>;
+
+    /// Extract every `DataTable` definition from a generated response's
+    /// OpenUI Lang source, in definition order. The default (used by
+    /// test doubles) extracts nothing; the embedded contract parses the
+    /// source and evaluates each statement, collecting tables wherever
+    /// they appear in the evaluated tree. Unparsable source yields an
+    /// empty list, never an error: extraction runs on already-validated
+    /// persisted parts, and a miss surfaces as `unknown table` at
+    /// dispatch time.
+    fn extract_tables(&self, _source: &str) -> Vec<ExtractedTable> {
+        Vec::new()
+    }
+
+    /// Extract every `Form` definition from a generated response's
+    /// OpenUI Lang source, in definition order. Same contract as
+    /// [`Self::extract_tables`].
+    fn extract_forms(&self, _source: &str) -> Vec<ExtractedForm> {
+        Vec::new()
+    }
 }
 
 #[cfg(test)]

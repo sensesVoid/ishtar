@@ -3,6 +3,7 @@ import { z } from "zod/v4";
 
 import { Button as UiButton } from "@/components/ui/button";
 import { ExportTable, FilterTable, RefreshData, SubmitForm } from "../actions";
+import { triggerComponentAction, useOptionalTriggerAction } from "../use-action";
 
 const buttonActionSchema = z.union([
   FilterTable.ref,
@@ -19,11 +20,23 @@ export const ButtonPropsSchema = z.object({
 
 export type ButtonProps = z.infer<typeof ButtonPropsSchema>;
 
-export function ButtonView({ label, variant = "default" }: ButtonProps) {
-  // GUI-01: presentational only. Action dispatch is wired in GUI-03/GUI-04;
-  // the validated `action` prop is part of the exported contract already.
+/**
+ * Action button (GUI-04): clicking fires the prop's registered
+ * backend action through the Renderer (`useTriggerAction`), which
+ * delivers a structured event to `GenerativeMessage`'s dispatcher.
+ * Without an action prop the click keeps the Renderer's default
+ * label-to-assistant behaviour. Rendering outside a Renderer (unit
+ * previews) stays presentational instead of throwing.
+ */
+export function ButtonView({ label, action, variant = "default" }: ButtonProps) {
+  const triggerAction = useOptionalTriggerAction();
   return (
-    <UiButton type="button" variant={variant} size="sm">
+    <UiButton
+      type="button"
+      variant={variant}
+      size="sm"
+      onClick={() => triggerComponentAction(triggerAction, label, undefined, action)}
+    >
       {label}
     </UiButton>
   );

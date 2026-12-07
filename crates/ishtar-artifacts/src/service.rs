@@ -10,8 +10,8 @@ use std::io::Cursor;
 use std::sync::Arc;
 
 use ishtar_core::ports::{
-    ArtifactRepository, BlobError, BlobStore, MAX_BLOB_BYTES, ProjectRepository, PutBlobRequest,
-    RepoError,
+    ArtifactCreator, ArtifactRepository, BlobError, BlobStore, CreatedArtifact, MAX_BLOB_BYTES,
+    ProjectRepository, PutBlobRequest, RepoError,
 };
 use ishtar_domain::artifact::{Artifact, ArtifactVersion, NewArtifact, NewArtifactVersion};
 use uuid::Uuid;
@@ -290,6 +290,52 @@ impl ArtifactService {
             version,
             file,
         })
+    }
+}
+
+/// GUI-04: `ArtifactService` behind the core `ArtifactCreator` port —
+/// `ExportTable` creates draft CSV artifacts through the normal
+/// upload path (blob first, artifact+version+`artifact.created` in
+/// one repository transaction, published after commit).
+#[async_trait::async_trait]
+impl ArtifactCreator for ArtifactService {
+    async fn create_csv_artifact(
+        &self,
+        project_id: Option<Uuid>,
+        filename: &str,
+        data: Vec<u8>,
+    ) -> Result<CreatedArtifact, RepoError> {
+        let artifact = self
+            .upload(UploadInput {
+                project_id,
+                name: None,
+                kind: Some("csv".to_owned()),
+                mime: "text/csv".to_owned(),
+                filename: filename.to_owned(),
+                data,
+            })
+            .await
+            .map_err(map_service_error)?;
+        Ok(CreatedArtifact { artifact })
+    }
+
+    async fn list_artifacts(&self, project_id: Option<Uuid>) -> Result<Vec<Artifact>, RepoError> {
+        self.list(project_id).await.map_err(map_service_error)
+    }
+}
+
+fn map_service_error(error: ArtifactServiceError) -> RepoError {
+    match error {
+        ArtifactServiceError::Validation(message) => RepoError::Validation(message),
+        ArtifactServiceError::NotFound => RepoError::NotFound,
+        ArtifactServiceError::Conflict(message) => RepoError::Conflict(message),
+        ArtifactServiceError::TooLarge(limit) => {
+            RepoError::Validation(format!("artifact exceeds the {limit}-byte limit"))
+        }
+        ArtifactServiceError::PreviewNotAllowed(mime) => {
+            RepoError::Validation(format!("preview is not allowed for content type: {mime}"))
+        }
+        ArtifactServiceError::Database(message) => RepoError::Database(message),
     }
 }
 

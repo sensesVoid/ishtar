@@ -25,6 +25,19 @@ export const REGISTRY_VERSION = "1.0.0";
 
 export const LIBRARY_ID = "ishtar-v1";
 
+/**
+ * The registry hash the browser renders against (GUI-04): the
+ * `hash` in `contracts/openui/version.json`, which `pnpm
+ * openui:export` derives from this library and the server embeds.
+ * Action calls carry it so a stale browser gets a 409
+ * `registry_version_mismatch` instead of silent schema drift. The
+ * drift test in `library.test.tsx` pins this constant to the
+ * committed contract — bump it together with `REGISTRY_VERSION`
+ * whenever `pnpm openui:export` reports a new hash.
+ */
+export const REGISTRY_HASH =
+  "sha256:4db9bd0a3f407ffaae8c1d60791d5dae2f29e9eea9349217876291ca870c7732";
+
 export const components = [
   Stack,
   Grid,
