@@ -9,13 +9,6 @@ use chrono::{DateTime, Utc};
 use serde_json::Value;
 use uuid::Uuid;
 
-use ishtar_core::ports::RepoError;
-
-/// Map a SQLx error to a repository error without leaking driver detail.
-pub(crate) fn db_err(error: sqlx::Error) -> RepoError {
-    RepoError::Database(error.to_string())
-}
-
 /// A single row to append to the durable `events` log.
 pub(crate) struct NewEventRow {
     pub id: Uuid,

@@ -25,6 +25,7 @@ export const projectSchema = z.object({
   description: z.string().nullable(),
   instructions: z.string(),
   status: z.enum(["active", "archived"]),
+  metadata: z.unknown().optional(),
   created_at: z.string(),
   updated_at: z.string(),
   archived_at: z.string().nullable(),

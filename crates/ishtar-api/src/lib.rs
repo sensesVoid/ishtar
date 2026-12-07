@@ -32,7 +32,12 @@ pub fn router(state: AppState) -> Router {
             "/api/v1/projects",
             get(projects::list).post(projects::create),
         )
-        .route("/api/v1/projects/{id}", get(projects::get))
+        .route(
+            "/api/v1/projects/{id}",
+            get(projects::get)
+                .patch(projects::update)
+                .delete(projects::archive),
+        )
         .route(
             "/api/v1/sessions",
             get(sessions::list).post(sessions::create),

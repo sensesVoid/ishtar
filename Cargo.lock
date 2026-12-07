@@ -981,6 +981,7 @@ name = "ishtar-core"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "chrono",
  "ishtar-domain",
  "ishtar-protocol",
  "serde",

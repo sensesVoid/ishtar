@@ -13,7 +13,7 @@ use ishtar_core::config::Settings;
 use ishtar_core::ports::{
     EventStore, MessageRepository, ModelGateway, ProjectRepository, SessionRepository,
 };
-use ishtar_core::services::{ChatService, SessionService};
+use ishtar_core::services::{ChatService, ProjectService, SessionService};
 use ishtar_events::EventBus;
 
 pub use ishtar_core::ports::Readiness;
@@ -89,6 +89,11 @@ impl AppState {
             Arc::clone(&self.projects),
             Arc::clone(&self.gateway),
         )
+    }
+
+    /// The project settings use case, assembled from the ports in state.
+    pub fn project_service(&self) -> ProjectService {
+        ProjectService::new(Arc::clone(&self.projects))
     }
 
     /// The chat streaming use case, assembled from the ports in state.

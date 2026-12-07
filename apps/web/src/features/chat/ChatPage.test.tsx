@@ -424,4 +424,38 @@ describe("ChatPage", () => {
     await waitFor(() => expect(screen.queryByTestId("prompt-error")).toBeNull());
     expect(fake.prompts).toHaveLength(2);
   });
+
+  it("surfaces project context not applied in the inspector (COR-05)", async () => {
+    const projectId = "0192f0c0-0000-7000-8000-0000000000a1";
+    const failedContextSession: Session = {
+      ...session,
+      project_id: projectId,
+      metadata: {
+        project_context: {
+          status: "failed",
+          project_id: projectId,
+          project_name: "Q1 Research",
+          error: "model gateway upstream error 502: instructions unavailable",
+        },
+      },
+    };
+    installFake();
+    server.use(
+      http.get("/api/v1/sessions", () =>
+        HttpResponse.json({ items: [failedContextSession], next_cursor: null }),
+      ),
+      http.get(`/api/v1/sessions/${SESSION_ID}`, () =>
+        HttpResponse.json(failedContextSession),
+      ),
+      // The project is absent from the active list (e.g. archived); the
+      // inspector falls back to the name recorded in the session metadata.
+      http.get("/api/v1/projects", () => HttpResponse.json({ items: [] })),
+    );
+    renderChat();
+
+    const warning = await screen.findByTestId("project-context-warning");
+    expect(warning).toBeVisible();
+    expect(warning).toHaveTextContent("project context not applied");
+    expect(screen.getByText("Q1 Research")).toBeVisible();
+  });
 });

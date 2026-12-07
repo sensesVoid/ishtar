@@ -17,6 +17,26 @@ import { Transcript } from "@/features/chat/Transcript";
 import { useChatStream } from "@/features/chat/use-chat-stream";
 import type { ChatMessage, ModelRef } from "@/features/chat/types";
 
+/** The `project_context` record SessionService stores in session metadata (COR-05). */
+interface ProjectContextMeta {
+  status?: string;
+  project_id?: string | null;
+  project_name?: string;
+  error?: string;
+}
+
+/** Read the project-context record out of a session's free-form metadata. */
+function projectContextMeta(metadata: unknown): ProjectContextMeta | null {
+  if (metadata == null || typeof metadata !== "object" || Array.isArray(metadata)) {
+    return null;
+  }
+  const record = (metadata as Record<string, unknown>).project_context;
+  if (record == null || typeof record !== "object" || Array.isArray(record)) {
+    return null;
+  }
+  return record as ProjectContextMeta;
+}
+
 /** Error text worth showing inline; ApiError carries the server message. */
 function errorMessage(error: unknown, fallback: string): string {
   if (error instanceof ApiError) {
@@ -83,6 +103,19 @@ export function ChatPage() {
     () => projects.data?.items.find((item) => item.id === session?.project_id) ?? null,
     [projects.data, session?.project_id],
   );
+
+  // The inspector resolves the project name from the active list; for an
+  // archived project (absent from that list) fall back to the name recorded
+  // in the session metadata when the context was pushed (COR-05).
+  const contextMeta = projectContextMeta(session?.metadata);
+  const contextNotApplied =
+    session?.project_id != null && contextMeta?.status === "failed";
+  const projectName =
+    project?.name ??
+    (session?.project_id != null && contextMeta?.project_id === session.project_id
+      ? contextMeta.project_name
+      : undefined) ??
+    "No project";
 
   const sessionUsable =
     session?.status === "active" && Boolean(session.opencode_session_id);
@@ -267,9 +300,16 @@ export function ChatPage() {
 
           <div>
             <h2 className="pb-1 text-sm font-semibold">Project</h2>
-            <p className="text-sm text-muted-foreground">
-              {project ? project.name : "No project"}
-            </p>
+            <p className="text-sm text-muted-foreground">{projectName}</p>
+            {contextNotApplied ? (
+              <p
+                className="pt-1 text-sm text-destructive"
+                role="status"
+                data-testid="project-context-warning"
+              >
+                project context not applied.
+              </p>
+            ) : null}
           </div>
 
           <div>

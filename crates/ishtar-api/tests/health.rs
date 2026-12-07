@@ -13,7 +13,7 @@ use ishtar_core::ports::{
     ProviderSummary, RepoError, SessionRepository,
 };
 use ishtar_domain::message::{Message, MessagePart, MessageWithParts, NewMessage, PartType};
-use ishtar_domain::project::{NewProject, Project};
+use ishtar_domain::project::{NewProject, Project, ProjectPatch};
 use ishtar_domain::session::{NewSession, Session, SessionStatus};
 use ishtar_events::EventBus;
 use ishtar_protocol::EventEnvelope;
@@ -45,6 +45,14 @@ impl ProjectRepository for NoProjects {
 
     async fn list(&self, _include_archived: bool) -> Result<Vec<Project>, RepoError> {
         Ok(Vec::new())
+    }
+
+    async fn update(&self, _id: Uuid, _patch: ProjectPatch) -> Result<Project, RepoError> {
+        Err(RepoError::Database("no projects in health tests".into()))
+    }
+
+    async fn archive(&self, _id: Uuid) -> Result<Project, RepoError> {
+        Err(RepoError::Database("no projects in health tests".into()))
     }
 }
 

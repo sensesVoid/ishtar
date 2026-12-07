@@ -10,14 +10,16 @@
 
 use std::sync::Arc;
 
+use ishtar_domain::project::Project;
 use ishtar_domain::session::{NewSession, Session, SessionStatus};
-use serde_json::json;
+use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::ports::{
-    CreateGatewaySession, GatewayError, ModelGateway, ModelRef, ProjectRepository, RepoError,
-    SessionRepository,
+    CreateGatewaySession, GatewayError, InstructionEntry, ModelGateway, ModelRef,
+    ProjectRepository, RepoError, SessionRepository,
 };
+use crate::services::project_service::{cleared_project_context_entries, project_context_entries};
 
 /// Maximum title length, mirrored by the `sessions.title` check constraint.
 pub const MAX_TITLE: usize = 200;
@@ -40,6 +42,10 @@ pub struct CreateSession {
 pub struct UpdateSession {
     pub title: Option<String>,
     pub status: Option<SessionStatus>,
+    /// COR-05: outer `None` = unchanged, `Some(None)` clears the project,
+    /// `Some(Some(id))` moves the session to that project (which re-pushes
+    /// the project context entries to the gateway).
+    pub project_id: Option<Option<Uuid>>,
 }
 
 /// Errors returned by the session use cases.
@@ -105,11 +111,15 @@ impl SessionService {
         let title = validate_new_title(request.title.as_deref())?;
         let model = validate_model(request.model.clone())?;
 
-        if let Some(project_id) = request.project_id
-            && self.projects.get(project_id).await?.is_none()
-        {
-            return Err(SessionServiceError::NotFound);
-        }
+        // Resolve the project up front: it must exist, and COR-05 pushes its
+        // context into the new OpenCode session once provisioning succeeds.
+        let project = match request.project_id {
+            Some(project_id) => match self.projects.get(project_id).await? {
+                Some(project) => Some(project),
+                None => return Err(SessionServiceError::NotFound),
+            },
+            None => None,
+        };
 
         let provisioning = self
             .sessions
@@ -162,7 +172,13 @@ impl SessionService {
             )
             .await
         {
-            Ok(session) => Ok(session),
+            Ok(session) => {
+                let session = match &project {
+                    Some(project) => self.apply_project_context(session, project).await,
+                    None => session,
+                };
+                Ok(session)
+            }
             Err(RepoError::Conflict(message)) => {
                 // Duplicate opencode_session_id: the mapping is rejected.
                 // Record this attempt as failed rather than leaving it in
@@ -255,6 +271,27 @@ impl SessionService {
             session = self.rename(id, title).await?;
         }
 
+        // COR-05: a project change re-pushes the project context entries to
+        // the gateway (or clears them when the project is removed). A push
+        // failure is recorded on the session metadata and logged; it never
+        // blocks the update.
+        if let Some(new_project_id) = update.project_id
+            && new_project_id != session.project_id
+        {
+            let project = match new_project_id {
+                Some(project_id) => match self.projects.get(project_id).await? {
+                    Some(project) => Some(project),
+                    None => return Err(SessionServiceError::NotFound),
+                },
+                None => None,
+            };
+            session = self.sessions.set_project(id, new_project_id).await?;
+            session = match &project {
+                Some(project) => self.apply_project_context(session, project).await,
+                None => self.clear_project_context(session).await,
+            };
+        }
+
         match update.status {
             None => Ok(session),
             Some(SessionStatus::Archived) => self.archive(id).await,
@@ -278,6 +315,81 @@ impl SessionService {
             // Provisioning/Failed were rejected above.
             Some(SessionStatus::Provisioning | SessionStatus::Failed) => {
                 unreachable!("lifecycle-managed statuses rejected above")
+            }
+        }
+    }
+
+    /// Push a project's context entries into the session's OpenCode session
+    /// (COR-05). A gateway failure does not block chat: it is logged and
+    /// recorded as `metadata.project_context.status = "failed"` so the
+    /// inspector can surface "project context not applied."
+    async fn apply_project_context(&self, session: Session, project: &Project) -> Session {
+        let applied = json!({
+            "status": "applied",
+            "project_id": project.id,
+            "project_name": project.name,
+        });
+        self.push_project_context(session, project_context_entries(project), applied)
+            .await
+    }
+
+    /// Clear a previously applied project context (the session's project was
+    /// removed) by pushing empty entries under the same keys.
+    async fn clear_project_context(&self, session: Session) -> Session {
+        let cleared = json!({
+            "status": "cleared",
+            "project_id": null,
+        });
+        self.push_project_context(session, cleared_project_context_entries(), cleared)
+            .await
+    }
+
+    /// Send `entries` to the gateway and record the outcome on the session
+    /// metadata either way. Never fails the caller: recording errors are
+    /// logged and the pre-push session is returned.
+    async fn push_project_context(
+        &self,
+        session: Session,
+        entries: Vec<InstructionEntry>,
+        applied: Value,
+    ) -> Session {
+        let Some(opencode_session_id) = session.opencode_session_id.clone() else {
+            return session;
+        };
+        let outcome = match self
+            .gateway
+            .set_instructions(&opencode_session_id, entries)
+            .await
+        {
+            Ok(()) => applied,
+            Err(error) => {
+                tracing::warn!(
+                    session_id = %session.id,
+                    opencode_session_id = %opencode_session_id,
+                    error = %error,
+                    "project context not applied; session remains usable"
+                );
+                let mut failed = applied;
+                if let Some(object) = failed.as_object_mut() {
+                    object.insert("status".to_owned(), json!("failed"));
+                    object.insert("error".to_owned(), json!(error.to_string()));
+                }
+                failed
+            }
+        };
+        match self
+            .sessions
+            .merge_metadata(session.id, "project_context", outcome)
+            .await
+        {
+            Ok(updated) => updated,
+            Err(error) => {
+                tracing::warn!(
+                    session_id = %session.id,
+                    error = %error,
+                    "failed to record project context status on session metadata"
+                );
+                session
             }
         }
     }
