@@ -13,6 +13,7 @@ pub use ports::{
     RepoError, SessionRepository,
 };
 pub use services::{
-    ChatService, ChatServiceError, CreateSession, PromptOutcome, PromptRequest, SessionService,
-    SessionServiceError, UpdateSession,
+    ChatService, ChatServiceError, CreateSession, ProjectService, ProjectServiceError,
+    PromptOutcome, PromptRequest, SessionService, SessionServiceError, UpdateProject,
+    UpdateSession, cleared_project_context_entries, project_context_entries,
 };

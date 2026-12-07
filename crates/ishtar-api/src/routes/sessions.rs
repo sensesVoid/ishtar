@@ -8,8 +8,8 @@ use axum::response::{IntoResponse, Response};
 use ishtar_core::ports::ModelRef;
 use ishtar_core::services::{CreateSession, SessionServiceError, UpdateSession};
 use ishtar_domain::session::SessionStatus;
-use serde::Deserialize;
-use serde_json::json;
+use serde::{Deserialize, Deserializer};
+use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::error::ApiError;
@@ -42,6 +42,12 @@ pub struct UpdateSessionRequest {
     /// Parsed strictly; unknown statuses are a validation error.
     #[serde(default)]
     pub status: Option<String>,
+    /// COR-05 project change: absent = unchanged, explicit `null` removes the
+    /// session from its project, a UUID moves it (and re-pushes the new
+    /// project's context entries to the gateway). Plain `Option<Option<_>>`
+    /// cannot tell absent from `null`, hence the custom deserializer below.
+    #[serde(default, deserialize_with = "de_option_option_uuid")]
+    pub project_id: Option<Option<Uuid>>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -119,7 +125,7 @@ pub async fn get(
     Ok(Json(session).into_response())
 }
 
-/// `PATCH /api/v1/sessions/{id}` with `{title?, status?}`
+/// `PATCH /api/v1/sessions/{id}` with `{title?, status?, project_id?}`
 pub async fn update(
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
@@ -133,6 +139,7 @@ pub async fn update(
             UpdateSession {
                 title: request.title,
                 status,
+                project_id: request.project_id,
             },
         )
         .await
@@ -152,6 +159,24 @@ pub async fn delete(
         .await
         .map_err(map_service_error)?;
     Ok(Json(session).into_response())
+}
+
+/// Deserialise a present `uuid | null` PATCH field: `null` becomes
+/// `Some(None)` (clear) and a UUID string `Some(Some(..))`. Absent fields
+/// never reach this function and take the `Default` (`None`, unchanged).
+fn de_option_option_uuid<'de, D>(deserializer: D) -> Result<Option<Option<Uuid>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    match Value::deserialize(deserializer)? {
+        Value::Null => Ok(Some(None)),
+        Value::String(value) => Uuid::parse_str(&value)
+            .map(|id| Some(Some(id)))
+            .map_err(|_| serde::de::Error::custom("project_id must be a UUID or null")),
+        _ => Err(serde::de::Error::custom(
+            "project_id must be a UUID or null",
+        )),
+    }
 }
 
 /// Resolve the `model` object or the flat `model_provider`/`model_id` pair.

@@ -2,6 +2,7 @@
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use uuid::Uuid;
 
 /// Lifecycle status of a project.
@@ -38,6 +39,9 @@ pub struct Project {
     pub description: Option<String>,
     pub instructions: String,
     pub status: ProjectStatus,
+    /// Free-form project metadata (COR-05); defaults to `{}`.
+    #[serde(default)]
+    pub metadata: Value,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
     pub archived_at: Option<DateTime<Utc>>,
@@ -49,4 +53,13 @@ pub struct NewProject {
     pub name: String,
     pub description: Option<String>,
     pub instructions: String,
+}
+
+/// PATCH input for a project: `None` leaves a field unchanged, while
+/// `Some(None)` for `description` clears it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ProjectPatch {
+    pub name: Option<String>,
+    pub description: Option<Option<String>>,
+    pub instructions: Option<String>,
 }

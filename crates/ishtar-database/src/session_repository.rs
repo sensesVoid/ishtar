@@ -379,4 +379,50 @@ impl SessionRepository for PgSessionRepository {
         self.publish(event, appended);
         Ok(row.into_domain())
     }
+
+    async fn set_project(&self, id: Uuid, project_id: Option<Uuid>) -> Result<Session, RepoError> {
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        let row = sqlx::query_as::<_, SessionRow>(&format!(
+            "UPDATE sessions SET project_id = $2, updated_at = now() \
+             WHERE id = $1 RETURNING {SELECT_COLUMNS}"
+        ))
+        .bind(id)
+        .bind(project_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(db_err)?;
+
+        let event = NewEventRow {
+            id: Uuid::now_v7(),
+            r#type: "session.updated".to_owned(),
+            aggregate_type: "session".to_owned(),
+            aggregate_id: id,
+            payload: serde_json::json!({ "id": id, "project_id": project_id }),
+        };
+        let appended = append_event(&mut *tx, &event).await.map_err(db_err)?;
+        tx.commit().await.map_err(db_err)?;
+        self.publish(event, appended);
+        Ok(row.into_domain())
+    }
+
+    async fn merge_metadata(
+        &self,
+        id: Uuid,
+        key: &str,
+        value: Value,
+    ) -> Result<Session, RepoError> {
+        // Internal bookkeeping: merge one key into `metadata` with no event.
+        let row = sqlx::query_as::<_, SessionRow>(&format!(
+            "UPDATE sessions SET metadata = jsonb_set(COALESCE(metadata, '{{}}'::jsonb), \
+             ARRAY[$2], $3::jsonb, true) \
+             WHERE id = $1 RETURNING {SELECT_COLUMNS}"
+        ))
+        .bind(id)
+        .bind(key)
+        .bind(&value)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(row.into_domain())
+    }
 }

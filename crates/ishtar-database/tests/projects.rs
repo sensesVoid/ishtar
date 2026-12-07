@@ -2,7 +2,7 @@
 
 use ishtar_core::ports::ProjectRepository;
 use ishtar_database::{MIGRATOR, PgProjectRepository};
-use ishtar_domain::project::NewProject;
+use ishtar_domain::project::{NewProject, ProjectPatch};
 use ishtar_events::EventBus;
 use sqlx::PgPool;
 use tokio::sync::broadcast::error::TryRecvError;
@@ -81,4 +81,56 @@ async fn create_publishes_project_created_after_commit(pool: PgPool) {
 
     // Nothing else was published for this create.
     assert!(matches!(live.try_recv(), Err(TryRecvError::Empty)));
+}
+
+#[sqlx::test]
+async fn update_and_archive_publish_after_commit(pool: PgPool) {
+    MIGRATOR.run(&pool).await.unwrap();
+
+    let bus = EventBus::new();
+    let mut live = bus.subscribe();
+    let repo = PgProjectRepository::new(pool.clone(), bus);
+
+    let created = repo
+        .create(NewProject {
+            name: "Live".into(),
+            description: Some("before".into()),
+            instructions: "old".into(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(live.recv().await.unwrap().r#type, "project.created");
+    assert_eq!(created.metadata, serde_json::json!({}));
+
+    let updated = repo
+        .update(
+            created.id,
+            ProjectPatch {
+                name: Some("Live II".into()),
+                description: Some(None),
+                instructions: Some("new".into()),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(updated.name, "Live II");
+    assert_eq!(updated.description, None);
+    assert_eq!(updated.instructions, "new");
+
+    let event = live.recv().await.expect("project.updated published");
+    assert_eq!(event.r#type, "project.updated");
+    assert_eq!(event.aggregate.id, created.id);
+    assert_eq!(event.data["name"], "Live II");
+
+    let archived = repo.archive(created.id).await.unwrap();
+    assert_eq!(archived.status.as_str(), "archived");
+    assert!(archived.archived_at.is_some());
+
+    let event = live.recv().await.expect("project.archived published");
+    assert_eq!(event.r#type, "project.archived");
+    assert_eq!(event.aggregate.id, created.id);
+
+    // The default list hides it; include_archived shows it.
+    assert!(repo.list(false).await.unwrap().is_empty());
+    assert_eq!(repo.list(true).await.unwrap().len(), 1);
 }

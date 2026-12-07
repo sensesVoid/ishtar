@@ -2,6 +2,7 @@
 
 use async_trait::async_trait;
 use ishtar_domain::session::{NewSession, Session, SessionStatus};
+use serde_json::Value;
 use uuid::Uuid;
 
 use super::RepoError;
@@ -55,4 +56,30 @@ pub trait SessionRepository: Send + Sync {
     /// Undo an archive: set `active`, clear `archived_at`, append
     /// `session.updated`.
     async fn restore(&self, id: Uuid) -> Result<Session, RepoError>;
+    /// Move a session to another project (or clear its project with `None`),
+    /// appending `session.updated` in the same transaction. The default keeps
+    /// existing fakes compiling; the Postgres repository overrides it.
+    async fn set_project(
+        &self,
+        _id: Uuid,
+        _project_id: Option<Uuid>,
+    ) -> Result<Session, RepoError> {
+        Err(RepoError::Database(
+            "set_project is not implemented by this repository".to_owned(),
+        ))
+    }
+    /// Merge one key into the session `metadata` JSONB without emitting an
+    /// event (internal bookkeeping such as the project-context status the
+    /// inspector surfaces). The default keeps existing fakes compiling; the
+    /// Postgres repository overrides it.
+    async fn merge_metadata(
+        &self,
+        _id: Uuid,
+        _key: &str,
+        _value: Value,
+    ) -> Result<Session, RepoError> {
+        Err(RepoError::Database(
+            "merge_metadata is not implemented by this repository".to_owned(),
+        ))
+    }
 }

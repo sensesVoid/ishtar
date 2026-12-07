@@ -1,4 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { Link } from "react-router-dom";
 import { toast } from "sonner";
 
 import {
@@ -86,7 +87,12 @@ export function ProjectsPage() {
                   data-testid="project-row"
                 >
                   <div>
-                    <span className="font-medium">{project.name}</span>
+                    <Link
+                      to={`/projects/${project.id}`}
+                      className="font-medium hover:underline"
+                    >
+                      {project.name}
+                    </Link>
                     {project.description ? (
                       <p className="text-sm text-muted-foreground">
                         {project.description}
