@@ -1,0 +1,1219 @@
+# ISHTAR — Product Requirements Document (PRD)
+
+**Version:** 1.0  
+**Status:** Initial specification  
+**Product type:** Personal Agentic Operating System  
+**Platform:** Web application  
+**Frontend:** React + TypeScript  
+**Backend:** Rust  
+**Generative UI:** OpenUI  
+**Primary memory:** Mem_Gods  
+**Model gateway:** Existing OpenCode gateway  
+**Architecture:** Modular monolith with independent background workers
+
+---
+
+# 1. Product Overview
+
+## 1.1 Product Vision
+
+ISHTAR is a personal Agentic Operating System designed to coordinate AI models, autonomous agents, tools, skills, memory, projects, workflows, and integrations through a unified generative interface.
+
+It is not simply a chatbot with additional features.
+
+ISHTAR should function as an intelligent working environment where the user can:
+
+- Define goals and delegate work to AI agents.
+- Build and manage specialized agents.
+- Assemble agents into collaborative teams.
+- Connect external services, APIs, MCP servers, and tools.
+- Create and execute automated workflows.
+- Schedule recurring and conditional tasks.
+- Maintain persistent, evolving memory.
+- Generate interactive interfaces dynamically through OpenUI.
+- Produce useful deliverables such as reports, code, datasets, and documents.
+- Monitor, approve, interrupt, and control autonomous execution.
+
+The system should prioritize accomplishing objectives over simply responding to prompts.
+
+## 1.2 Core Philosophy
+
+ISHTAR follows six principles:
+
+1. **Goal-oriented:** Users describe desired outcomes rather than manually orchestrating every operation.
+2. **Agentic:** Agents can plan, execute, delegate, evaluate, and deliver results.
+3. **Generative:** The interface can dynamically adapt to the user's task.
+4. **Persistent:** Sessions, tasks, memory, and artifacts survive restarts.
+5. **Extensible:** New capabilities can be added through tools, plugins, skills, MCP, and integrations.
+6. **Human-controlled:** Autonomy operates within explicit permissions, budgets, and approval policies.
+
+## 1.3 Target User
+
+Initially, ISHTAR is a single-user personal operating environment.
+
+The architecture should not prevent future multi-user support, but multi-tenancy is not an MVP requirement.
+
+---
+
+# 2. Product Goals and Success Criteria
+
+## 2.1 Primary Goals
+
+| Goal | Expected outcome |
+|---|---|
+| Unified AI workspace | One interface for models, agents, tools, and projects |
+| Autonomous execution | Agents can complete bounded objectives |
+| Generative interface | AI can generate useful interactive task-specific UIs |
+| Persistent memory | Relevant context is automatically available |
+| Extensibility | New capabilities can be integrated without redesigning the core |
+| Automation | Tasks can execute on schedules and triggers |
+| Deliverables | Work produces persistent, accessible artifacts |
+| Control | User can inspect, approve, cancel, and audit operations |
+
+## 2.2 Initial Success Metrics
+
+These are engineering targets to validate through testing, not guaranteed performance.
+
+- Initial application load below 3 seconds under the target deployment environment.
+- Common local database operations below 100 ms.
+- Interface interactions below 100 ms where practical.
+- Agent execution state persisted across application restarts.
+- All tool executions recorded in an audit trail.
+- No unauthorized execution of restricted actions.
+- Generated interfaces render progressively while streaming.
+- User can create and execute a basic agent without editing source code.
+
+---
+
+# 3. System Architecture Decisions
+
+These decisions define the initial technical direction.
+
+| Component | Decision |
+|---|---|
+| Application | Web |
+| Frontend | React + TypeScript |
+| Backend | Rust |
+| API framework | Axum |
+| Async runtime | Tokio |
+| Database | PostgreSQL |
+| Database access | SQLx |
+| UI generation | OpenUI |
+| Model access | Existing OpenCode gateway |
+| Primary memory | Mem_Gods |
+| Secondary knowledge system | SQAC, optional future integration |
+| Agent execution | Rust orchestration engine |
+| Scheduling | Persistent scheduler and background worker |
+| Event delivery | Server-Sent Events; WebSockets where needed |
+| Artifact storage | Filesystem initially, object storage when needed |
+| Deployment | Static web frontend + persistent Rust backend |
+
+## 3.1 Architecture Principle
+
+Start with a modular Rust monolith rather than microservices.
+
+Keep domain modules independently testable and define clear interfaces between them. Background workers should be separately executable processes where necessary.
+
+Do not introduce distributed infrastructure until real workload requires it.
+
+---
+
+# 4. Application Interface
+
+## 4.1 Navigation Structure
+
+ISHTAR should use a simple, understandable sidebar with clearly grouped capabilities.
+
+### Home
+- Overview
+- Activity
+- Notifications
+
+### Workspace
+- Chat
+- Sessions
+- Projects
+- Artifacts
+
+### Intelligence
+- Agent Manager
+- Agent Teams
+- Skills
+- Memory Manager
+
+### Automation
+- Workflows
+- Schedules
+- Execution History
+
+### Integrations
+- Model Providers
+- Connections
+- Plugins
+- MCP Servers
+- Tool Registry
+
+### System
+- Approvals
+- Logs and Monitoring
+- Settings
+
+The navigation should remain consistent across the application.
+
+## 4.2 Main Workspace
+
+The primary working environment should have three logical regions:
+
+**Left:** Navigation and session history.
+
+**Center:** Chat and generative workspace.
+
+**Right:** Contextual inspector, which can display:
+- Active agent.
+- Selected model.
+- Project context.
+- Agent activity.
+- Tool execution.
+- Memory references.
+- Generated artifacts.
+- Approval requests.
+
+The right panel should be collapsible to preserve working space.
+
+## 4.3 Generative UI
+
+OpenUI should enable ISHTAR to generate task-specific interactive interfaces.
+
+Examples:
+- Research comparison dashboards.
+- Agent monitoring panels.
+- Workflow visualizations.
+- Project progress boards.
+- Data tables and charts.
+- Configuration forms.
+- Interactive reports.
+- Approval interfaces.
+
+The interface must use an approved component registry.
+
+The model must not be allowed to generate and execute arbitrary JavaScript, raw HTML, or unrestricted backend operations.
+
+Generated UI actions must be classified into:
+
+- **UI actions:** Local interface interactions, such as sorting or filtering.
+- **Backend actions:** Validated requests to authorized backend capabilities.
+
+All backend actions must pass through authentication, authorization, validation, and audit logging.
+
+---
+
+# 5. Chat and Session Management
+
+## FR-01: Chat Interface
+
+The chat interface must support:
+
+- Streaming model responses.
+- Markdown and code rendering.
+- OpenUI-generated interfaces.
+- File and artifact attachments.
+- Model selection.
+- Agent selection.
+- Project context.
+- Tool execution visibility.
+- Stop and cancel operations.
+- Retry and regenerate.
+- Message editing.
+- Session branching.
+- Artifact generation.
+- Memory inspection.
+
+## FR-02: Model Selector
+
+ISHTAR must use the existing OpenCode gateway as its initial model access layer.
+
+Requirements:
+
+- Retrieve available providers and models.
+- Display model capabilities when available.
+- Allow model selection per conversation.
+- Allow model selection per agent.
+- Support provider switching.
+- Preserve gateway credentials outside frontend storage.
+- Display provider errors and unavailable models.
+- Support model profiles and future routing policies.
+
+ISHTAR must not duplicate provider authentication or attempt to replace OpenCode's model-management functionality.
+
+## FR-03: Sessions
+
+Users must be able to:
+
+- Create sessions.
+- Rename sessions.
+- Archive sessions.
+- Search session history.
+- Restore previous sessions.
+- Associate sessions with projects.
+- Associate sessions with agents and tasks.
+- Resume active executions where supported.
+
+ISHTAR should store application-level session metadata and references to provider sessions rather than unnecessarily duplicating entire provider transcripts.
+
+---
+
+# 6. Projects and Workspaces
+
+## FR-04: Project Management
+
+A project is a persistent workspace for related objectives, conversations, agents, files, and artifacts.
+
+Each project should support:
+
+- Name and description.
+- Project instructions.
+- Project-specific memory scope.
+- Associated sessions.
+- Associated agents.
+- Skills and tools.
+- Files and artifacts.
+- Active tasks.
+- Project activity.
+- Project-level permissions.
+
+Agents must be able to receive project context according to their assigned access scope.
+
+---
+
+# 7. Agent Management
+
+## FR-05: Agent Manager
+
+Users must be able to create, configure, test, activate, pause, and deactivate agents.
+
+Each agent must have:
+
+| Field | Description |
+|---|---|
+| ID | Unique identifier |
+| Name | Agent name |
+| Description | Purpose and responsibilities |
+| Role | Functional specialization |
+| Instructions | System-level behavior instructions |
+| Model profile | Preferred model or routing profile |
+| Skills | Assigned reusable capabilities |
+| Tools | Authorized tools |
+| Memory scope | Accessible memory |
+| Permissions | Allowed operations |
+| Objective | Current assigned goal |
+| Success criteria | Conditions for successful completion |
+| Execution limits | Time, token, and tool limits |
+| Status | Active, paused, disabled |
+| Version | Configuration version |
+
+## FR-06: Agent Execution
+
+An agent must be able to:
+
+1. Receive an objective.
+2. Understand the requested outcome.
+3. Retrieve relevant memory.
+4. Create an execution plan.
+5. Identify required tools and skills.
+6. Execute authorized operations.
+7. Delegate bounded subtasks when permitted.
+8. Validate its results.
+9. Generate deliverables.
+10. Report completion or failure.
+
+An agent must not be considered successful merely because it produced a response. Success must be measured against its defined criteria.
+
+## FR-07: Agent Teams
+
+Future agent teams should support:
+
+- Team creation.
+- Role assignment.
+- Task delegation.
+- Shared project context.
+- Controlled communication.
+- Dependency tracking.
+- Team-level objectives.
+- Consolidated results.
+
+Multi-agent collaboration should be introduced after reliable single-agent execution.
+
+---
+
+# 8. Memory Management
+
+## FR-08: Primary Memory — Mem_Gods
+
+Mem_Gods is the selected primary runtime memory system for ISHTAR.
+
+Its intended responsibility is to make relevant memory available to agents automatically during execution.
+
+The initial integration should investigate and implement:
+
+- Persistent facts.
+- Agent state.
+- Skills and associated triggers.
+- Task context.
+- Episodic memory.
+- Relevance-based retrieval.
+- Session initialization.
+- Memory inspection.
+- Memory provenance.
+- Controlled memory updates.
+
+Mem_Gods uses SQLite-backed memory with a hypervector-based retrieval sidecar, according to its project documentation.
+
+The implementation must verify current APIs, runtime compatibility, performance, and integration behavior before depending on specific internal interfaces.
+
+### Memory ownership
+
+ISHTAR must maintain a clear distinction between:
+
+- Memory owned by ISHTAR.
+- Memory owned by Mem_Gods.
+- Runtime context injected into an agent.
+- Temporary execution state.
+- Provider conversation history.
+
+Avoid maintaining multiple competing copies of the same memory.
+
+Every memory record should have an identifiable source, timestamp, scope, and lifecycle.
+
+## 8.1 Memory Manager UI
+
+Users should be able to:
+
+- Browse memories.
+- Search memories.
+- Inspect memory provenance.
+- View associated agents and projects.
+- Correct inaccurate information.
+- Archive or invalidate memories.
+- Inspect memory retrieval activity.
+- View memory usage.
+- Control which memory scopes agents can access.
+
+## 8.2 SQAC — Future Integration
+
+SQAC is not required for the first release.
+
+It may later be introduced as a portable knowledge-cartridge system for:
+
+- Curated knowledge.
+- Agent profiles.
+- Skills.
+- Project knowledge.
+- Structured knowledge exchange.
+- Import and export.
+
+SQAC and Mem_Gods overlap in several memory capabilities. ISHTAR must therefore establish explicit ownership rules before integrating both.
+
+No automatic bidirectional synchronization should be implemented initially.
+
+The memory layer must use adapters so that either system can be replaced without rewriting the agent orchestration engine.
+
+---
+
+# 9. Skills and Tool Registry
+
+## FR-09: Skills
+
+Skills are reusable capability definitions that describe how an agent should perform a particular type of task.
+
+Each skill should support:
+
+- Name and description.
+- Instructions.
+- Trigger conditions.
+- Input requirements.
+- Expected output.
+- Version.
+- Dependencies.
+- Permissions.
+- Installation and activation state.
+
+Skills must be assignable to individual agents and teams.
+
+## FR-10: Tool Registry
+
+Tools are executable capabilities available to authorized agents.
+
+Examples include:
+
+- File operations.
+- Web research.
+- Browser automation.
+- Data analysis.
+- Code execution.
+- API requests.
+- Database operations.
+- Notifications.
+- External service integrations.
+
+Each tool must define:
+
+- Unique ID.
+- Name and description.
+- Input schema.
+- Output schema.
+- Permission requirements.
+- Execution handler.
+- Timeout.
+- Risk classification.
+- Audit requirements.
+
+Tools must not automatically become available to every agent. Access must be explicitly assigned.
+
+---
+
+# 10. Connections, Plugins, and MCP
+
+## FR-11: Connections
+
+ISHTAR must provide a centralized interface for managing external service connections.
+
+Examples:
+
+- OpenCode.
+- Model providers.
+- GitHub.
+- Google services.
+- External APIs.
+- Databases.
+- Storage providers.
+
+Requirements:
+
+- Connection setup.
+- Credential configuration.
+- Connection testing.
+- Enable/disable.
+- Permission management.
+- Connection health.
+- Credential rotation where supported.
+
+Secrets must remain server-side and must never be exposed in generated UI or model prompts unless explicitly required and safely handled.
+
+## FR-12: Plugins
+
+The plugin system must allow ISHTAR to acquire additional capabilities without changing its core architecture.
+
+Potential plugin types:
+
+1. MCP integrations.
+2. Native Rust extensions.
+3. WASM extensions.
+4. Restricted HTTP integrations.
+5. Isolated Python integrations.
+6. OpenCode-related extensions.
+
+Each plugin should declare:
+
+- ID and version.
+- Description.
+- Capabilities.
+- Dependencies.
+- Permissions.
+- Configuration schema.
+- Execution method.
+
+Plugins must have an explicit lifecycle:
+
+Discovered → Installed → Configured → Enabled → Disabled → Uninstalled.
+
+Arbitrary native code must not be loaded directly into the core process without a trusted installation and security model.
+
+## FR-13: MCP
+
+MCP servers should be registered and managed independently.
+
+Requirements:
+
+- Server configuration.
+- Authentication.
+- Tool discovery.
+- Capability discovery.
+- Permission assignment.
+- Connection health.
+- Execution logging.
+- Enable/disable.
+- Error reporting.
+
+Treat external MCP servers as untrusted integrations.
+
+---
+
+# 11. Automation and Scheduling
+
+## FR-14: Workflow Engine
+
+Users should eventually be able to build workflows from reusable steps.
+
+A workflow may include:
+
+- Trigger.
+- Agent execution.
+- Tool execution.
+- Conditional branches.
+- Data transformations.
+- Human approval.
+- Artifact generation.
+- Completion notification.
+
+Workflows must support execution history and error recovery.
+
+## FR-15: Scheduler
+
+ISHTAR must support persistent scheduled jobs.
+
+Examples:
+
+- Daily research.
+- Weekly reports.
+- Recurring data analysis.
+- Scheduled agent tasks.
+- Periodic project reviews.
+
+Requirements:
+
+- Cron expressions.
+- Timezone support.
+- Start and end dates.
+- Enable/disable.
+- Execution history.
+- Failure handling.
+- Retry policies.
+- Missed-job handling.
+- Manual execution.
+
+Scheduled jobs must be stored persistently and must survive application restarts.
+
+The scheduler must execute through a persistent backend worker, not the browser.
+
+---
+
+# 12. Artifacts
+
+## FR-16: Artifact Manager
+
+Agents should produce useful deliverables that can be stored and reused.
+
+Supported artifact categories:
+
+- Documents.
+- Markdown.
+- Code.
+- Data files.
+- Reports.
+- Charts.
+- Generated interfaces.
+- Images.
+- Other supported file types.
+
+Requirements:
+
+- Persistent storage.
+- Project association.
+- Version history.
+- Metadata.
+- Preview.
+- Download.
+- Search.
+- Agent and task provenance.
+- Creation timestamps.
+
+Large files should be stored outside the relational database.
+
+---
+
+# 13. Autonomy and Permission Management
+
+## FR-17: Hybrid Autonomy
+
+ISHTAR should operate with hybrid autonomy.
+
+Agents can perform approved low-risk operations independently, while sensitive operations require user approval.
+
+### Permission categories
+
+| Category | Default behavior |
+|---|---|
+| Read and search | Automatic |
+| Analyze and summarize | Automatic |
+| Draft documents | Automatic |
+| Create temporary artifacts | Automatic within assigned workspace |
+| Modify project files | Permission-dependent |
+| Install tools or plugins | Approval required |
+| Send external messages | Approval required |
+| Delete important data | Approval required |
+| Change permissions | Approval required |
+| Modify protected system instructions | Approval required |
+
+The user must be able to configure policies.
+
+### Approval requirements
+
+An approval request must contain:
+
+- Requested action.
+- Agent identity.
+- Reason.
+- Target resource.
+- Expected changes.
+- Relevant arguments.
+- Risk classification.
+
+Approval must be bound to the exact action and payload reviewed by the user. If the action changes, a new approval is required.
+
+Agents must never grant themselves additional permissions.
+
+---
+
+# 14. Agent Learning and Evolution
+
+## FR-18: Controlled Improvement
+
+ISHTAR should support a controlled improvement loop.
+
+1. Observe execution.
+2. Evaluate the outcome.
+3. Identify recurring failures.
+4. Propose an improvement.
+5. Generate revised instructions, skills, or configurations.
+6. Test the proposed change.
+7. Request approval when required.
+8. Publish a new version.
+9. Monitor the results.
+
+Agents may propose improvements, but must not silently rewrite protected instructions, change permissions, or modify the core runtime.
+
+All configuration changes must be versioned and reversible.
+
+---
+
+# 15. Execution Engine
+
+## FR-19: Task Lifecycle
+
+Every agent task must have a persistent execution state.
+
+Initial states:
+
+- CREATED
+- PLANNING
+- READY
+- RUNNING
+- WAITING_APPROVAL
+- WAITING_DEPENDENCY
+- VALIDATING
+- COMPLETED
+- FAILED
+- CANCELLED
+- EXPIRED
+
+Execution records must include:
+
+- Task ID.
+- Agent ID.
+- Project ID.
+- Objective.
+- Plan.
+- Status.
+- Start and end timestamps.
+- Tool calls.
+- Approval requests.
+- Output references.
+- Errors.
+- Token and cost information when available.
+
+## FR-20: Execution Observability
+
+The user must be able to inspect:
+
+- What an agent is doing.
+- Which model it is using.
+- Which tools it invoked.
+- What memory it retrieved.
+- Which tasks it delegated.
+- Whether it is waiting for approval.
+- Whether it completed successfully.
+- What deliverables it produced.
+
+Critical execution events must be persisted before being broadcast to the frontend.
+
+---
+
+# 16. Technical Architecture
+
+## 16.1 Frontend
+
+Recommended stack:
+
+- React.
+- TypeScript.
+- Vite.
+- Tailwind CSS.
+- shadcn/ui.
+- OpenUI React packages.
+- React Router.
+- TanStack Query.
+- Zustand.
+- React Hook Form.
+- Zod.
+- React Flow.
+- ECharts.
+- Lucide icons.
+- Vitest.
+- Playwright.
+
+Frontend modules should be organized by feature, not by generic component type alone.
+
+Suggested structure:
+
+```text
+apps/web/src/
+  app/
+    router/
+    providers/
+    layouts/
+  components/
+    ui/
+    navigation/
+    chat/
+    openui/
+    shared/
+  features/
+    dashboard/
+    sessions/
+    projects/
+    agents/
+    teams/
+    skills/
+    memory/
+    tools/
+    connections/
+    plugins/
+    workflows/
+    scheduler/
+    approvals/
+    artifacts/
+  hooks/
+  stores/
+  services/
+  lib/
+  types/
+```
+
+## 16.2 Backend
+
+Rust workspace:
+
+```text
+apps/
+  api/
+  worker/
+
+crates/
+  ishtar-core/
+  ishtar-domain/
+  ishtar-protocol/
+  ishtar-database/
+  ishtar-api/
+  ishtar-events/
+  ishtar-models/
+  ishtar-openui/
+  ishtar-agents/
+  ishtar-orchestrator/
+  ishtar-memory/
+  ishtar-tools/
+  ishtar-mcp/
+  ishtar-plugins/
+  ishtar-workflows/
+  ishtar-scheduler/
+  ishtar-artifacts/
+  ishtar-approvals/
+  ishtar-security/
+
+integrations/
+  opencode/
+  mem-gods/
+  sqac/
+
+migrations/
+infrastructure/
+docs/
+tests/
+
+Cargo.toml
+pnpm-workspace.yaml
+docker-compose.yml
+README.md
+```
+
+The protocol crate should contain shared, versioned data contracts for API, workers, and extensions.
+
+## 16.3 Rust Dependencies
+
+Initial candidates:
+
+- Tokio — asynchronous runtime.
+- Axum — HTTP API.
+- Reqwest — HTTP client.
+- Serde — serialization.
+- SQLx — database access.
+- Tracing — observability.
+- Thiserror and anyhow — error handling.
+- UUID — identifiers.
+- JSON Schema validation — structured inputs.
+- Persistent scheduler library — scheduled execution.
+- Wasmtime — future WASM plugin isolation.
+
+Dependencies must be reviewed, pinned, and tested before adoption.
+
+## 16.4 Database
+
+PostgreSQL is the primary application database.
+
+Initial entities:
+
+```text
+users
+user_settings
+projects
+sessions
+messages
+agents
+agent_versions
+agent_teams
+team_members
+skills
+tools
+connections
+plugins
+mcp_servers
+tasks
+executions
+execution_events
+tool_calls
+approvals
+workflows
+scheduled_jobs
+artifacts
+artifact_versions
+audit_logs
+```
+
+Memory-specific storage should remain under the selected memory adapter's ownership unless there is a deliberate integration reason to mirror metadata.
+
+Use UUIDs, UTC timestamps, foreign keys, migrations, and user/project scoping.
+
+## 16.5 API
+
+Use versioned API namespaces:
+
+```text
+/api/v1/auth
+/api/v1/settings
+/api/v1/models
+/api/v1/providers
+/api/v1/sessions
+/api/v1/messages
+/api/v1/projects
+/api/v1/agents
+/api/v1/teams
+/api/v1/skills
+/api/v1/memories
+/api/v1/tools
+/api/v1/plugins
+/api/v1/connections
+/api/v1/mcp
+/api/v1/tasks
+/api/v1/executions
+/api/v1/approvals
+/api/v1/workflows
+/api/v1/schedules
+/api/v1/artifacts
+/api/v1/system
+```
+
+Use REST for normal operations and Server-Sent Events for streaming execution updates.
+
+WebSockets should be added only where genuine bidirectional communication is needed.
+
+---
+
+# 17. Security and Reliability
+
+## NFR-01: Security
+
+- Secrets stored server-side.
+- Encrypted credentials.
+- Authentication and authorization.
+- Per-agent tool permissions.
+- Project-level access scopes.
+- Input validation.
+- Rate limiting.
+- Audit logs.
+- Restricted execution environments.
+- MCP permission boundaries.
+- Safe plugin execution.
+- Approval for sensitive actions.
+
+## NFR-02: Reliability
+
+- Persistent tasks and schedules.
+- Recoverable execution state.
+- Explicit retry policies.
+- Idempotency for operations that may be retried.
+- Database migrations.
+- Backup and restore procedures.
+- Graceful worker shutdown.
+- Provider timeout and failure handling.
+
+## NFR-03: Performance
+
+Keep the backend asynchronous and avoid blocking operations in the main runtime.
+
+Do not load every agent, skill, tool, or memory record into every model request. Retrieve only the context required for the current task.
+
+Use profiling and benchmarks to guide optimization.
+
+---
+
+# 18. Implementation Roadmap
+
+The roadmap is organized around working capabilities, not merely completing folders or modules.
+
+## Phase 0 — Foundation
+
+**Estimated duration: Week 1**
+
+- Establish ISHTAR repository.
+- Create React application.
+- Create Rust workspace.
+- Configure PostgreSQL.
+- Implement migrations.
+- Establish API contracts.
+- Add logging and error handling.
+- Create initial application shell.
+
+**Exit criteria:** Frontend communicates with a running Rust backend and persists basic records.
+
+## Phase 1 — Core Assistant
+
+**Estimated duration: Weeks 2–3**
+
+- OpenCode gateway adapter.
+- Provider and model discovery.
+- Chat interface.
+- Streaming responses.
+- Session persistence.
+- Project management.
+- Basic artifact handling.
+
+**Exit criteria:** User can chat with different available models, organize sessions, and save work.
+
+## Phase 2 — Generative UI
+
+**Estimated duration: Weeks 4–5**
+
+- OpenUI component registry.
+- Streaming parser and renderer.
+- Approved component library.
+- UI action dispatcher.
+- Backend action validation.
+- OpenUI error handling.
+- Generated charts, tables, and forms.
+
+**Exit criteria:** User can request an interactive dashboard and use it without manually writing frontend code.
+
+## Phase 3 — Memory
+
+**Estimated duration: Weeks 6–7**
+
+- Mem_Gods integration investigation.
+- Memory adapter implementation.
+- Runtime context injection.
+- Memory retrieval visibility.
+- Memory inspection interface.
+- Memory write and correction policies.
+- Persistence and restart testing.
+
+**Exit criteria:** Relevant memory can be retrieved and supplied to agents during execution, with provenance visible to the user.
+
+## Phase 4 — Agent Runtime
+
+**Estimated duration: Weeks 8–10**
+
+- Agent Manager.
+- Agent configuration.
+- Tool registry.
+- Skill assignment.
+- Task state machine.
+- Planning and execution.
+- Permission engine.
+- Approval interface.
+- Execution monitoring.
+
+**Exit criteria:** User can create an agent, assign capabilities, give it an objective, and inspect its execution.
+
+## Phase 5 — Automation and Deliverables
+
+**Estimated duration: Weeks 11–12**
+
+- Persistent scheduler.
+- Cron jobs.
+- Workflow engine foundation.
+- Background workers.
+- Artifact manager.
+- Execution history.
+- Retry and recovery behavior.
+
+**Exit criteria:** User can schedule an agent task and retrieve its output after execution.
+
+## Phase 6 — Evolution and Extensibility
+
+**Estimated duration: Weeks 13–16**
+
+- Agent improvement proposals.
+- Configuration versioning.
+- MCP integration.
+- Plugin lifecycle.
+- Advanced monitoring.
+- Security review.
+- Performance benchmarking.
+- Backup and recovery testing.
+
+**Exit criteria:** ISHTAR can safely extend its capabilities and propose controlled improvements.
+
+*These estimates assume a solo developer working consistently. Actual duration depends on integration complexity and testing.*
+
+---
+
+# 19. Release Priorities
+
+## P0 — Minimum Viable Product
+
+- React application shell.
+- Rust backend.
+- OpenCode integration.
+- Model selector.
+- Chat and sessions.
+- Projects.
+- OpenUI rendering.
+- Mem_Gods integration.
+- Basic memory manager.
+- Agent Manager.
+- Single-agent execution.
+- Tool registry.
+- Approval system.
+- Basic scheduler.
+- Artifact storage.
+
+## P1 — Expanded Capabilities
+
+- Agent teams.
+- Workflow builder.
+- Advanced memory controls.
+- MCP management.
+- Skills import/export.
+- Advanced scheduler.
+- Execution debugger.
+- Model routing.
+- SQAC integration if validated by actual use cases.
+
+## P2 — Advanced Platform
+
+- WASM plugin ecosystem.
+- Distributed execution workers.
+- Multi-user support.
+- Advanced agent collaboration.
+- Adaptive model routing.
+- Knowledge graph capabilities.
+- Remote execution environments.
+- Advanced learning and evaluation.
+
+---
+
+# 20. Acceptance Tests
+
+The initial product must pass these end-to-end scenarios:
+
+1. User opens ISHTAR and sees the workspace.
+2. User connects to the existing OpenCode gateway.
+3. User selects a model and starts a session.
+4. User creates a project.
+5. User asks for a generated interactive dashboard.
+6. ISHTAR streams and renders the OpenUI interface.
+7. User creates an agent.
+8. User assigns a skill and an authorized tool.
+9. User gives the agent a measurable objective.
+10. Agent retrieves relevant memory.
+11. Agent plans and executes its task.
+12. Restricted operations trigger approval.
+13. Agent produces an artifact.
+14. User inspects the artifact and execution history.
+15. User schedules a recurring task.
+16. Backend executes the task independently of the browser.
+17. User restarts ISHTAR and can still inspect persisted records and execution results.
+
+---
+
+# 21. First Vertical Slice
+
+The first complete demonstration should be:
+
+**Objective:** Research five promising AI automation business opportunities.
+
+ISHTAR should:
+
+1. Receive the user's objective.
+2. Identify the desired deliverables.
+3. Create an execution plan.
+4. Assign a research agent.
+5. Retrieve relevant memory.
+6. Use authorized research tools.
+7. Evaluate and compare the opportunities.
+8. Generate an OpenUI comparison dashboard.
+9. Produce a written report.
+10. Save the report and supporting dataset as artifacts.
+11. Store useful findings in memory according to memory policy.
+12. Present a completion summary.
+
+This single scenario exercises the essential architecture: model access, agents, tools, memory, generative UI, artifacts, and execution monitoring.
+
+---
+
+# 22. Non-Goals for the Initial Release
+
+ISHTAR v1 is not intended to:
+
+- Replace OpenCode as the model gateway.
+- Become a new foundation model.
+- Run unrestricted autonomous code.
+- Support arbitrary untrusted plugins.
+- Automatically synchronize all memory systems.
+- Require microservices.
+- Require Kubernetes.
+- Support multi-user organizations immediately.
+- Allow agents to rewrite their own security policies.
+- Generate unrestricted executable frontend code.
+
+---
+
+# 23. Final Product Definition
+
+ISHTAR is an independent, extensible Agentic Operating System.
+
+Its core is a Rust-powered orchestration and execution environment. React and OpenUI provide a dynamic user experience. OpenCode supplies model connectivity. Mem_Gods provides the initial runtime memory capability. Tools, skills, plugins, MCP, and workflows extend what the system can accomplish.
+
+Its defining capability is not the number of models or agents it supports.
+
+It is the ability to transform a user's objective into a controlled, observable, persistent execution process that produces real deliverables.
+
+**Product principle: ISHTAR should not merely tell the user what can be done. It should help get it done.**
