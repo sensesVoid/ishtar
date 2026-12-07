@@ -7,7 +7,7 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use ishtar_core::ports::ModelRef;
 use ishtar_core::services::{ChatServiceError, PromptOutcome, PromptRequest};
-use ishtar_domain::message::{Message, MessagePart, MessageWithParts};
+use ishtar_domain::message::{Message, MessagePart, MessageWithParts, OutputMode};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use uuid::Uuid;
@@ -28,11 +28,24 @@ pub struct PromptMessageRequest {
     pub model_id: Option<String>,
     #[serde(default)]
     pub agent: Option<String>,
+    /// GUI-06: requested response mode, `"text"` (default) or `"openui"`;
+    /// `output_mode` is accepted as an alias.
+    #[serde(default, alias = "output_mode")]
+    pub output: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
 pub struct RetryMessageRequest {
     pub message_id: Uuid,
+}
+
+/// Body for `PATCH /api/v1/messages/{id}/parts/{part_id}` (GUI-06): the
+/// client renderer's parse verdict for one `openui` part.
+#[derive(Debug, Deserialize)]
+pub struct UpdateOpenUiPartRequest {
+    pub parse_status: String,
+    #[serde(default)]
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -53,6 +66,7 @@ pub struct MessageView {
     pub model_provider: Option<String>,
     pub model_id: Option<String>,
     pub attempt: i32,
+    pub output_mode: String,
     pub content: serde_json::Value,
     pub created_at: chrono::DateTime<chrono::Utc>,
     pub parts: Vec<MessagePart>,
@@ -69,6 +83,7 @@ impl From<MessageWithParts> for MessageView {
             model_provider,
             model_id,
             attempt,
+            output_mode,
             content,
             created_at,
         } = item.message;
@@ -81,6 +96,7 @@ impl From<MessageWithParts> for MessageView {
             model_provider,
             model_id,
             attempt,
+            output_mode: output_mode.as_str().to_owned(),
             content,
             created_at,
             parts: item.parts,
@@ -96,6 +112,7 @@ pub async fn prompt(
     Json(request): Json<PromptMessageRequest>,
 ) -> Result<Response, ApiError> {
     let model = resolve_model(&request)?;
+    let output_mode = resolve_output_mode(request.output.as_deref())?;
     let outcome = state
         .chat_service()
         .prompt(
@@ -104,13 +121,18 @@ pub async fn prompt(
                 text: request.text,
                 model,
                 agent: request.agent,
+                output_mode,
             },
         )
         .await
         .map_err(map_service_error)?;
     Ok((
         StatusCode::ACCEPTED,
-        Json(prompt_response(session_id, &outcome)),
+        Json(prompt_response(
+            session_id,
+            &outcome,
+            state.generative_ui().registry_hash(),
+        )),
     )
         .into_response())
 }
@@ -182,18 +204,58 @@ pub async fn retry(
         .map_err(map_service_error)?;
     Ok((
         StatusCode::ACCEPTED,
-        Json(prompt_response(session_id, &outcome)),
+        Json(prompt_response(
+            session_id,
+            &outcome,
+            state.generative_ui().registry_hash(),
+        )),
     )
         .into_response())
 }
 
-fn prompt_response(session_id: Uuid, outcome: &PromptOutcome) -> serde_json::Value {
+/// `PATCH /api/v1/messages/{id}/parts/{part_id}` with
+/// `{parse_status, error}` — the client renderer's best-effort parse
+/// report for one `openui` part (GUI-06). Never blocks rendering; the
+/// stored source is untouched. Answers the updated part.
+pub async fn update_openui_part(
+    State(state): State<AppState>,
+    Path((message_id, part_id)): Path<(Uuid, Uuid)>,
+    Json(request): Json<UpdateOpenUiPartRequest>,
+) -> Result<Response, ApiError> {
+    let part = state
+        .chat_service()
+        .report_openui_parse_status(message_id, part_id, &request.parse_status, request.error)
+        .await
+        .map_err(map_service_error)?;
+    Ok(Json(part).into_response())
+}
+
+fn prompt_response(
+    session_id: Uuid,
+    outcome: &PromptOutcome,
+    registry_hash: &str,
+) -> serde_json::Value {
     json!({
         "message_id": outcome.message_id,
         "turn_id": outcome.turn_id,
         "assistant_message_id": outcome.assistant_message_id,
         "session_id": session_id,
+        "output_mode": outcome.output_mode.as_str(),
+        "registry_hash": (outcome.output_mode == OutputMode::Openui).then_some(registry_hash),
     })
+}
+
+/// Parse the optional `output` field strictly (GUI-06): absent means
+/// plain text; anything but `text`/`openui` is a validation error.
+fn resolve_output_mode(output: Option<&str>) -> Result<OutputMode, ApiError> {
+    match output {
+        None => Ok(OutputMode::Text),
+        Some(value) => OutputMode::parse(value).ok_or_else(|| {
+            ApiError::Validation(format!(
+                "unknown output mode '{value}'; expected 'text' or 'openui'"
+            ))
+        }),
+    }
 }
 
 /// Resolve the `model` object or the flat `model_provider`/`model_id` pair.

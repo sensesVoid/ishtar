@@ -1,4 +1,4 @@
-import { useCallback, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Renderer, type LibraryActionEvent, type OpenUIError } from "@openuidev/react-lang";
 
 import {
@@ -7,7 +7,7 @@ import {
   type GenerativeActionOutcome,
 } from "./action-result-context";
 import { CalloutView } from "./components/Callout";
-import { library } from "./library";
+import { library, REGISTRY_HASH } from "./library";
 import { OpenUiBoundary, OpenUiSourceDisclosure } from "./OpenUiBoundary";
 import { useAction } from "./use-action";
 import { useOpenUiStream } from "./use-openui-stream";
@@ -55,8 +55,34 @@ export interface GenerativeMessageProps {
   onAction?: GenerativeMessageActionHandler;
   /** Receives structured final parse/render error reports. */
   onError?: GenerativeMessageErrorHandler;
+  /**
+   * GUI-06: called once per final source when rendering succeeds with
+   * no fatal errors, so the host can report `parse_status: "ok"`.
+   * Best-effort only — reporting never blocks rendering.
+   */
+  onParsed?: () => void;
+  /**
+   * GUI-06: registry hash this persisted response was validated
+   * against. A mismatch with the current {@link REGISTRY_HASH} shows
+   * the non-fatal "older registry" banner and rendering still attempts
+   * with the current library (falling back to source + error on
+   * failure).
+   */
+  registryHash?: string;
+  /** GUI-06: stored parse verdict (`ok`/`error`) from the part metadata. */
+  parseStatus?: string;
+  /** GUI-06: stored validation/render error detail, when any. */
+  parseError?: string;
   /** Streaming throttle window in ms (default 50; 0 disables). */
   throttleMs?: number;
+}
+
+/** GUI-06: whether a stored registry hash differs from the current one. */
+export function isRegistryMismatch(
+  storedHash: string | undefined,
+  currentHash: string = REGISTRY_HASH,
+): boolean {
+  return storedHash != null && storedHash !== "" && storedHash !== currentHash;
 }
 
 const SOURCE_CONTENT_KEYS = ["text", "response", "source", "raw", "openui"] as const;
@@ -110,6 +136,10 @@ export function GenerativeMessage({
   messageId,
   onAction,
   onError,
+  onParsed,
+  registryHash,
+  parseStatus,
+  parseError,
   throttleMs,
 }: GenerativeMessageProps) {
   const [errors, setErrors] = useState<OpenUIError[]>([]);
@@ -183,6 +213,35 @@ export function GenerativeMessage({
   const fatalErrors = errors.filter((error) => error.severity !== "warning");
   const showErrorFallback =
     !isStreaming && fatalErrors.length > 0 && response.trim() !== "";
+  // GUI-06: a stored `error` verdict (server validation or a previous
+  // client report) replays as the same fallback — the source was never
+  // persisted as a valid interface.
+  const showStoredError =
+    !isStreaming && parseStatus === "error" && response.trim() !== "";
+  const registryMismatch = isRegistryMismatch(registryHash);
+
+  // GUI-06: report a successful final parse once per source. The host
+  // dedupes and treats the PATCH as best-effort.
+  const parsedReportKeyRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (
+      isStreaming ||
+      response.trim() === "" ||
+      fatalErrors.length > 0 ||
+      parseStatus === "error"
+    ) {
+      return;
+    }
+    const key = `${messageId ?? ""}\n${response}`;
+    if (parsedReportKeyRef.current === key) {
+      return;
+    }
+    parsedReportKeyRef.current = key;
+    onParsed?.();
+    // fatalErrors is derived from renderer state; its length is the
+    // meaningful input alongside the source/streaming inputs.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isStreaming, response, parseStatus, messageId, onParsed, fatalErrors.length]);
 
   return (
     <div
@@ -190,17 +249,39 @@ export function GenerativeMessage({
       data-message-id={messageId}
       data-streaming={isStreaming}
     >
-      {showErrorFallback ? (
+      {showErrorFallback || showStoredError ? (
         <div data-testid="openui-error-fallback">
+          {registryMismatch ? (
+            <div data-testid="openui-registry-mismatch" role="status" className="mb-2">
+              <CalloutView
+                tone="warning"
+                title="Generated with an older registry"
+                text="This interface was generated with an older registry. Showing the stored source; it may not render exactly as originally generated."
+              />
+            </div>
+          ) : null}
           <CalloutView
             tone="error"
             title="This generated interface could not be displayed"
-            text={fatalErrors[0]?.message ?? "The generated interface could not be parsed."}
+            text={
+              parseError ??
+              fatalErrors[0]?.message ??
+              "The generated interface could not be parsed."
+            }
           />
           <OpenUiSourceDisclosure source={response} />
         </div>
       ) : (
         <>
+          {registryMismatch ? (
+            <div data-testid="openui-registry-mismatch" role="status" className="mb-2">
+              <CalloutView
+                tone="warning"
+                title="Generated with an older registry"
+                text="This interface was generated with an older registry. It is rendered with the current registry and may differ from the original."
+              />
+            </div>
+          ) : null}
           <OpenUiBoundary
             messageId={messageId}
             resetKey={throttledResponse}

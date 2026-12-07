@@ -5,6 +5,8 @@ import { Button, buttonVariants } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
 import { cn } from "@/lib/utils";
 
+import type { OutputMode } from "@/features/chat/types";
+
 export interface ComposerProps {
   /** A turn is streaming: the textarea and Send are disabled, Stop is offered. */
   streaming: boolean;
@@ -12,7 +14,7 @@ export interface ComposerProps {
   disabled?: boolean;
   sendPending?: boolean;
   stopPending?: boolean;
-  onSend: (text: string) => void | Promise<void>;
+  onSend: (text: string, output: OutputMode) => void | Promise<void>;
   onStop: () => void | Promise<void>;
   /**
    * When wired (COR-06), the paperclip saves the picked file as an artifact
@@ -40,6 +42,9 @@ export function Composer({
   attachPending = false,
 }: ComposerProps) {
   const [text, setText] = useState("");
+  // GUI-06: output mode for the next message. Ephemeral per mount — the
+  // persisted turn (not this toggle) is the replay authority.
+  const [outputMode, setOutputMode] = useState<OutputMode>("text");
   // Disabled while streaming, and briefly while a Stop request is in
   // flight so a new prompt cannot race the interrupt.
   const inputDisabled = disabled || streaming || stopPending;
@@ -49,7 +54,7 @@ export function Composer({
     if (trimmed.length === 0 || inputDisabled || sendPending) {
       return;
     }
-    await onSend(trimmed);
+    await onSend(trimmed, outputMode);
     setText("");
   }
 
@@ -67,6 +72,30 @@ export function Composer({
 
   return (
     <form onSubmit={handleSubmit} className="space-y-2" noValidate>
+      <div className="flex items-center gap-1" role="group" aria-label="Output mode">
+        <Button
+          type="button"
+          size="sm"
+          variant={outputMode === "text" ? "default" : "outline"}
+          aria-pressed={outputMode === "text"}
+          data-testid="output-mode-text"
+          disabled={inputDisabled}
+          onClick={() => setOutputMode("text")}
+        >
+          Text
+        </Button>
+        <Button
+          type="button"
+          size="sm"
+          variant={outputMode === "openui" ? "default" : "outline"}
+          aria-pressed={outputMode === "openui"}
+          data-testid="output-mode-openui"
+          disabled={inputDisabled}
+          onClick={() => setOutputMode("openui")}
+        >
+          Generative UI
+        </Button>
+      </div>
       <div className="flex items-end gap-2">
         {onAttachFile ? (
           <label

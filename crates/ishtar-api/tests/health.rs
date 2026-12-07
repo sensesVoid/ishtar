@@ -10,8 +10,8 @@ use ishtar_core::config::Settings;
 use ishtar_core::ports::{
     ArtifactRepository, CreateGatewaySession, EventError, EventStore, GatewayError, GatewayEvent,
     GatewayHealth, GatewayMessage, GatewayPrompt, GatewaySession, InstructionEntry,
-    MessageRepository, MirroredMessage, ModelGateway, ModelSummary, NewEvent, ProjectRepository,
-    PromptReceipt, ProviderSummary, RepoError, SessionRepository,
+    MessageRepository, MirroredMessage, ModelGateway, ModelSummary, NewEvent, OpenUiPartUpdate,
+    ProjectRepository, PromptReceipt, ProviderSummary, RepoError, SessionRepository,
 };
 use ishtar_domain::artifact::{Artifact, ArtifactVersion, NewArtifact, NewArtifactVersion};
 use ishtar_domain::message::{Message, MessagePart, MessageWithParts, NewMessage, PartType};
@@ -218,6 +218,15 @@ impl MessageRepository for NoMessages {
     }
 
     async fn mark_interrupted(&self, _message_id: Uuid) -> Result<bool, RepoError> {
+        Err(RepoError::Database("no messages in health tests".into()))
+    }
+
+    async fn update_openui_part(
+        &self,
+        _message_id: Uuid,
+        _part_id: Uuid,
+        _update: OpenUiPartUpdate,
+    ) -> Result<MessagePart, RepoError> {
         Err(RepoError::Database("no messages in health tests".into()))
     }
 

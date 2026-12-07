@@ -17,7 +17,7 @@ import { ModelPicker } from "@/features/chat/ModelPicker";
 import { SessionList } from "@/features/chat/SessionList";
 import { Transcript } from "@/features/chat/Transcript";
 import { useChatStream } from "@/features/chat/use-chat-stream";
-import type { ChatMessage, ModelRef } from "@/features/chat/types";
+import type { ChatMessage, ModelRef, OutputMode } from "@/features/chat/types";
 
 /** The `project_context` record SessionService stores in session metadata (COR-05). */
 interface ProjectContextMeta {
@@ -66,6 +66,7 @@ export function ChatPage() {
   const [lastFailedSend, setLastFailedSend] = useState<{
     text: string;
     model?: ModelRef;
+    output?: OutputMode;
   } | null>(null);
 
   const sessions = useQuery({ queryKey: ["sessions"], queryFn: listSessions });
@@ -124,18 +125,18 @@ export function ChatPage() {
   const sessionUsable =
     session?.status === "active" && Boolean(session.opencode_session_id);
 
-  async function handleSend(text: string) {
+  async function handleSend(text: string, output: OutputMode = "text") {
     const model = selectedModel ?? undefined;
     setSendError(null);
     try {
-      await chat.send(text, model);
+      await chat.send(text, model, output);
       setLastFailedSend(null);
     } catch (error) {
       // Provider/gateway failures surface inline above the composer via
       // ErrorBanner: the stable COR-07 code maps to actionable copy with
       // a retry that re-sends the same text.
       setSendError(error);
-      setLastFailedSend({ text, model });
+      setLastFailedSend({ text, model, output });
     }
   }
 
@@ -143,7 +144,7 @@ export function ChatPage() {
     if (!lastFailedSend) {
       return;
     }
-    await handleSend(lastFailedSend.text);
+    await handleSend(lastFailedSend.text, lastFailedSend.output ?? "text");
   }
 
   async function handleRetryMessage(message: ChatMessage) {

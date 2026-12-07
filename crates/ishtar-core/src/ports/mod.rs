@@ -22,7 +22,9 @@ pub use generative_ui::{
     ActionError, ExtractedColumn, ExtractedField, ExtractedForm, ExtractedTable, GenerativeUi,
     ResponseValidationError, UiContext, ValidatedAction, ValidatedResponse,
 };
-pub use message_repository::{MessageRepository, MirroredMessage, MirroredPart};
+pub use message_repository::{
+    MessageRepository, MirroredMessage, MirroredPart, OpenUiPartUpdate, openui_parse_status,
+};
 pub use model_gateway::{
     CreateGatewaySession, GatewayError, GatewayEvent, GatewayEventKind, GatewayHealth,
     GatewayMessage, GatewayPrompt, GatewaySession, GatewaySkillRef, InstructionEntry, ModelGateway,

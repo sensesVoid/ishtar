@@ -1,0 +1,3 @@
+root = Stack([title, table], "md")
+title = Text("Regions", "h2", "default")
+table = DataTable("regions", [{key: "name", label: "Name"}, {key: "region", label: "Region"}], [{name: "alpha", region: "EMEA"}, {name: "beta", region: "APAC"}, {name: "gamma", region: "EMEA"}], ["FilterTable", "ExportTable"])

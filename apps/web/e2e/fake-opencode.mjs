@@ -8,7 +8,11 @@
 // - a normal prompt streams "Hello from ISHTAR" in two deltas;
 // - a prompt containing "long" streams a partial reply and then waits
 //   until interrupted (the e2e Stop step);
-// - re-prompting that long text (the retry) streams a full recovery.
+// - re-prompting that long text (the retry) streams a full recovery;
+// - a composed OpenUI prompt (contains "<ishtar_rules>", GUI-06) streams
+//   a valid dashboard in three chunks — or, when the request carries
+//   "malformed-openui-trigger", an invalid unknown-component source the
+//   server must reject at validation.
 
 import { createServer } from "node:http";
 
@@ -45,8 +49,22 @@ const models = [
   },
 ];
 
+const OPENUI_DASHBOARD = [
+  'root = Stack([title, metrics, chart, table, refresh], "md")',
+  'title = Text("Project overview", "h1", "default")',
+  'metrics = Grid([m1, m2], 2, "md")',
+  'm1 = Metric("Projects", "3", "+1", "up")',
+  'm2 = Metric("Artifacts", "12")',
+  'chart = Chart("bar", ["md", "csv", "json"], [{name: "count", values: [4, 2, 1]}], 240)',
+  'table = DataTable("artifacts", [{key: "name", label: "Name"}, {key: "size", label: "Size", format: "number"}, {key: "region", label: "Region"}], [{name: "plan.md", size: 120, region: "EMEA"}, {name: "notes.md", size: 40, region: "APAC"}], ["FilterTable", "ExportTable"])',
+  'refresh = Button("Refresh", @RefreshData("projects.summary"))',
+].join("\n");
+
+const OPENUI_INVALID = ['root = Stack([x], "md")', 'x = Widget("hi")'].join("\n");
+
 const clients = new Set();
 const sessions = new Map();
+let lastPromptText = "";
 let sessionCounter = 0;
 let messageCounter = 0;
 let eventCounter = 0;
@@ -142,7 +160,22 @@ function startTurn(session, text, promptModel) {
   emit("session.execution.started", { sessionID: session.id });
   emit("session.text.started", { ...base, ordinal: 0 });
 
-  if (isRecovery) {
+  const isOpenUi = text.includes("<ishtar_rules>");
+  if (isOpenUi) {
+    const source = text.includes("malformed-openui-trigger")
+      ? OPENUI_INVALID
+      : OPENUI_DASHBOARD;
+    const lines = source.split("\n");
+    const chunks = [
+      lines.slice(0, 2).join("\n") + "\n",
+      lines.slice(2, 5).join("\n") + "\n",
+      lines.slice(5).join("\n"),
+    ];
+    delta(chunks[0], 150);
+    delta(chunks[1], 350);
+    delta(chunks[2], 550);
+    finish(700);
+  } else if (isRecovery) {
     delta("Recovered ", 150);
     delta("after retry.", 300);
     finish(400);
@@ -204,6 +237,17 @@ const server = createServer(async (req, res) => {
     res.writeHead(204);
     return res.end();
   }
+  // GUI-06 e2e/gate diagnostics: total prompts seen (replay must not
+  // add to it) and the last prompt text (proves registry composition).
+  if (req.method === "GET" && path === "/debug/prompt-count") {
+    let total = 0;
+    for (const s of sessions.values()) total += s.promptCount;
+    return sendJson(res, 200, { total });
+  }
+  if (req.method === "GET" && path === "/debug/last-prompt") {
+    return sendJson(res, 200, { text: lastPromptText });
+  }
+
   const debugMatch = path.match(/^\/debug\/sessions\/([^/]+)\/instructions$/);
   if (req.method === "GET" && debugMatch) {
     const session = sessions.get(decodeURIComponent(debugMatch[1]));
@@ -235,6 +279,7 @@ const server = createServer(async (req, res) => {
       const body = await readBody(req);
       session.promptCount += 1;
       const text = String(body.text ?? "");
+      lastPromptText = text;
       // COR-07 failure triggers: deterministic upstream failures the UI
       // must map onto stable codes (429 + Retry-After, 503 unavailable).
       if (text.includes("rate-limit-trigger")) {

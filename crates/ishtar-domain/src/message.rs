@@ -157,6 +157,44 @@ impl PartType {
     }
 }
 
+/// How an assistant turn's response was requested (GUI-06): plain text, or
+/// OpenUI Lang rendered from the approved registry. Stored on both the
+/// user turn and the assistant reply so replay and retry keep the mode.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OutputMode {
+    #[default]
+    Text,
+    Openui,
+}
+
+impl OutputMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            OutputMode::Text => "text",
+            OutputMode::Openui => "openui",
+        }
+    }
+
+    /// Parse the stored `TEXT` value, defaulting unknown values to `Text`
+    /// so reads never break on a future mode.
+    pub fn from_db(value: &str) -> Self {
+        match value {
+            "openui" => OutputMode::Openui,
+            _ => OutputMode::Text,
+        }
+    }
+
+    /// Parse a user-supplied output mode strictly.
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "text" => Some(OutputMode::Text),
+            "openui" => Some(OutputMode::Openui),
+            _ => None,
+        }
+    }
+}
+
 /// A persisted message. `content` is the compact projection
 /// (`{"text": …}` for user messages); the ordered [`MessagePart`] rows carry
 /// the full streamed detail.
@@ -171,6 +209,8 @@ pub struct Message {
     pub model_id: Option<String>,
     /// 1 for the first try at a turn; retry increments (COR-03).
     pub attempt: i32,
+    /// Whether this turn was requested as text or generated UI (GUI-06).
+    pub output_mode: OutputMode,
     pub content: Value,
     pub created_at: DateTime<Utc>,
 }
@@ -178,6 +218,10 @@ pub struct Message {
 /// One ordered part of a message. `content` shape by [`PartType`]:
 /// text/reasoning `{"text": …, "status": "streaming"|"completed"}`,
 /// tool `{"name": …, "input": …, "output": …, "status": …}`,
+/// openui `{"text": <raw OpenUI Lang>, "status": …}` plus the
+/// validation/render outcome mirrored into `content` and carried
+/// canonically in `metadata` (GUI-06: `registry_hash`, `parse_status`
+/// (`ok`/`error`), optional `error` and `rendered_summary`),
 /// error `{"error": …, "reason": …}`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MessagePart {
@@ -186,6 +230,11 @@ pub struct MessagePart {
     pub ordinal: i32,
     pub part_type: PartType,
     pub content: Value,
+    /// Free-form part metadata (GUI-06, migration 0005): for `openui`
+    /// parts the registry hash the source was validated against, the
+    /// parse status (`ok`/`error`) reported by server validation and/or
+    /// the client renderer, and the validation/render error when any.
+    pub metadata: Value,
     pub created_at: DateTime<Utc>,
 }
 
@@ -202,6 +251,8 @@ pub struct NewMessagePart {
     pub ordinal: i32,
     pub part_type: PartType,
     pub content: Value,
+    /// Part metadata (GUI-06); `{}` for ordinary text/tool/error parts.
+    pub metadata: Value,
 }
 
 /// Input to create a message. The id and timestamps are assigned by the
@@ -215,6 +266,7 @@ pub struct NewMessage {
     pub model_provider: Option<String>,
     pub model_id: Option<String>,
     pub attempt: i32,
+    pub output_mode: OutputMode,
     pub content: Value,
     pub parts: Vec<NewMessagePart>,
 }

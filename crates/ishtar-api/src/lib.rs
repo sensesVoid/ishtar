@@ -84,6 +84,10 @@ pub fn router(state: AppState) -> Router {
             get(messages::get),
         )
         .route(
+            "/api/v1/messages/{id}/parts/{part_id}",
+            axum::routing::patch(messages::update_openui_part),
+        )
+        .route(
             "/api/v1/generative/actions",
             post(generative::execute_action),
         )
