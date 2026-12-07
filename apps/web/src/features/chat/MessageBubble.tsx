@@ -12,6 +12,7 @@ import { errorInfoFromContent, presentationForCode } from "@/lib/errors";
 import { cn } from "@/lib/utils";
 
 import { reportOpenUiParseStatus } from "@/features/chat/api";
+import { MemoryBadge } from "@/features/chat/MemoryBadge";
 import { ToolCallCard } from "@/features/chat/ToolCallCard";
 import {
   GenerativeMessage,
@@ -304,6 +305,8 @@ export function MessageBubble({ message, onRetry, retryPending = false }: Messag
           >
             {STATUS_LABEL[message.status]}
           </Badge>
+          {/* MEM-03: memory provenance for user turns (renders nothing when absent). */}
+          <MemoryBadge metadata={message.metadata} />
           {message.role === "assistant" && message.model_id ? (
             <span className="text-xs text-muted-foreground">
               {message.model_provider ? `${message.model_provider}/` : ""}

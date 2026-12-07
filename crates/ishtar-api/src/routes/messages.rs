@@ -68,6 +68,9 @@ pub struct MessageView {
     pub attempt: i32,
     pub output_mode: String,
     pub content: serde_json::Value,
+    /// MEM-03 memory provenance (`memory_retrieval_id`, or
+    /// `memory: "unavailable"`); `{}` for ordinary messages.
+    pub metadata: serde_json::Value,
     pub created_at: chrono::DateTime<chrono::Utc>,
     pub parts: Vec<MessagePart>,
 }
@@ -85,6 +88,7 @@ impl From<MessageWithParts> for MessageView {
             attempt,
             output_mode,
             content,
+            metadata,
             created_at,
         } = item.message;
         Self {
@@ -98,6 +102,7 @@ impl From<MessageWithParts> for MessageView {
             attempt,
             output_mode: output_mode.as_str().to_owned(),
             content,
+            metadata,
             created_at,
             parts: item.parts,
         }

@@ -348,6 +348,82 @@ pub trait MemoryPort: Send + Sync {
     async fn get_skill(&self, id: i64) -> Result<Option<SkillDetail>, MemoryError>;
 }
 
+/// One persisted retrieval (`memory_retrievals` row, MEM-03): the
+/// provenance record for one recall packet supplied to one chat turn
+/// (or, from Phase 4, one task execution). `scope` names the scopes the
+/// packet was assembled from (comma-joined [`ScopeRef::label`]s, e.g.
+/// `global,project:<uuid>`); there is deliberately one row per packet,
+/// not one row per scope, so a message links to exactly one retrieval.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct MemoryRetrieval {
+    /// Row id; linked from `messages.metadata.memory_retrieval_id`.
+    pub id: Uuid,
+    /// Session the retrieval served, when chat-originated.
+    pub session_id: Option<Uuid>,
+    /// Task the retrieval served (Phase 4; always `NULL` for chat).
+    pub task_id: Option<Uuid>,
+    /// Project whose scope joined the packet, when any.
+    pub project_id: Option<Uuid>,
+    /// Comma-joined scope labels the packet was assembled from.
+    pub scope: String,
+    /// The query that produced the packet (the original user text).
+    pub query: String,
+    /// The recalled items, in packet order.
+    #[serde(default)]
+    pub items: Vec<MemoryItem>,
+    /// Total estimated tokens of the returned items.
+    #[serde(default)]
+    pub tokens: i64,
+    /// True when any attempted scope failed/degraded during recall.
+    #[serde(default)]
+    pub degraded: bool,
+    /// When the retrieval was recorded.
+    pub created_at: DateTime<Utc>,
+}
+
+/// Input to persist one retrieval packet. The id and timestamp are
+/// assigned by the store.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NewMemoryRetrieval {
+    /// Session the retrieval serves (chat), or `None` for task-only use.
+    pub session_id: Option<Uuid>,
+    /// Task the retrieval serves (Phase 4); `None` for chat turns.
+    pub task_id: Option<Uuid>,
+    /// Project whose scope joined the packet, when any.
+    pub project_id: Option<Uuid>,
+    /// Comma-joined scope labels the packet was assembled from.
+    pub scope: String,
+    /// The query that produced the packet.
+    pub query: String,
+    /// The recalled items, in packet order.
+    pub items: Vec<MemoryItem>,
+    /// Total estimated tokens of the returned items.
+    pub tokens: u64,
+    /// True when any attempted scope failed/degraded during recall.
+    pub degraded: bool,
+}
+
+/// Persistence port for `memory_retrievals` provenance rows (MEM-03).
+/// Mem_Gods owns the memories themselves; this table only records what
+/// was retrieved, for whom, and when.
+#[async_trait]
+pub trait MemoryRetrievalRepository: Send + Sync {
+    /// Insert one retrieval row and return it (id/timestamp assigned).
+    async fn create(&self, new: NewMemoryRetrieval) -> Result<MemoryRetrieval, RepoError>;
+
+    /// Fetch one retrieval by id.
+    async fn get(&self, id: Uuid) -> Result<Option<MemoryRetrieval>, RepoError>;
+
+    /// List retrievals, newest first, optionally filtered by session
+    /// and/or task (both `None` = unfiltered, capped by `limit`).
+    async fn list(
+        &self,
+        session_id: Option<Uuid>,
+        task_id: Option<Uuid>,
+        limit: u64,
+    ) -> Result<Vec<MemoryRetrieval>, RepoError>;
+}
+
 /// One `memory_scopes` row: Postgres' mirror of a Mem_Gods database
 /// file. The database file itself (under `MEM_GODS_DB_ROOT`) is created
 /// and owned by the sidecar; this row only records where it lives.

@@ -25,8 +25,8 @@ pub use generative_ui::{
 };
 pub use memory::{
     DEFAULT_RECALL_BUDGET_TOKENS, MAX_RECALL_BUDGET_TOKENS, MemoryError, MemoryItem, MemoryPort,
-    MemoryScope, MemoryScopeRepository, RecallPacket, RecallRequest, ScopeRef, SkillDetail,
-    SkillSummary,
+    MemoryRetrieval, MemoryRetrievalRepository, MemoryScope, MemoryScopeRepository,
+    NewMemoryRetrieval, RecallPacket, RecallRequest, ScopeRef, SkillDetail, SkillSummary,
 };
 pub use message_repository::{
     MessageRepository, MirroredMessage, MirroredPart, OpenUiPartUpdate, openui_parse_status,

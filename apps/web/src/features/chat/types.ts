@@ -136,6 +136,8 @@ export const chatMessageSchema = z.object({
   attempt: z.number().int(),
   output_mode: outputModeSchema.default("text"),
   content: z.unknown(),
+  /** MEM-03 memory provenance (`memory_retrieval_id`, `memory_count`, … or `memory: "unavailable"`). */
+  metadata: z.unknown().optional(),
   created_at: z.string(),
   parts: z.array(messagePartSchema),
 });

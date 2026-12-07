@@ -26,7 +26,7 @@ use uuid::Uuid;
 use crate::tx::{AppendedEvent, NewEventRow, append_event};
 
 const MESSAGE_COLUMNS: &str = "id, session_id, opencode_message_id, role, status, \
-    model_provider, model_id, attempt, output_mode, content, created_at";
+    model_provider, model_id, attempt, output_mode, content, metadata, created_at";
 const PART_COLUMNS: &str = "id, message_id, ordinal, part_type, content, metadata, created_at";
 
 #[derive(sqlx::FromRow)]
@@ -41,6 +41,7 @@ struct MessageRow {
     attempt: i32,
     output_mode: String,
     content: Value,
+    metadata: Value,
     created_at: DateTime<Utc>,
 }
 
@@ -57,6 +58,7 @@ impl MessageRow {
             attempt: self.attempt,
             output_mode: OutputMode::from_db(&self.output_mode),
             content: self.content,
+            metadata: self.metadata,
             created_at: self.created_at,
         }
     }
@@ -442,6 +444,27 @@ impl MessageRepository for PgMessageRepository {
             ));
         }
         Ok(message)
+    }
+
+    async fn merge_metadata(&self, message_id: Uuid, patch: Value) -> Result<Message, RepoError> {
+        if !patch.is_object() {
+            return Err(RepoError::Validation(
+                "metadata patch must be a JSON object".to_owned(),
+            ));
+        }
+        // Internal bookkeeping (MEM-03 provenance): shallow-merge the
+        // patch into `metadata` with no event, mirroring the session
+        // repository's merge. JSONB `||` is a shallow top-level merge.
+        let row = sqlx::query_as::<_, MessageRow>(&format!(
+            "UPDATE messages SET metadata = COALESCE(metadata, '{{}}'::jsonb) || $2::jsonb \
+             WHERE id = $1 RETURNING {MESSAGE_COLUMNS}"
+        ))
+        .bind(message_id)
+        .bind(&patch)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db_err)?;
+        row.map(MessageRow::into_domain).ok_or(RepoError::NotFound)
     }
 
     async fn latest_streaming_assistant(

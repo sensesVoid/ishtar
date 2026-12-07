@@ -26,11 +26,15 @@ use serde_json::{Map, Value, json};
 use tokio::sync::broadcast;
 use uuid::Uuid;
 
+use super::memory_context::{
+    MemoryContextService, PreparedMemory, augment_prompt, memory_budget_for_context,
+};
 use crate::ports::message_repository::{openui_parse_status, tool_status};
 use crate::ports::{
-    GatewayError, GatewayEvent, GatewayEventKind, GatewayMessage, GatewayPrompt, GenerativeUi,
-    MessageRepository, MirroredMessage, MirroredPart, ModelGateway, ModelRef, OpenUiPartUpdate,
-    RepoError, ResponseValidationError, SessionRepository, UiContext,
+    DEFAULT_RECALL_BUDGET_TOKENS, GatewayError, GatewayEvent, GatewayEventKind, GatewayMessage,
+    GatewayPrompt, GenerativeUi, MemoryPort, MessageRepository, MirroredMessage, MirroredPart,
+    ModelGateway, ModelRef, OpenUiPartUpdate, RepoError, ResponseValidationError,
+    SessionRepository, UiContext,
 };
 
 /// Input to [`ChatService::prompt`].
@@ -157,6 +161,10 @@ pub struct ChatService {
     /// `openui` prompts fail closed instead of persisting unvalidated
     /// generated interfaces.
     ui: Option<Arc<dyn GenerativeUi>>,
+    /// MEM-03: Mem_Gods recall + provenance for user turns. `None`
+    /// (direct construction in older tests) sends plain prompts with no
+    /// memory metadata, exactly as before MEM-03.
+    memory_ctx: Option<MemoryContextService>,
 }
 
 impl ChatService {
@@ -183,6 +191,7 @@ impl ChatService {
             gateway,
             in_flight,
             ui: None,
+            memory_ctx: None,
         }
     }
 
@@ -191,6 +200,53 @@ impl ChatService {
     pub fn with_generative_ui(mut self, ui: Arc<dyn GenerativeUi>) -> Self {
         self.ui = Some(ui);
         self
+    }
+
+    /// Wire Mem_Gods context injection (MEM-03): recall before each
+    /// gateway prompt, provenance on the persisted user message.
+    pub fn with_memory_context(mut self, ctx: MemoryContextService) -> Self {
+        self.memory_ctx = Some(ctx);
+        self
+    }
+
+    /// Convenience wiring with only a memory port (no retrieval
+    /// persistence or event emission; production wires the full
+    /// [`MemoryContextService`](super::memory_context::MemoryContextService)).
+    pub fn with_memory(mut self, memory: Arc<dyn MemoryPort>) -> Self {
+        self.memory_ctx = Some(MemoryContextService::new(memory, None, None));
+        self
+    }
+
+    /// MEM-03 token budget for this turn: 10% of the effective model's
+    /// context window (looked up via `gateway.list_models()` against the
+    /// request/session model) capped at the 1,200 default. Any lookup
+    /// failure — unknown model, no model, gateway error — degrades to
+    /// the default; it never fails the turn.
+    async fn memory_budget_tokens(
+        &self,
+        provider: &Option<String>,
+        model_id: &Option<String>,
+    ) -> u64 {
+        let (Some(provider), Some(model_id)) = (provider, model_id) else {
+            return DEFAULT_RECALL_BUDGET_TOKENS;
+        };
+        match self.gateway.list_models().await {
+            Ok(models) => memory_budget_for_context(
+                models
+                    .iter()
+                    .find(|model| &model.provider_id == provider && &model.model_id == model_id)
+                    .and_then(|model| model.context_limit),
+            ),
+            Err(error) => {
+                tracing::debug!(
+                    provider = %provider,
+                    model_id = %model_id,
+                    error = %error,
+                    "model lookup failed; using default memory budget"
+                );
+                DEFAULT_RECALL_BUDGET_TOKENS
+            }
+        }
     }
 
     /// Acquire the one-in-flight slot for a session, checking both the
@@ -649,6 +705,20 @@ impl ChatService {
         let receiver = self.gateway.subscribe();
 
         let (model_provider, model_id) = effective_model(session, &model);
+
+        // MEM-03: recall memory before prompting. The budget follows the
+        // selected model's context window when known (10% cap); recall
+        // and provenance failures degrade to a plain prompt (the
+        // preparation carries the `unavailable` metadata marker).
+        let prepared = match &self.memory_ctx {
+            Some(ctx) => {
+                let budget = self.memory_budget_tokens(&model_provider, &model_id).await;
+                ctx.prepare(session.id, session.project_id, text, budget)
+                    .await
+            }
+            None => PreparedMemory::default(),
+        };
+
         let user = self
             .messages
             .create_message(NewMessage {
@@ -669,6 +739,22 @@ impl ChatService {
                 }],
             })
             .await?;
+
+        // MEM-03: stamp the memory provenance outcome on the persisted
+        // user message (retrieval link or the `unavailable` marker).
+        // Non-fatal: the badge is cosmetic next to prompt delivery.
+        if !prepared.metadata.is_empty()
+            && let Err(error) = self
+                .messages
+                .merge_metadata(user.id, Value::Object(prepared.metadata.clone()))
+                .await
+        {
+            tracing::warn!(
+                message_id = %user.id,
+                error = %error,
+                "failed to stamp memory provenance on user message"
+            );
+        }
 
         let placeholder = self
             .messages
@@ -707,20 +793,32 @@ impl ChatService {
         // the user's request); the persisted user message above keeps
         // the user's original text. Context is the session's own
         // binding facts only — never invented data.
+        //
+        // MEM-03: a non-empty recall rides along as the framed
+        // `<memory>` block — as the openui `<context>` payload (which
+        // the composer escapes, so the block stays data) or, for plain
+        // text turns, prepended by `augment_prompt`.
         let gateway_text = if output_mode == OutputMode::Openui {
             let ui = self
                 .ui
                 .as_ref()
                 .expect("openui availability checked at turn start");
-            let context = UiContext::new(format!(
+            let mut context_text = format!(
                 "session_id: {}\nproject_id: {}",
                 session.id,
                 session
                     .project_id
                     .map(|id| id.to_string())
                     .unwrap_or_else(|| "none".to_owned())
-            ));
+            );
+            if let Some(block) = &prepared.block {
+                context_text.push_str("\n\n");
+                context_text.push_str(block);
+            }
+            let context = UiContext::new(context_text);
             ui.compose_prompt(text, &context)
+        } else if let Some(block) = &prepared.block {
+            augment_prompt(block, text)
         } else {
             text.to_owned()
         };

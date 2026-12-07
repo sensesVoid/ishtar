@@ -1134,6 +1134,7 @@ dependencies = [
  "ishtar-database",
  "ishtar-domain",
  "ishtar-events",
+ "ishtar-memory",
  "ishtar-models",
  "ishtar-protocol",
  "sqlx",

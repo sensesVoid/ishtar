@@ -135,6 +135,17 @@ pub trait MessageRepository: Send + Sync {
         model_id: Option<String>,
     ) -> Result<Message, RepoError>;
 
+    /// Shallow-merge `patch` (a JSON object) into the message's
+    /// `metadata` JSONB without emitting an event (MEM-03 memory
+    /// provenance such as `memory_retrieval_id` / `memory:
+    /// "unavailable"`). The default keeps existing fakes compiling; the
+    /// Postgres repository overrides it.
+    async fn merge_metadata(&self, _message_id: Uuid, _patch: Value) -> Result<Message, RepoError> {
+        Err(RepoError::Database(
+            "merge_metadata is not implemented by this repository".to_owned(),
+        ))
+    }
+
     /// The newest assistant message still in flight
     /// (`pending`/`streaming`), if any.
     async fn latest_streaming_assistant(
