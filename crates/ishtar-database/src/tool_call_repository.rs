@@ -94,6 +94,58 @@ pub struct PgToolCallRepository {
     pool: PgPool,
 }
 
+/// AGT-05: link a matching approval to this call (approval `action`
+/// == tool key, stored payload == scrubbed args) and set
+/// `approvals.tool_call_id`; matching also occurs on completion in
+/// case `permission.asked` arrived after `started`. Never matches
+/// across executions; `_execution_token` was already scrubbed.
+async fn link_matching_approval(
+    pool: &PgPool,
+    execution_id: Uuid,
+    tool_call_id: Uuid,
+) -> Result<(), TaskError> {
+    let snapshot = sqlx::query_as::<_, (String, Value, Option<Uuid>)>(
+        "SELECT tool_key, args, approval_id FROM tool_calls WHERE id = $1",
+    )
+    .bind(tool_call_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(db_err)?;
+    let Some((tool_key, args, existing_approval)) = snapshot else {
+        return Ok(());
+    };
+    if existing_approval.is_some() || tool_key.trim().is_empty() || tool_key == "unknown" {
+        return Ok(());
+    }
+    let matching: Option<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM approvals \
+         WHERE execution_id = $1 AND action = $2 AND payload = $3::jsonb AND tool_call_id IS NULL \
+         ORDER BY requested_at DESC, id DESC LIMIT 1",
+    )
+    .bind(execution_id)
+    .bind(&tool_key)
+    .bind(&args)
+    .fetch_optional(pool)
+    .await
+    .map_err(db_err)?;
+    let Some(approval_id) = matching else {
+        return Ok(());
+    };
+    sqlx::query("UPDATE tool_calls SET approval_id = $1 WHERE id = $2 AND approval_id IS NULL")
+        .bind(approval_id)
+        .bind(tool_call_id)
+        .execute(pool)
+        .await
+        .map_err(db_err)?;
+    sqlx::query("UPDATE approvals SET tool_call_id = $1 WHERE id = $2 AND tool_call_id IS NULL")
+        .bind(tool_call_id)
+        .bind(approval_id)
+        .execute(pool)
+        .await
+        .map_err(db_err)?;
+    Ok(())
+}
+
 impl PgToolCallRepository {
     pub fn new(pool: PgPool) -> Self {
         Self { pool }
@@ -150,16 +202,19 @@ impl PgToolCallRepository {
             .fetch_one(&self.pool)
             .await
             .map_err(db_err)?;
-            return row.into_domain();
+            let recorded = row.into_domain()?;
+            link_matching_approval(&self.pool, execution_id, recorded.id).await?;
+            return Ok(recorded);
         }
 
+        let inserted_id = Uuid::now_v7();
         let row = sqlx::query_as::<_, ToolCallRow>(&format!(
             "INSERT INTO tool_calls \
              (id, execution_id, tool_key, args, result, status, risk, approval_id, opencode_call_id) \
              VALUES ($1, $2, $3, $4, NULL, 'running', $5, NULL, $6) \
              RETURNING {SELECT_COLUMNS}"
         ))
-        .bind(Uuid::now_v7())
+        .bind(inserted_id)
         .bind(execution_id)
         .bind(if key.is_empty() { "unknown".to_owned() } else { key })
         .bind(json_or_null(args))
@@ -168,7 +223,9 @@ impl PgToolCallRepository {
         .fetch_one(&self.pool)
         .await
         .map_err(db_err)?;
-        row.into_domain()
+        let recorded = row.into_domain()?;
+        link_matching_approval(&self.pool, execution_id, recorded.id).await?;
+        Ok(recorded)
     }
 
     /// Record `completed`. Merge with an existing started row by
@@ -213,16 +270,19 @@ impl PgToolCallRepository {
             .fetch_one(&self.pool)
             .await
             .map_err(db_err)?;
-            return row.into_domain();
+            let recorded = row.into_domain()?;
+            link_matching_approval(&self.pool, execution_id, recorded.id).await?;
+            return Ok(recorded);
         }
 
+        let inserted_id = Uuid::now_v7();
         let row = sqlx::query_as::<_, ToolCallRow>(&format!(
             "INSERT INTO tool_calls \
              (id, execution_id, tool_key, args, result, status, risk, approval_id, ended_at, opencode_call_id) \
              VALUES ($1, $2, $3, $4, $5, 'succeeded', $6, NULL, now(), $7) \
              RETURNING {SELECT_COLUMNS}"
         ))
-        .bind(Uuid::now_v7())
+        .bind(inserted_id)
         .bind(execution_id)
         .bind(if key.is_empty() { "unknown".to_owned() } else { key })
         .bind(match &args {
@@ -235,7 +295,9 @@ impl PgToolCallRepository {
         .fetch_one(&self.pool)
         .await
         .map_err(db_err)?;
-        row.into_domain()
+        let recorded = row.into_domain()?;
+        link_matching_approval(&self.pool, execution_id, recorded.id).await?;
+        Ok(recorded)
     }
 
     /// Record `failed`. Merge with an existing started row by OpenCode
@@ -280,16 +342,19 @@ impl PgToolCallRepository {
             .fetch_one(&self.pool)
             .await
             .map_err(db_err)?;
-            return row.into_domain();
+            let recorded = row.into_domain()?;
+            link_matching_approval(&self.pool, execution_id, recorded.id).await?;
+            return Ok(recorded);
         }
 
+        let inserted_id = Uuid::now_v7();
         let row = sqlx::query_as::<_, ToolCallRow>(&format!(
             "INSERT INTO tool_calls \
              (id, execution_id, tool_key, args, result, status, risk, approval_id, ended_at, error, opencode_call_id) \
              VALUES ($1, $2, $3, $4, NULL, 'failed', $5, NULL, now(), $6, $7) \
              RETURNING {SELECT_COLUMNS}"
         ))
-        .bind(Uuid::now_v7())
+        .bind(inserted_id)
         .bind(execution_id)
         .bind(if key.is_empty() { "unknown".to_owned() } else { key })
         .bind(match &args {
@@ -302,7 +367,9 @@ impl PgToolCallRepository {
         .fetch_one(&self.pool)
         .await
         .map_err(db_err)?;
-        row.into_domain()
+        let recorded = row.into_domain()?;
+        link_matching_approval(&self.pool, execution_id, recorded.id).await?;
+        Ok(recorded)
     }
 
     /// Record `denied` (only when actually emitted; never

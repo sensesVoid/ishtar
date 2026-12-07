@@ -20,4 +20,4 @@ pub use server::{
     mcp_router,
 };
 pub use token::{DEFAULT_TOKEN_TTL_SECS, ExecutionClaims, TokenError, TokenSigner};
-pub use tools::{EXECUTION_TOKEN_ARG, GateError, McpToolGateway, authenticate};
+pub use tools::{ApprovalWake, EXECUTION_TOKEN_ARG, GateError, McpToolGateway, authenticate};

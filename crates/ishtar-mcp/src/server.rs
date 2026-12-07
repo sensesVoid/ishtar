@@ -93,10 +93,20 @@ impl ServerHandler for IshtarMcpServer {
     async fn call_tool(
         &self,
         request: CallToolRequestParams,
-        _context: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, McpError> {
         let args = Value::Object(request.arguments.unwrap_or_default());
-        match self.gateway.call_tool(&request.name, args).await {
+        // AGT-05: observe request cancellation / client disconnect
+        // while an exact-payload approval is pending; cancelled
+        // approvals are never left hanging.
+        let cancellation = async move {
+            context.ct.cancelled().await;
+        };
+        match self
+            .gateway
+            .call_tool_with_cancel(&request.name, args, cancellation)
+            .await
+        {
             Ok(output) => {
                 let mut result =
                     CallToolResult::success(vec![ContentBlock::text(output.value.to_string())]);

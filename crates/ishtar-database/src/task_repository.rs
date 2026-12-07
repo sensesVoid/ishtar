@@ -498,6 +498,76 @@ impl PgTaskRepository {
         rows.into_iter().map(TaskRow::into_domain).collect()
     }
 
+    /// `RUNNING → WAITING_APPROVAL`, lenient (no-op when already
+    /// `WAITING_APPROVAL`, cancelled, terminal, or otherwise not
+    /// `RUNNING`); never fails runner on invalid transitions. AGT-05.
+    pub async fn enter_waiting_approval(
+        &self,
+        task_id: Uuid,
+        detail: Value,
+    ) -> Result<bool, TaskError> {
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        let current_row = sqlx::query_as::<_, TaskRow>(&format!(
+            "SELECT {SELECT_COLUMNS} FROM tasks WHERE id = $1 FOR UPDATE"
+        ))
+        .bind(task_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        let Some(row) = current_row else {
+            return Err(TaskError::NotFound);
+        };
+        let current = row.into_domain()?;
+        match current.status {
+            TaskStatus::Running => {
+                let applied =
+                    apply_transition(&mut tx, current, TaskStatus::WaitingApproval, detail).await?;
+                tx.commit().await.map_err(db_err)?;
+                self.publish_all(applied.events);
+                Ok(true)
+            }
+            TaskStatus::WaitingApproval => {
+                tx.rollback().await.map_err(db_err)?;
+                Ok(false)
+            }
+            _ => {
+                tx.rollback().await.map_err(db_err)?;
+                Ok(false)
+            }
+        }
+    }
+
+    /// `WAITING_APPROVAL → RUNNING`, lenient (no-op when not waiting
+    /// / cancelled / terminal); never fails runner on invalid
+    /// transitions. AGT-05.
+    pub async fn resume_waiting_approval(
+        &self,
+        task_id: Uuid,
+        detail: Value,
+    ) -> Result<bool, TaskError> {
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        let current_row = sqlx::query_as::<_, TaskRow>(&format!(
+            "SELECT {SELECT_COLUMNS} FROM tasks WHERE id = $1 FOR UPDATE"
+        ))
+        .bind(task_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        let Some(row) = current_row else {
+            return Err(TaskError::NotFound);
+        };
+        let current = row.into_domain()?;
+        if current.status == TaskStatus::WaitingApproval {
+            let applied = apply_transition(&mut tx, current, TaskStatus::Running, detail).await?;
+            tx.commit().await.map_err(db_err)?;
+            self.publish_all(applied.events);
+            Ok(true)
+        } else {
+            tx.rollback().await.map_err(db_err)?;
+            Ok(false)
+        }
+    }
+
     /// Checked transition (explicit table; no other `UPDATE status`).
     pub async fn transition(
         &self,

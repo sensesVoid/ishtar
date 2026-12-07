@@ -1,7 +1,9 @@
-//! Production adapters (AGT-04): `TaskTransitionPort` over
+//! Production adapters (AGT-04 + AGT-05): `TaskTransitionPort` over
 //! [`PgTaskRepository`], `ToolCallSink` over [`PgToolCallRepository`],
-//! and session-id recording around [`EventStoreEventSink`]. No
-//! approvals (AGT-05); `ApprovalRequestSink` stays a placeholder.
+//! session-id recording around [`EventStoreEventSink`], and
+//! `ApprovalRequestSink` over [`PgApprovalRepository`] (native
+//! OpenCode permission → exact-payload approval; runner emits no
+//! duplicate `approval.requested`; no auto-reply).
 
 use std::sync::Arc;
 

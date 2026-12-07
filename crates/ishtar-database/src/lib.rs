@@ -5,6 +5,8 @@
 //! `query_as` (never the compile-time macros) so no `.sqlx` cache is checked in.
 
 pub mod agent_repository;
+pub mod approval_repository;
+pub mod approval_task_port;
 pub mod artifact_repository;
 pub mod audit_repository;
 pub mod execution_repository;
@@ -22,6 +24,8 @@ pub mod tool_repository;
 pub mod tx;
 
 pub use agent_repository::PgAgentRepository;
+pub use approval_repository::{PgApprovalRepository, PgPermissionRepository};
+pub use approval_task_port::PgApprovalTaskPort;
 pub use artifact_repository::PgArtifactRepository;
 pub use audit_repository::PgAuditRepository;
 pub use execution_repository::PgExecutionRepository;

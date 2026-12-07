@@ -165,16 +165,29 @@ pub trait ToolCallSink: Send + Sync {
 
 /// An OpenCode `permission.asked` translated into an approval request
 /// for the sink (AGT-05 owns persistence, exact-payload binding, the
-/// decision API, and replying to OpenCode; AGT-03 never replies).
+/// decision API, and replying to OpenCode; runner never replies).
 #[derive(Clone, Debug, PartialEq)]
 pub struct ApprovalRequestRecord {
     pub request_id: Option<String>,
     pub action: Option<String>,
     pub tool_key: Option<String>,
     pub target: Option<String>,
-    /// The raw OpenCode permission payload (local audit content).
+    /// Exact permission args when the event carries them; `{}`
+    /// otherwise (never invented). `_execution_token` scrubbed.
+    pub args: Value,
+    /// The raw OpenCode permission payload (local audit content;
+    /// `_execution_token` scrubbed).
     pub payload: Value,
     pub opencode_session_id: String,
+    pub execution_id: Uuid,
+    pub task_id: Uuid,
+    pub agent_id: Uuid,
+    /// OpenCode tool-call id when the permission event carries one.
+    pub opencode_call_id: Option<String>,
+    /// `native` | `mcp` channels; native OpenCode permission.
+    pub native: bool,
+    pub mcp: bool,
+    pub channel: Option<String>,
 }
 
 /// Injected approval sink.
@@ -183,6 +196,29 @@ pub trait ApprovalRequestSink: Send + Sync {
     /// Persist (or merely record) one permission request; returns the
     /// approval id when the sink created a row.
     async fn permission_asked(&self, request: ApprovalRequestRecord) -> Option<Uuid>;
+
+    /// AGT-05 cancellation/disconnection: pending approvals for a
+    /// cancelled task end (no `WAITING_APPROVAL` left; no duplicate
+    /// event; no-op when already decided). `reason` is bounded +
+    /// secret-safe. Returns cancelled native permission requests
+    /// that can be answered `reject` when ids are known.
+    async fn cancel_for_task(
+        &self,
+        _task_id: Uuid,
+        _reason: Option<String>,
+    ) -> Vec<CancelledApprovalRequest> {
+        Vec::new()
+    }
+}
+
+/// One cancelled native permission request that can be answered
+/// `reject`, when its `request_id` + `opencode_session_id` are known.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CancelledApprovalRequest {
+    pub native: bool,
+    pub mcp: bool,
+    pub request_id: Option<String>,
+    pub opencode_session_id: Option<String>,
 }
 
 /// No-op sinks for compositions that persist nothing yet (tests, and
@@ -216,6 +252,14 @@ impl ToolCallSink for NoopSinks {
 impl ApprovalRequestSink for NoopSinks {
     async fn permission_asked(&self, _request: ApprovalRequestRecord) -> Option<Uuid> {
         None
+    }
+
+    async fn cancel_for_task(
+        &self,
+        _task_id: Uuid,
+        _reason: Option<String>,
+    ) -> Vec<CancelledApprovalRequest> {
+        Vec::new()
     }
 }
 
@@ -806,6 +850,31 @@ async fn cancelled(deps: &RunnerDeps, outcome: &mut ExecutionOutcome) -> Executi
     outcome.status = OutcomeStatus::Cancelled;
     outcome.error = Some(json!({ "code": "cancelled", "message": "execution cancelled" }));
     let task_id = outcome.task_id;
+    // AGT-05: no approvals left pending; cancellation/disconnection
+    // observed; approvals already decided are no-ops; never leave
+    // `WAITING_APPROVAL` forever. `approval_cancelled` for MCP; native
+    // permission replies are answered `reject` by `PgApprovalSink`.
+    let cancelled_approvals = deps
+        .approvals
+        .cancel_for_task(task_id, Some("cancelled".to_owned()))
+        .await;
+    for approval in cancelled_approvals {
+        if approval.native
+            && !approval.mcp
+            && let (Some(request_id), Some(session_id)) = (
+                approval.request_id.clone().filter(|r| !r.trim().is_empty()),
+                approval
+                    .opencode_session_id
+                    .clone()
+                    .filter(|s| !s.trim().is_empty()),
+            )
+        {
+            let _ = deps
+                .gateway
+                .reply_permission(&session_id, &request_id, "reject")
+                .await;
+        }
+    }
     match emit_transition(deps, task_id, TaskPhase::Cancelled, json!({})).await {
         Ok(()) => {}
         Err(error) if error.is_already_cancelled() => {
@@ -1027,6 +1096,10 @@ async fn consume_until_terminal(args: ConsumeArgs<'_>) -> Terminal {
         }
 
         // Emit mapped ISHTAR events (deduping tool started/called).
+        // `approval.requested` for `permission.asked` is emitted by
+        // [`ApprovalRequestSink`]'s transaction instead — never a
+        // duplicate runner-mapped event for native OpenCode.
+        let is_permission_asked = matches!(event.kind, GatewayEventKind::PermissionAsked);
         let execution_succeeded = matches!(event.kind, GatewayEventKind::ExecutionSucceeded);
         let artifact_ids = if execution_succeeded {
             outcome
@@ -1045,6 +1118,8 @@ async fn consume_until_terminal(args: ConsumeArgs<'_>) -> Terminal {
                     .get("tool_call_id")
                     .and_then(Value::as_str)
                     .is_some_and(|id| started_tool_calls.contains(id));
+            let is_duplicate_approval_requested =
+                is_permission_asked && mapped.r#type == "approval.requested";
             if execution_succeeded && mapped.r#type == "execution.completed" {
                 // Artifact ids captured from tool results + final usage
                 // travel in `execution.completed` (no artifact-link
@@ -1055,7 +1130,7 @@ async fn consume_until_terminal(args: ConsumeArgs<'_>) -> Terminal {
                     object.insert("usage".to_owned(), outcome.usage.clone());
                 }
             }
-            if !is_duplicate_tool_start {
+            if !is_duplicate_tool_start && !is_duplicate_approval_requested {
                 deps.events
                     .emit(NewExecutionEvent {
                         r#type: mapped.r#type.clone(),
@@ -1120,8 +1195,16 @@ async fn consume_until_terminal(args: ConsumeArgs<'_>) -> Terminal {
                         action: info.action.clone(),
                         tool_key: info.tool_key.clone(),
                         target: info.target.clone(),
-                        payload: event.payload.clone(),
+                        args: crate::events::permission_args(&event.payload),
+                        payload: crate::events::scrub_execution_token(event.payload.clone()),
                         opencode_session_id: args.opencode_session_id.to_owned(),
+                        execution_id: args.ctx.execution_id,
+                        task_id: args.ctx.task_id,
+                        agent_id: args.ctx.agent_id,
+                        opencode_call_id: crate::events::permission_tool_call_id(&event.payload),
+                        native: true,
+                        mcp: false,
+                        channel: Some("native_opencode".to_owned()),
                     })
                     .await;
                 if args
@@ -1132,6 +1215,10 @@ async fn consume_until_terminal(args: ConsumeArgs<'_>) -> Terminal {
                 {
                     return Terminal::Cancelled;
                 }
+                // `approval.requested` is emitted by the approval
+                // sink's transaction; don't emit a duplicate mapped
+                // event. No auto-reply: AGT-05 human decision answers
+                // OpenCode.
                 match emit_transition(
                     deps,
                     args.ctx.task_id,
@@ -1142,12 +1229,17 @@ async fn consume_until_terminal(args: ConsumeArgs<'_>) -> Terminal {
                         "tool_key": info.tool_key,
                         "target": info.target,
                         "approval_id": approval_id,
+                        "native": true,
+                        "mcp": false,
+                        "channel": "native_opencode",
                     }),
                 )
                 .await
                 {
                     Ok(()) => {}
                     Err(error) if error.is_already_cancelled() => return Terminal::Cancelled,
+                    // no `WAITING_APPROVAL` current; don't fail runner
+                    Err(error) if error.is_invalid_transition() => {}
                     Err(error) => {
                         return Terminal::Failed(repository_error_value(
                             &error,
@@ -1156,32 +1248,34 @@ async fn consume_until_terminal(args: ConsumeArgs<'_>) -> Terminal {
                     }
                 }
                 waiting_approval = true;
-                // No reply: AGT-05 decides and answers OpenCode.
             }
             GatewayEventKind::PermissionReplied => {
-                if waiting_approval {
-                    if args
-                        .request
-                        .cancel
-                        .as_ref()
-                        .is_some_and(|flag| flag.load(Ordering::SeqCst))
-                    {
-                        return Terminal::Cancelled;
-                    }
-                    match emit_transition(deps, args.ctx.task_id, TaskPhase::Running, json!({}))
-                        .await
-                    {
-                        Ok(()) => {}
-                        Err(error) if error.is_already_cancelled() => return Terminal::Cancelled,
-                        Err(error) => {
-                            return Terminal::Failed(repository_error_value(
-                                &error,
-                                "repository_error",
-                            ));
-                        }
-                    }
-                    waiting_approval = false;
+                if args
+                    .request
+                    .cancel
+                    .as_ref()
+                    .is_some_and(|flag| flag.load(Ordering::SeqCst))
+                {
+                    return Terminal::Cancelled;
                 }
+                // Keep `PermissionReplied` handling; lenient when no
+                // `WAITING_APPROVAL` currently (e.g. already resumed
+                // by the AGT-05 decision API) and no-op when task was
+                // cancelled externally. `waiting_approval` is local
+                // bookkeeping, not a gate.
+                let _ = waiting_approval;
+                match emit_transition(deps, args.ctx.task_id, TaskPhase::Running, json!({})).await {
+                    Ok(()) => {}
+                    Err(error) if error.is_already_cancelled() => return Terminal::Cancelled,
+                    Err(error) if error.is_invalid_transition() => {}
+                    Err(error) => {
+                        return Terminal::Failed(repository_error_value(
+                            &error,
+                            "repository_error",
+                        ));
+                    }
+                }
+                waiting_approval = false;
             }
             GatewayEventKind::UsageRecorded => {
                 merge_usage(&event.payload, &mut usage_totals);

@@ -232,6 +232,10 @@ pub async fn cancel(
         .await
         .map_err(map_task_error)?;
 
+    // AGT-05: no approvals left pending; wake MCP waiters; answer
+    // any native permission requests with `reject`. Best-effort.
+    crate::routes::approvals::cancel_task_approvals(&state, id).await;
+
     // Best-effort interrupt of the current OpenCode execution, if any.
     match service.running_opencode_session(id).await {
         Ok(Some(session_id)) => {

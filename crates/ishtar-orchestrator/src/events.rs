@@ -248,13 +248,44 @@ pub struct PermissionRequestInfo {
 
 /// Extract the permission-request fields from an event payload.
 pub fn permission_request(payload: &Value) -> PermissionRequestInfo {
-    let action = payload_str(payload, &["permission", "action"]);
-    let tool_key = payload_str(payload, &["tool", "toolName", "tool_name", "name"]);
+    let action = payload_str(payload, &["permission", "action"]).or_else(|| {
+        payload
+            .get("payload")
+            .and_then(|nested| payload_str(nested, &["permission", "action"]))
+    });
+    let tool_key = payload_str(payload, &["tool", "toolName", "tool_name", "name"])
+        .or_else(|| {
+            payload
+                .get("payload")
+                .and_then(|nested| payload_str(nested, &["tool", "toolName", "tool_name", "name"]))
+        })
+        .or_else(|| {
+            payload
+                .get("metadata")
+                .and_then(|nested| payload_str(nested, &["tool", "toolName", "tool_name", "name"]))
+        });
+    let nested_payload = payload.get("payload");
     PermissionRequestInfo {
         request_id: permission_request_id(payload),
         action: action.map(str::to_owned),
         tool_key: tool_key.map(str::to_owned),
         target: payload_str(payload, &["pattern", "target", "resource"])
+            .or_else(|| {
+                nested_payload
+                    .and_then(|nested| payload_str(nested, &["pattern", "target", "resource"]))
+            })
+            .or_else(|| {
+                payload_str(
+                    payload.get("metadata").unwrap_or(&Value::Null),
+                    &["pattern", "target", "resource", "path", "url"],
+                )
+            })
+            .or_else(|| {
+                payload
+                    .get("patterns")
+                    .and_then(Value::as_array)
+                    .and_then(|items| items.first().and_then(Value::as_str))
+            })
             .or_else(|| {
                 payload
                     .get("resources")
@@ -265,8 +296,69 @@ pub fn permission_request(payload: &Value) -> PermissionRequestInfo {
     }
 }
 
+/// Exact args for a native permission event, when present; `{}`
+/// otherwise. Conservative aliases (`input`, `args`, `arguments`,
+/// `metadata.input`, `metadata.args`, `metadata.arguments`,
+/// `payload.input`, `payload.args`, `payload.arguments`); recursively
+/// scrub `_execution_token`. Nothing is invented.
+pub fn permission_args(payload: &Value) -> Value {
+    fn extract(container: &Value) -> Option<Value> {
+        for key in ["input", "args", "arguments"] {
+            if let Some(value) = container.get(key) {
+                return Some(value.clone());
+            }
+        }
+        None
+    }
+    let found = extract(payload)
+        .or_else(|| payload.get("metadata").and_then(extract))
+        .or_else(|| payload.get("payload").and_then(extract))
+        .unwrap_or_else(|| Value::Object(serde_json::Map::new()));
+    scrub_execution_token(found)
+}
+
+/// OpenCode `tool_call_id` (when present) for a permission event.
+pub fn permission_tool_call_id(payload: &Value) -> Option<String> {
+    for container in [
+        payload,
+        payload.get("payload").unwrap_or(&Value::Null),
+        payload.get("metadata").unwrap_or(&Value::Null),
+    ] {
+        for key in [
+            "toolCallID",
+            "toolCallId",
+            "tool_call_id",
+            "callID",
+            "callId",
+        ] {
+            if let Some(text) = payload_str(container, &[key]) {
+                return Some(text.to_owned());
+            }
+        }
+    }
+    None
+}
+
+/// OpenCode session id (top-level or nested `payload`).
+pub fn permission_opencode_session_id(payload: &Value) -> Option<String> {
+    ["sessionID", "sessionId", "session_id"]
+        .iter()
+        .find_map(|key| payload_str(payload, &[key]))
+        .or_else(|| {
+            let nested = payload.get("payload")?;
+            ["sessionID", "sessionId", "session_id"]
+                .iter()
+                .find_map(|key| payload_str(nested, &[key]))
+        })
+        .map(str::to_owned)
+}
+
 pub fn permission_request_id(payload: &Value) -> Option<String> {
-    payload_str(
+    permission_request_id_at(payload, 0)
+}
+
+fn permission_request_id_at(payload: &Value, depth: usize) -> Option<String> {
+    if let Some(found) = payload_str(
         payload,
         &[
             "requestID",
@@ -276,8 +368,21 @@ pub fn permission_request_id(payload: &Value) -> Option<String> {
             "permissionId",
             "id",
         ],
-    )
-    .map(str::to_owned)
+    ) {
+        return Some(found.to_owned());
+    }
+    // `request_id` may be nested in `payload` (checkpoint); tolerate
+    // `metadata` too.
+    if depth < 2 {
+        for key in ["payload", "metadata"] {
+            if let Some(nested) = payload.get(key)
+                && let Some(found) = permission_request_id_at(nested, depth + 1)
+            {
+                return Some(found);
+            }
+        }
+    }
+    None
 }
 
 fn permission_reply(payload: &Value) -> Option<String> {
