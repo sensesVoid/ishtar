@@ -2,6 +2,8 @@ packages:
   - "apps/web"
 
 # pnpm 12 reads build-script approvals from pnpm-workspace.yaml.
+# lang-core's postinstall only sends install telemetry; never run it.
 allowBuilds:
   esbuild: true
   msw: true
+  "@openuidev/lang-core": false
