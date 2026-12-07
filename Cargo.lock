@@ -986,6 +986,7 @@ dependencies = [
  "ishtar-database",
  "ishtar-domain",
  "ishtar-events",
+ "ishtar-openui",
  "ishtar-protocol",
  "serde",
  "serde_json",

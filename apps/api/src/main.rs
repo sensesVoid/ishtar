@@ -8,7 +8,7 @@ use ishtar_artifacts::{ArtifactService, FsBlobStore};
 use ishtar_core::config::{Environment, Settings};
 use ishtar_core::ports::ModelGateway;
 use ishtar_database::{
-    PgArtifactRepository, PgMessageRepository, PgProjectRepository, PgReadiness,
+    PgArtifactRepository, PgAuditRepository, PgMessageRepository, PgProjectRepository, PgReadiness,
     PgSessionRepository, migrate,
 };
 use ishtar_events::{EventBus, PgEventStore};
@@ -75,8 +75,11 @@ async fn main() -> anyhow::Result<()> {
         gateway,
         artifacts,
         events,
-        bus,
-    );
+        bus.clone(),
+    )
+    // GUI-04: dispatched generative actions write audit_logs rows
+    // plus the openui.action event in one transaction.
+    .with_audit_repository(Arc::new(PgAuditRepository::new(pool.clone(), bus)));
 
     let listener = tokio::net::TcpListener::bind(bind_addr)
         .await

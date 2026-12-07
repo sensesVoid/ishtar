@@ -66,6 +66,18 @@ pub enum ApiError {
     /// COR-07: the session already has a prompt in flight.
     #[error("session busy: {0}")]
     SessionBusy(String),
+    /// GUI-04: a generative action was rejected before or during
+    /// dispatch (unknown action, invalid args, registry mismatch,
+    /// non-OpenUI message, …). Carries the stored HTTP status and the
+    /// stable GUI-02 error code; `details` holds the structured
+    /// context (JSON path, expected/actual hashes, …).
+    #[error("{message}")]
+    GenerativeAction {
+        status: u16,
+        code: &'static str,
+        message: String,
+        details: Value,
+    },
     #[error(transparent)]
     Internal(#[from] anyhow::Error),
 }
@@ -194,6 +206,10 @@ impl ApiError {
             }
             ApiError::RateLimited { .. } => (StatusCode::TOO_MANY_REQUESTS, "rate_limited"),
             ApiError::SessionBusy(_) => (StatusCode::CONFLICT, "session_busy"),
+            ApiError::GenerativeAction { status, code, .. } => (
+                StatusCode::from_u16(*status).unwrap_or(StatusCode::UNPROCESSABLE_ENTITY),
+                *code,
+            ),
             ApiError::Internal(_) => (StatusCode::INTERNAL_SERVER_ERROR, "internal_error"),
         }
     }
@@ -231,6 +247,7 @@ impl IntoResponse for ApiError {
             | ApiError::ModelNotFound { details, .. }
             | ApiError::GatewayTimeout { details, .. }
             | ApiError::GatewayUnauthorized { details }
+            | ApiError::GenerativeAction { details, .. }
             | ApiError::RateLimited { details, .. } => details.clone(),
             _ => json!({}),
         };

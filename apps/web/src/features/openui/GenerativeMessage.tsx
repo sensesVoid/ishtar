@@ -4,6 +4,7 @@ import { Renderer, type LibraryActionEvent, type OpenUIError } from "@openuidev/
 import { CalloutView } from "./components/Callout";
 import { library } from "./library";
 import { OpenUiBoundary, OpenUiSourceDisclosure } from "./OpenUiBoundary";
+import { useAction } from "./use-action";
 import { useOpenUiStream } from "./use-openui-stream";
 
 /** Action event delivered by the renderer for the ISHTAR library (GUI-04 seam). */
@@ -23,7 +24,11 @@ export interface GenerativeMessageErrorReport {
 
 export type GenerativeMessageErrorHandler = (report: GenerativeMessageErrorReport) => void;
 
-/** GUI-04 replaces the stub dispatcher wired below with the action gateway. */
+/**
+ * GUI-04: a host may supply its own sink; without one, the built-in
+ * dispatcher client (`use-action`) POSTs validated actions to the
+ * gateway and surfaces failures inline (see the error callout below).
+ */
 export type GenerativeMessageActionHandler = (
   messageId: string | undefined,
   event: GenerativeActionEvent,
@@ -37,8 +42,10 @@ export interface GenerativeMessageProps {
   /** Owning chat message id; threaded into action/error reports. */
   messageId?: string;
   /**
-   * Action sink. Defaults to the GUI-03 stub dispatcher (logging only);
-   * GUI-04 supplies the validated backend dispatcher here.
+   * Action sink. Defaults to the GUI-04 dispatcher client, which
+   * validates and POSTs registered backend actions to the gateway
+   * and renders failures inline; supply a handler to intercept
+   * events instead (the default client then stays out of the way).
    */
   onAction?: GenerativeMessageActionHandler;
   /** Receives structured final parse/render error reports. */
@@ -116,17 +123,19 @@ export function GenerativeMessage({
   const responseRef = useRef(response);
   responseRef.current = response;
 
-  // GUI-04 seam: dispatch to the validated action gateway once it exists.
-  // Until then the default is a logging stub — actions are never executed.
+  // GUI-04: the default dispatcher POSTs registered backend actions
+  // to the validated gateway and records failures for the inline
+  // error callout below. A host-supplied onAction takes over fully.
+  const actionClient = useAction(messageId);
+  const actionClientRef = useRef(actionClient);
+  actionClientRef.current = actionClient;
+
   const dispatchAction = useCallback((event: GenerativeActionEvent) => {
     const handler = actionHandlerRef.current;
     if (handler) {
       handler(messageIdRef.current, event);
     } else {
-      console.debug("[ishtar-openui] action received (GUI-04 dispatcher pending)", {
-        messageId: messageIdRef.current,
-        event,
-      });
+      void actionClientRef.current.dispatchEvent(event);
     }
   }, []);
 
@@ -192,6 +201,19 @@ export function GenerativeMessage({
               onError={reportErrors}
             />
           </OpenUiBoundary>
+          {actionClient.error ? (
+            <div data-testid="generative-action-error">
+              <CalloutView
+                tone="error"
+                title="This action could not be completed"
+                text={
+                  actionClient.error.path
+                    ? `${actionClient.error.message} (${actionClient.error.path})`
+                    : actionClient.error.message
+                }
+              />
+            </div>
+          ) : null}
           <OpenUiSourceDisclosure source={response} />
         </>
       )}

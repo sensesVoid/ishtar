@@ -15,12 +15,16 @@ use std::time::Duration;
 use ishtar_artifacts::ArtifactService;
 use ishtar_core::config::Settings;
 use ishtar_core::ports::{
-    EventStore, MessageRepository, ModelGateway, ProjectRepository, SessionRepository,
+    ArtifactCreator, AuditRepository, EventStore, GenerativeUi, MessageRepository, ModelGateway,
+    ProjectRepository, SessionRepository,
 };
 use ishtar_core::services::{
-    ChatService, InFlightRegistry, ProjectService, SessionService, new_in_flight_registry,
+    ActionRateRegistry, ChatService, EventOnlyAuditRepository, GenerativeActionService,
+    InFlightRegistry, ProjectService, SessionService, new_action_rate_registry,
+    new_in_flight_registry,
 };
 use ishtar_events::EventBus;
+use ishtar_openui::OpenUiContract;
 
 pub use ishtar_core::ports::Readiness;
 
@@ -57,6 +61,17 @@ pub struct AppState {
     /// `ChatService` (the service itself is cheap and rebuilt per
     /// handler, so the one-in-flight state must live here).
     chat_in_flight: InFlightRegistry,
+    /// GUI-04: the generative-UI contract used to validate action
+    /// calls. Defaults to the embedded contract; tests may override.
+    generative_ui: Arc<dyn GenerativeUi>,
+    /// GUI-04: audit repository for dispatched actions. `None` falls
+    /// back to the event-only recorder (the `openui.action` event is
+    /// still appended, no `audit_logs` row is written).
+    audit: Option<Arc<dyn AuditRepository>>,
+    /// GUI-04 per-session action rate-limit registry, shared by every
+    /// per-request `GenerativeActionService` (same rationale as
+    /// `chat_in_flight`).
+    action_rate: ActionRateRegistry,
 }
 
 impl AppState {
@@ -86,7 +101,26 @@ impl AppState {
             bus,
             sse_heartbeat: DEFAULT_SSE_HEARTBEAT,
             chat_in_flight: new_in_flight_registry(),
+            generative_ui: Arc::new(OpenUiContract::embedded().clone()),
+            audit: None,
+            action_rate: new_action_rate_registry(),
         }
+    }
+
+    /// Override the generative-UI contract (GUI-04). The default is
+    /// the embedded contract from `contracts/openui/`.
+    pub fn with_generative_ui(mut self, ui: Arc<dyn GenerativeUi>) -> Self {
+        self.generative_ui = ui;
+        self
+    }
+
+    /// Wire the Postgres audit repository (GUI-04): dispatched
+    /// actions write an `audit_logs` row plus the `openui.action`
+    /// event in one transaction. Without it, actions still emit the
+    /// event through the event store but write no audit row.
+    pub fn with_audit_repository(mut self, audit: Arc<dyn AuditRepository>) -> Self {
+        self.audit = Some(audit);
+        self
     }
 
     /// Override the SSE heartbeat interval. Used by tests to avoid a 15 s wait.
@@ -97,6 +131,26 @@ impl AppState {
 
     /// The session lifecycle use case, assembled from the ports in state.
     /// Cheap to build per request: it only clones three `Arc`s.
+    /// The generative-action dispatcher (GUI-04), assembled from the
+    /// ports in state. Cheap to build per request; the rate registry
+    /// is shared so the per-session limit holds across requests.
+    pub fn generative_action_service(&self) -> GenerativeActionService {
+        let artifacts: Arc<dyn ArtifactCreator> = self.artifacts.clone();
+        let audit: Arc<dyn AuditRepository> = match &self.audit {
+            Some(audit) => Arc::clone(audit),
+            None => Arc::new(EventOnlyAuditRepository::new(Arc::clone(&self.events))),
+        };
+        GenerativeActionService::with_rate_registry(
+            Arc::clone(&self.messages),
+            Arc::clone(&self.sessions),
+            Arc::clone(&self.projects),
+            artifacts,
+            Arc::clone(&self.generative_ui),
+            audit,
+            Arc::clone(&self.action_rate),
+        )
+    }
+
     pub fn session_service(&self) -> SessionService {
         SessionService::new(
             Arc::clone(&self.sessions),
