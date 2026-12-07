@@ -8,20 +8,24 @@ use ishtar_api::{AppState, CompositeReadiness, init_tracing, router};
 use ishtar_artifacts::{ArtifactService, FsBlobStore};
 use ishtar_core::config::{Environment, Settings};
 use ishtar_core::ports::{
-    MemoryPort, MemoryRetrievalRepository, MemoryWritePort, ModelGateway, Readiness,
-    SkillRepository,
+    ApprovedMemoryWriter, ArtifactCreator, MemoryPort, MemoryRetrievalRepository, MemoryWritePort,
+    ModelGateway, ProjectRepository, Readiness, SkillRepository,
 };
 use ishtar_core::services::MemoryAdminService;
 use ishtar_database::{
     PgAgentRepository, PgArtifactRepository, PgAuditRepository, PgMemoryAdminRepository,
     PgMemoryRetrievalRepository, PgMemoryScopeRepository, PgMessageRepository, PgProjectRepository,
-    PgReadiness, PgSessionRepository, migrate,
+    PgReadiness, PgSessionRepository, PgToolRepository, migrate,
 };
 use ishtar_events::{EventBus, PgEventStore};
 use ishtar_memory::{
     MemGodsMemoryAdapter, MemGodsMemoryAdmin, MemoryRouter, Sidecar, SidecarConfig,
 };
 use ishtar_models::{OpenCodeGateway, OpenCodeGatewayConfig};
+use ishtar_tools::{
+    AuditedMemoryRemember, ReqwestWebFetcher, ToolDeps, UnavailableTaskStatusPort,
+    UnavailableWebSearchProvider, build_registry, sync_registry,
+};
 use sqlx::postgres::PgPoolOptions;
 
 #[tokio::main]
@@ -54,6 +58,7 @@ async fn main() -> anyhow::Result<()> {
     }
 
     let bind_addr = settings.bind_addr;
+    let data_dir = settings.data_dir.clone();
 
     // The event bus fans out live events; the store persists then publishes, so
     // a subscriber that connects before an append sees it without a replay.
@@ -127,11 +132,11 @@ async fn main() -> anyhow::Result<()> {
     let state = AppState::new(
         settings,
         readiness,
-        projects,
+        projects.clone(),
         Arc::new(PgSessionRepository::new(pool.clone(), bus.clone())),
         Arc::new(PgMessageRepository::new(pool.clone(), bus.clone())),
         gateway,
-        artifacts,
+        artifacts.clone(),
         events,
         bus.clone(),
     )
@@ -149,7 +154,7 @@ async fn main() -> anyhow::Result<()> {
     };
     let mut state = state.with_agents(Arc::new(AgentService::new(
         Arc::new(PgAgentRepository::new(pool.clone(), bus.clone())),
-        skill_resolver,
+        skill_resolver.clone(),
     )));
     if let Some((_, _, memory, writes)) = &memory_sidecar {
         state = state.with_memory_context(memory.clone(), memory_retrievals);
@@ -162,6 +167,43 @@ async fn main() -> anyhow::Result<()> {
             admin_repo,
         )));
     }
+
+    // AGT-02: register the built-in tools from code and project
+    // them into Postgres for UI/assignment. Registration grants no
+    // permission (AGT-03/05 gate dispatch); shell.exec ships with
+    // the instance enable off.
+    let artifact_creator: Arc<dyn ArtifactCreator> = artifacts.clone();
+    let project_repo: Arc<dyn ProjectRepository> = projects.clone();
+    let tool_memory: Option<Arc<dyn MemoryPort>> = memory_sidecar
+        .as_ref()
+        .map(|(_, _, memory, _)| memory.clone());
+    let tool_memory_writer: Option<Arc<dyn ApprovedMemoryWriter>> =
+        state.memory_admin().map(|admin| {
+            Arc::new(AuditedMemoryRemember::new((*admin).clone())) as Arc<dyn ApprovedMemoryWriter>
+        });
+    let tool_deps =
+        ToolDeps {
+            artifacts: Some(artifact_creator),
+            projects: Some(project_repo),
+            memory: tool_memory,
+            memory_writer: tool_memory_writer,
+            skills: Some(skill_resolver.clone()),
+            web_search: Arc::new(UnavailableWebSearchProvider),
+            web_fetcher: Arc::new(ReqwestWebFetcher::new().map_err(|error| {
+                anyhow::anyhow!("failed to create the web fetch client: {error}")
+            })?),
+            task_status: Arc::new(UnavailableTaskStatusPort),
+            data_dir: data_dir.clone(),
+            shell_enabled: false,
+        };
+    let tool_registry =
+        Arc::new(build_registry(tool_deps).context("failed to register built-in tools")?);
+    let tool_repo = PgToolRepository::new(pool.clone());
+    let synced = sync_registry(&tool_repo, &tool_registry)
+        .await
+        .context("failed to project the tool registry into Postgres")?;
+    tracing::info!(tools = synced.len(), "registered built-in tools");
+    state = state.with_tools(tool_registry);
 
     let listener = tokio::net::TcpListener::bind(bind_addr)
         .await

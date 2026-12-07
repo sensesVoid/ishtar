@@ -322,6 +322,28 @@ impl ArtifactCreator for ArtifactService {
     async fn list_artifacts(&self, project_id: Option<Uuid>) -> Result<Vec<Artifact>, RepoError> {
         self.list(project_id).await.map_err(map_service_error)
     }
+
+    async fn create_artifact(
+        &self,
+        project_id: Option<Uuid>,
+        filename: &str,
+        mime: &str,
+        kind: Option<&str>,
+        data: Vec<u8>,
+    ) -> Result<CreatedArtifact, RepoError> {
+        let artifact = self
+            .upload(UploadInput {
+                project_id,
+                name: None,
+                kind: kind.map(ToOwned::to_owned),
+                mime: mime.to_owned(),
+                filename: filename.to_owned(),
+                data,
+            })
+            .await
+            .map_err(map_service_error)?;
+        Ok(CreatedArtifact { artifact })
+    }
 }
 
 fn map_service_error(error: ArtifactServiceError) -> RepoError {

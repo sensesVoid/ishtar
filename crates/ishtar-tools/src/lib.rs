@@ -1,0 +1,24 @@
+//! ISHTAR tool registry, JSON Schema validation, and built-in tools
+//! (AGT-02).
+//!
+//! Tools are registered from code at startup and projected into the
+//! Postgres `tools` table for UI/assignment; registration never
+//! grants permission (deny-by-default lives in the AGT-03 gate and
+//! the AGT-05 policy engine). Inputs are schema-validated before
+//! execution, outputs are capped at 256 KiB and schema-validated,
+//! and approval-gated tools refuse to run without an explicit
+//! approval assertion in the context.
+
+pub mod args;
+pub mod builtins;
+pub mod registry;
+
+pub use builtins::web::MAX_WEB_FETCH_BYTES;
+pub use builtins::{
+    AuditedMemoryRemember, BUILTIN_TOOL_KEYS, ReqwestWebFetcher, ToolDeps,
+    UnavailableTaskStatusPort, UnavailableWebSearchProvider, build_registry,
+    project_workspace_root,
+};
+pub use registry::{
+    MAX_TOOL_ARGS_BYTES, MAX_TOOL_OUTPUT_BYTES, RegistryError, ToolRegistry, sync_registry,
+};

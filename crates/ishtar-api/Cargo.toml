@@ -17,6 +17,7 @@ ishtar-core = { path = "../ishtar-core" }
 ishtar-domain = { path = "../ishtar-domain" }
 ishtar-events = { path = "../ishtar-events" }
 ishtar-openui = { path = "../ishtar-openui" }
+ishtar-tools = { path = "../ishtar-tools" }
 ishtar-protocol = { path = "../ishtar-protocol" }
 serde.workspace = true
 serde_json.workspace = true

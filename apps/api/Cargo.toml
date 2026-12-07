@@ -23,6 +23,7 @@ ishtar-events = { path = "../../crates/ishtar-events" }
 ishtar-memory = { path = "../../crates/ishtar-memory" }
 ishtar-models = { path = "../../crates/ishtar-models" }
 ishtar-protocol = { path = "../../crates/ishtar-protocol" }
+ishtar-tools = { path = "../../crates/ishtar-tools" }
 sqlx.workspace = true
 tokio.workspace = true
 tracing.workspace = true
