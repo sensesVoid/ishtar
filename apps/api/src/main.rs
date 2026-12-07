@@ -6,13 +6,17 @@ use anyhow::Context;
 use ishtar_api::{AppState, init_tracing, router};
 use ishtar_artifacts::{ArtifactService, FsBlobStore};
 use ishtar_core::config::{Environment, Settings};
-use ishtar_core::ports::{MemoryPort, MemoryRetrievalRepository, ModelGateway};
+use ishtar_core::ports::{MemoryPort, MemoryRetrievalRepository, MemoryWritePort, ModelGateway};
+use ishtar_core::services::MemoryAdminService;
 use ishtar_database::{
-    PgArtifactRepository, PgAuditRepository, PgMemoryRetrievalRepository, PgMemoryScopeRepository,
-    PgMessageRepository, PgProjectRepository, PgReadiness, PgSessionRepository, migrate,
+    PgArtifactRepository, PgAuditRepository, PgMemoryAdminRepository, PgMemoryRetrievalRepository,
+    PgMemoryScopeRepository, PgMessageRepository, PgProjectRepository, PgReadiness,
+    PgSessionRepository, migrate,
 };
 use ishtar_events::{EventBus, PgEventStore};
-use ishtar_memory::{MemGodsMemoryAdapter, MemoryRouter, Sidecar, SidecarConfig};
+use ishtar_memory::{
+    MemGodsMemoryAdapter, MemGodsMemoryAdmin, MemoryRouter, Sidecar, SidecarConfig,
+};
 use ishtar_models::{OpenCodeGateway, OpenCodeGatewayConfig};
 use sqlx::postgres::PgPoolOptions;
 
@@ -88,9 +92,14 @@ async fn main() -> anyhow::Result<()> {
             }
             let scopes = Arc::new(PgMemoryScopeRepository::new(pool.clone()));
             let router = MemoryRouter::new(config.db_root.clone(), scopes);
-            let adapter: Arc<dyn MemoryPort> =
-                Arc::new(MemGodsMemoryAdapter::new(sidecar.clone(), router));
-            Some((sidecar, adapter))
+            let adapter = Arc::new(MemGodsMemoryAdapter::new(sidecar.clone(), router));
+            let memory: Arc<dyn MemoryPort> = adapter.clone();
+            // MEM-05: the write port is wired only into the audited
+            // admin service below (local-user HTTP routes); the
+            // read-only MemoryPort above never exposes writes.
+            let writes: Arc<dyn MemoryWritePort> =
+                Arc::new(MemGodsMemoryAdmin::new((*adapter).clone()));
+            Some((sidecar, memory, writes))
         }
         Err(error) => {
             tracing::warn!(error = %error, "invalid MEM_GODS_* config; memory unwired");
@@ -113,9 +122,17 @@ async fn main() -> anyhow::Result<()> {
     )
     // GUI-04: dispatched generative actions write audit_logs rows
     // plus the openui.action event in one transaction.
-    .with_audit_repository(Arc::new(PgAuditRepository::new(pool.clone(), bus)));
-    if let Some((_, memory)) = &memory_sidecar {
+    .with_audit_repository(Arc::new(PgAuditRepository::new(pool.clone(), bus.clone())));
+    if let Some((_, memory, writes)) = &memory_sidecar {
         state = state.with_memory_context(memory.clone(), memory_retrievals);
+        // MEM-05: audited writes (corrections + events + audit rows)
+        // over the sidecar write port, persisted by the Postgres
+        // admin repository on the same pool/bus.
+        let admin_repo = Arc::new(PgMemoryAdminRepository::new(pool.clone(), bus.clone()));
+        state = state.with_memory_admin(Arc::new(MemoryAdminService::new(
+            writes.clone(),
+            admin_repo,
+        )));
     }
 
     let listener = tokio::net::TcpListener::bind(bind_addr)
@@ -130,7 +147,7 @@ async fn main() -> anyhow::Result<()> {
         .await?;
 
     // Graceful sidecar shutdown (MEM-01): `shutdown` RPC, then kill.
-    if let Some((sidecar, _)) = &memory_sidecar {
+    if let Some((sidecar, _, _)) = &memory_sidecar {
         sidecar.shutdown().await;
     }
     Ok(())

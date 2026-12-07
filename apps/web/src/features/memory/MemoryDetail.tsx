@@ -23,15 +23,15 @@ import {
 } from "@/features/memory/types";
 
 /**
- * Friendly copy for write failures. Until MEM-05 lands, the write routes
- * do not exist, so a 404/405 there means "backend not available yet" —
- * surface that honestly instead of a raw envelope message.
+ * Friendly copy for write failures (MEM-05 routes are live): a 404
+ * means the fact no longer exists in this scope — surface that
+ * honestly instead of a raw envelope message.
  */
 function writeErrorMessage(error: unknown): string {
   if (error instanceof Error) {
     const status = (error as { status?: number }).status;
-    if (status === 404 || status === 405) {
-      return "Memory writes are not available yet (MEM-05 backend pending). Nothing was changed.";
+    if (status === 404) {
+      return "That memory was not found in this scope. Nothing was changed.";
     }
     if (status === 503) {
       return "Memory is unavailable right now. Nothing was changed; try again once it is back.";

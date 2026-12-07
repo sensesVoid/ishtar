@@ -15,17 +15,18 @@ import {
 /**
  * API client for the Memory Manager (MEM-04).
  *
- * Reads are the MEM-03 endpoints. Writes target the MEM-05 contract
- * described in the Phase 3 plan (§MEM-05): those routes do not exist yet,
- * so the shapes below are the minimal conventional ones MEM-05 is expected
- * to implement — `correct` mirrors the sidecar `correct` params/result
+ * Reads are the MEM-03 endpoints. Writes hit the MEM-05 endpoints
+ * (`POST /memories/correct`, `POST /memories/{id}/archive|reverse`,
+ * plus `POST /memories/remember` when a remember UI exists):
+ * `correct` mirrors the sidecar `correct` params/result
  * (`{old_id, statement, actor, idempotency_key}` + a required `reason`,
  * answered `{item, outcome}`), carrying the key both as the
- * `Idempotency-Key` header (MEM-05 policy) and a body field. `archive` /
- * `reverse` mirror the sidecar `{fact_id, actor}` params as
+ * `Idempotency-Key` header (MEM-05 policy; the header is
+ * authoritative) and a body field. `archive` / `reverse` mirror the
+ * sidecar `{fact_id, actor}` params as
  * `POST /memories/{id}/archive|reverse` with `{scope, actor, reason?}`.
- * Until MEM-05 lands these calls fail with the stable error envelope and
- * the UI surfaces that error instead of crashing.
+ * Failures surface through the stable error envelope instead of
+ * crashing the UI.
  */
 
 /** A fresh idempotency key for one write attempt. */
@@ -154,7 +155,7 @@ const correctResponseSchema = z
   .passthrough();
 
 /**
- * Correct a belief (MEM-05, assumed contract):
+ * Correct a belief (MEM-05):
  * `POST /memories/correct` with `{scope, old_id, statement, reason, actor?,
  * idempotency_key}` and an `Idempotency-Key` header carrying the same key.
  * Retires the old fact reversibly and creates the new one.
@@ -193,7 +194,7 @@ export interface ArchiveMemoryInput {
 }
 
 /**
- * Archive one fact (MEM-05, assumed contract):
+ * Archive one fact (MEM-05):
  * `POST /memories/{id}/archive?scope=…` with `{scope, actor, reason?}`.
  * Sets the fact's `tx_to`; reversible via {@link reverseMemory}.
  */
@@ -220,7 +221,7 @@ export interface ReverseMemoryInput {
 }
 
 /**
- * Reverse a retirement (MEM-05, assumed contract):
+ * Reverse a retirement (MEM-05):
  * `POST /memories/{id}/reverse?scope=…` with `{scope, actor}`. Restores a
  * fact retired by an archive or a correction (clears `tx_to`).
  */

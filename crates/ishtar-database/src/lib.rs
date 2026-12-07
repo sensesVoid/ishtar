@@ -6,6 +6,7 @@
 
 pub mod artifact_repository;
 pub mod audit_repository;
+pub mod memory_admin_repository;
 pub mod memory_retrieval_repository;
 pub mod memory_scope_repository;
 pub mod message_repository;
@@ -17,6 +18,7 @@ pub mod tx;
 
 pub use artifact_repository::PgArtifactRepository;
 pub use audit_repository::PgAuditRepository;
+pub use memory_admin_repository::PgMemoryAdminRepository;
 pub use memory_retrieval_repository::PgMemoryRetrievalRepository;
 pub use memory_scope_repository::PgMemoryScopeRepository;
 pub use message_repository::PgMessageRepository;

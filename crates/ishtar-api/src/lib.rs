@@ -97,11 +97,15 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/sessions/{id}/retry", post(messages::retry))
         .route("/api/v1/memories", get(memories::list))
         .route("/api/v1/memories/search", post(memories::search))
+        .route("/api/v1/memories/remember", post(memories::remember))
+        .route("/api/v1/memories/correct", post(memories::correct))
         .route(
             "/api/v1/memories/retrievals",
             get(memories::list_retrievals),
         )
         .route("/api/v1/memories/{id}", get(memories::get))
+        .route("/api/v1/memories/{id}/archive", post(memories::archive))
+        .route("/api/v1/memories/{id}/reverse", post(memories::reverse))
         .route("/api/v1/skills", get(memories::list_skills))
         .route("/api/v1/skills/{id}", get(memories::get_skill))
         .layer(middleware::from_fn_with_state(
