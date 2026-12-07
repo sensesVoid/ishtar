@@ -107,6 +107,29 @@ pub struct GetFactParams {
     pub id: i64,
 }
 
+/// `ensure_db` parameters. Opens the database read-write through
+/// `mem_gods.db.open_db`, creating schema v1 on first use (MEM-02: a
+/// missing scope database is created empty rather than failing every
+/// read, and without writing a dummy fact to force creation).
+#[derive(Clone, Debug, Serialize)]
+pub struct EnsureDbParams {
+    /// Scope database file (`.../memory.db`) to create/open.
+    pub db_path: String,
+}
+
+/// Result of `ensure_db`.
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct EnsureDbResponse {
+    /// Always true on success (failures travel as RPC errors).
+    pub ok: bool,
+    /// True when this call created the database file.
+    #[serde(default)]
+    pub created: bool,
+    /// Mem_Gods schema version of the opened database.
+    #[serde(default)]
+    pub schema_version: i64,
+}
+
 /// `list_skills` parameters. Skills are read from the global DB (MEM-02 owns
 /// routing); the sidecar only needs the file.
 #[derive(Clone, Debug, Serialize)]
@@ -358,6 +381,15 @@ pub struct CorrectResponse {
 pub struct OkResponse {
     /// Always true on success (failures travel as RPC errors).
     pub ok: bool,
+}
+
+impl EnsureDbParams {
+    /// Build ensure-db params for a scope database file.
+    pub fn new(db_path: &Path) -> Self {
+        Self {
+            db_path: path_param(db_path),
+        }
+    }
 }
 
 impl RecallParams {

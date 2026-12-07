@@ -7,6 +7,7 @@ license.workspace = true
 
 [dependencies]
 async-trait.workspace = true
+chrono.workspace = true
 ishtar-domain = { path = "../ishtar-domain" }
 ishtar-protocol = { path = "../ishtar-protocol" }
 serde.workspace = true

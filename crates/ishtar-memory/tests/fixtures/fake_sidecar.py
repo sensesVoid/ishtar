@@ -10,6 +10,9 @@ Scripted behaviours, keyed on the ``query`` param:
   "__hang__"      sleep 30 s before responding (timeout tests)
   "__malformed__" write a non-JSON line instead of a response
   "__crash__"     exit the process immediately without responding
+  "__multi__"     scope-aware multi-item recall for merge tests (MEM-02)
+  "__fail_project__" / "__fail_global__" / "__fail_both__"
+                  RPC-error recalls for degradation tests (MEM-02)
 """
 
 import json
@@ -23,6 +26,7 @@ PROTOCOL_VERSION = 1
 SCHEMA_VERSION = 1
 
 _lock = threading.Lock()
+_file_lock = threading.Lock()
 
 ITEM = {
     "kind": "fact",
@@ -92,9 +96,52 @@ def _health(params):
     }
 
 
+def _multi_items(scope):
+    def make(kind, item_id, text, score, why):
+        return dict(
+            ITEM,
+            kind=kind,
+            id=item_id,
+            text=text,
+            statement=text,
+            score=score,
+            why=why,
+            tokens=10,
+            scope=scope,
+        )
+
+    if str(scope).startswith("project"):
+        return [
+            make("fact", 10, "project fact low", 0.2, "T1"),
+            make("fact", 11, "project fact high", 0.9, "T1"),
+            # Duplicate (scope, kind, id) of the first project fact.
+            make("fact", 10, "project fact low duplicate", 0.2, "T1"),
+        ]
+    return [
+        make("fact", 2, "global fact", 0.95, "T1:ham=9"),
+        make("skill", 7, "deploy skill", 0.99, "T1:trigger=deploy"),
+        make("agent", 1, "global identity", 0.5, "T0:identity"),
+    ]
+
+
 def _result_for(method, params):
     if method == "health":
         return _health(params)
+    if method == "ensure_db":
+        path = Path(str(params.get("db_path", "")))
+        with _file_lock:
+            existed = path.exists()
+            if not existed:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.touch()
+        return {"ok": True, "created": not existed, "schema_version": SCHEMA_VERSION}
+    if method == "recall" and params.get("query") == "__multi__":
+        items = _multi_items(params.get("scope", "global"))
+        return {
+            "items": items,
+            "tokens": sum(item["tokens"] for item in items),
+            "degraded": False,
+        }
     if method == "recall":
         item = dict(ITEM, scope=params.get("scope", "global"))
         return {"items": [item], "tokens": item["tokens"], "degraded": False}
@@ -152,6 +199,15 @@ def _handle(request):
         return
     if query == "__malformed__":
         _write_line("this is not json {{{")
+        return
+    scope = str(params.get("scope", ""))
+    fail_queries = {
+        "__fail_both__": True,
+        "__fail_project__": scope.startswith("project"),
+        "__fail_global__": scope == "global",
+    }
+    if fail_queries.get(query):
+        _send(req_id, error={"code": -32603, "message": f"scripted recall failure for {scope}"})
         return
     result = _result_for(method, params)
     if result is None:

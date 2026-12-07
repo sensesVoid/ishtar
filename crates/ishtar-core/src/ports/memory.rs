@@ -1,0 +1,436 @@
+//! Memory port (MEM-02, ADR-003/004): the seam between ISHTAR and
+//! Mem_Gods.
+//!
+//! Mem_Gods owns facts, episodes, agent state, skills, and vectors;
+//! ISHTAR never copies a skill body into Postgres. The port is free of
+//! adapter types so the core crate never depends on the sidecar: the
+//! `ishtar-memory` adapter maps its protocol DTOs and errors into the
+//! shapes defined here.
+//!
+//! Scope semantics (ADR-004, verified against Mem_Gods schema v1): the
+//! `fact` table has **no `scope` column** — the SQLite file is the fact
+//! scope. One database file exists per scope (global, plus one per
+//! project), and skills are read only from the global database. Callers
+//! therefore name a [`ScopeRef`]; routing it to a database file is the
+//! adapter's job, never a filter on individual fact rows.
+
+use std::fmt;
+use std::path::Path;
+
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use uuid::Uuid;
+
+use super::RepoError;
+
+/// Default token budget for one merged recall packet (MEM-02).
+pub const DEFAULT_RECALL_BUDGET_TOKENS: u64 = 1_200;
+
+/// Hard cap on one merged recall packet's token budget (MEM-02).
+pub const MAX_RECALL_BUDGET_TOKENS: u64 = 4_000;
+
+/// A memory scope: the global database, or one project's database.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ScopeRef {
+    /// The global scope: global facts/agent state plus the skill catalog.
+    Global,
+    /// A single ISHTAR project's scope, keyed by the project UUID.
+    Project(Uuid),
+}
+
+impl ScopeRef {
+    /// Stable string label used on items and in APIs:
+    /// `global` or `project:<uuid>`.
+    pub fn label(self) -> String {
+        match self {
+            ScopeRef::Global => "global".to_owned(),
+            ScopeRef::Project(project_id) => format!("project:{project_id}"),
+        }
+    }
+
+    /// Stored kind in `memory_scopes`: `global` or `project`.
+    pub fn kind(self) -> &'static str {
+        match self {
+            ScopeRef::Global => "global",
+            ScopeRef::Project(_) => "project",
+        }
+    }
+
+    /// The owning project, for a project scope.
+    pub fn project_id(self) -> Option<Uuid> {
+        match self {
+            ScopeRef::Global => None,
+            ScopeRef::Project(project_id) => Some(project_id),
+        }
+    }
+
+    /// Parse a [`ScopeRef::label`]. Returns `None` for anything that is
+    /// neither `global` nor `project:<uuid>`.
+    pub fn parse_label(value: &str) -> Option<Self> {
+        if value == "global" {
+            return Some(ScopeRef::Global);
+        }
+        let uuid = value.strip_prefix("project:")?;
+        Uuid::parse_str(uuid).ok().map(ScopeRef::Project)
+    }
+}
+
+impl fmt::Display for ScopeRef {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.label())
+    }
+}
+
+impl std::str::FromStr for ScopeRef {
+    type Err = MemoryError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        ScopeRef::parse_label(value)
+            .ok_or_else(|| MemoryError::InvalidParams(format!("invalid memory scope {value:?}")))
+    }
+}
+
+impl Serialize for ScopeRef {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.label())
+    }
+}
+
+impl<'de> Deserialize<'de> for ScopeRef {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let label = String::deserialize(deserializer)?;
+        ScopeRef::parse_label(&label)
+            .ok_or_else(|| serde::de::Error::custom(format!("invalid memory scope {label:?}")))
+    }
+}
+
+/// Error returned by every memory-port call. The sidecar adapter maps
+/// its wire errors into these variants; callers never see JSON-RPC or
+/// sidecar process details.
+#[derive(Clone, Debug, thiserror::Error, PartialEq)]
+pub enum MemoryError {
+    /// The sidecar is not running (or restart attempts are exhausted).
+    /// Memory-dependent features must degrade explicitly.
+    #[error("memory unavailable: {0}")]
+    Unavailable(String),
+    /// A call exceeded its deadline; the supervisor itself stays healthy.
+    #[error("memory timeout after {timeout_ms} ms")]
+    Timeout {
+        /// Deadline that expired, in milliseconds.
+        timeout_ms: u64,
+    },
+    /// The request was rejected as invalid (bad scope, oversized, …).
+    #[error("invalid memory request: {0}")]
+    InvalidParams(String),
+    /// The requested item does not exist in that scope database.
+    #[error("memory item not found: {0}")]
+    NotFound(String),
+    /// A write statement matched a suspected-secret pattern (MEM-05 writes;
+    /// carried here so the port's error set is total from the start).
+    #[error("secret detected: {0}")]
+    SecretDetected(String),
+    /// The sidecar sent bytes that do not match the typed protocol.
+    #[error("memory protocol error: {0}")]
+    Protocol(String),
+    /// Local scope routing/storage failure (filesystem or the
+    /// `memory_scopes` mirror in Postgres).
+    #[error("memory storage error: {0}")]
+    Storage(String),
+    /// Any other error reported by the sidecar.
+    #[error("memory remote error {code}: {message}")]
+    Remote {
+        /// Sidecar JSON-RPC error code.
+        code: i64,
+        /// Human-readable sidecar error message.
+        message: String,
+    },
+}
+
+impl MemoryError {
+    /// Stable code for API envelopes, persisted metadata, and events.
+    pub fn code(&self) -> &'static str {
+        match self {
+            MemoryError::Unavailable(_) => "memory_unavailable",
+            MemoryError::Timeout { .. } => "memory_timeout",
+            MemoryError::InvalidParams(_) => "invalid_memory_request",
+            MemoryError::NotFound(_) => "memory_not_found",
+            MemoryError::SecretDetected(_) => "secret_detected",
+            MemoryError::Protocol(_) => "memory_protocol_error",
+            MemoryError::Storage(_) => "memory_storage_error",
+            MemoryError::Remote { .. } => "memory_remote_error",
+        }
+    }
+}
+
+/// One memory item as offered by recall/search/get_fact. `scope` is the
+/// [`ScopeRef::label`] of the database the item came from (the DB file
+/// is the scope; there is no per-fact scope column to filter on).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct MemoryItem {
+    /// Item kind: `fact`, `skill`, `agent`, …
+    pub kind: String,
+    /// Database-local id within its scope.
+    pub id: i64,
+    /// Retrievable text (fact statement, skill body, agent-state body).
+    #[serde(default)]
+    pub text: String,
+    /// Retrieval score in the sidecar's native ranking.
+    #[serde(default)]
+    pub score: f64,
+    /// Why this item was offered (e.g. `T0:identity`, `T1:ham=12`).
+    #[serde(default)]
+    pub why: String,
+    /// Estimated token cost of `text`.
+    #[serde(default)]
+    pub tokens: u64,
+    /// Scope label of the database the item was read from.
+    #[serde(default)]
+    pub scope: String,
+    /// Full fact statement, when the item carries fact detail.
+    #[serde(default)]
+    pub statement: Option<String>,
+    /// Episode this fact was distilled from, when known.
+    #[serde(default)]
+    pub episode_id: Option<i64>,
+    /// Optional subject/predicate/object decomposition.
+    #[serde(default)]
+    pub subject: Option<String>,
+    /// Optional subject/predicate/object decomposition.
+    #[serde(default)]
+    pub predicate: Option<String>,
+    /// Optional subject/predicate/object decomposition.
+    #[serde(default)]
+    pub object: Option<String>,
+    /// Optional extractor salience.
+    #[serde(default)]
+    pub salience: Option<f64>,
+    /// When the statement became true (unix ms).
+    #[serde(default)]
+    pub valid_from: Option<i64>,
+    /// When the statement stopped being true (unix ms).
+    #[serde(default)]
+    pub valid_to: Option<i64>,
+    /// When ISHTAR started believing it (unix ms).
+    #[serde(default)]
+    pub tx_from: Option<i64>,
+    /// When ISHTAR stopped believing it (unix ms); null = current belief.
+    #[serde(default)]
+    pub tx_to: Option<i64>,
+    /// Fact this one contradicts, when set by a correction.
+    #[serde(default)]
+    pub contradicts: Option<i64>,
+    /// Fact that replaced this belief, when retired by a correction.
+    #[serde(default)]
+    pub superseded_by: Option<i64>,
+}
+
+/// Request for one merged recall across the global scope and (when a
+/// project is given) that project's scope. This is the shape MEM-03's
+/// chat injection builds from a session.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RecallRequest {
+    /// Project whose scope joins the global scope, or `None` for a
+    /// global-only recall.
+    pub project_id: Option<Uuid>,
+    /// Natural-language query.
+    pub query: String,
+    /// Token budget for the merged packet; `None` uses
+    /// [`DEFAULT_RECALL_BUDGET_TOKENS`]. Always capped at
+    /// [`MAX_RECALL_BUDGET_TOKENS`].
+    pub budget_tokens: Option<u64>,
+    /// Whether trigger/explicit skill hits may be included (skills are
+    /// only ever read from the global database).
+    pub include_skills: bool,
+}
+
+impl RecallRequest {
+    /// Effective merged-packet budget: default 1,200, capped at 4,000.
+    pub fn effective_budget_tokens(&self) -> u64 {
+        self.budget_tokens
+            .unwrap_or(DEFAULT_RECALL_BUDGET_TOKENS)
+            .min(MAX_RECALL_BUDGET_TOKENS)
+    }
+}
+
+/// A merged recall packet: global T0 items first, then explicit skills,
+/// then facts by native score, deduplicated by `(scope, kind, id)` and
+/// fitted within the request's token budget.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct RecallPacket {
+    /// Items within budget, in merge order.
+    #[serde(default)]
+    pub items: Vec<MemoryItem>,
+    /// Total estimated tokens of the returned items.
+    #[serde(default)]
+    pub tokens: u64,
+    /// True when any attempted scope failed (or reported itself
+    /// degraded) while another scope still answered.
+    #[serde(default)]
+    pub degraded: bool,
+    /// Scopes the packet was assembled from (attempted scopes, in
+    /// global-first order).
+    #[serde(default)]
+    pub scopes: Vec<ScopeRef>,
+    /// Non-fatal degradation notes (e.g. one scope's failure), safe to
+    /// surface or log; contains no memory text.
+    #[serde(default)]
+    pub warnings: Vec<String>,
+}
+
+/// Skill catalog entry (no body), always read from the global database.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillSummary {
+    /// Database-local skill id (global DB).
+    pub id: i64,
+    /// Skill name.
+    pub name: String,
+    /// Trigger keys that can surface this skill in recall.
+    #[serde(default)]
+    pub trigger_keys: Vec<String>,
+    /// Skill version.
+    #[serde(default)]
+    pub version: i64,
+    /// True when the skill has been retired.
+    #[serde(default)]
+    pub retired: bool,
+}
+
+/// Full skill definition, returned only by `get_skill`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct SkillDetail {
+    /// Database-local skill id (global DB).
+    pub id: i64,
+    /// Skill name.
+    pub name: String,
+    /// Procedure body.
+    #[serde(default)]
+    pub body: String,
+    /// Skill pattern label, when recorded.
+    #[serde(default)]
+    pub pattern: Option<String>,
+    /// Confidence floor recorded for trigger matching.
+    #[serde(default)]
+    pub confidence_floor: Option<f64>,
+    /// Trigger keys that can surface this skill in recall.
+    #[serde(default)]
+    pub trigger_keys: Vec<String>,
+    /// Skill version.
+    #[serde(default)]
+    pub version: i64,
+    /// True when the skill has been retired.
+    #[serde(default)]
+    pub retired: bool,
+}
+
+/// The memory read port (MEM-02). Writes (`remember`/`correct`/…) are
+/// MEM-05 and deliberately absent here; this package is read-only.
+#[async_trait]
+pub trait MemoryPort: Send + Sync {
+    /// Recall across GLOBAL + the request's project scope, merged per
+    /// the MEM-02 rules. A single scope failing degrades the packet
+    /// (`degraded: true` plus a warning); every attempted scope failing
+    /// is [`MemoryError::Unavailable`].
+    async fn recall(&self, request: RecallRequest) -> Result<RecallPacket, MemoryError>;
+    /// Ranked search within one scope's database.
+    async fn search(
+        &self,
+        scope: ScopeRef,
+        query: &str,
+        limit: u64,
+    ) -> Result<Vec<MemoryItem>, MemoryError>;
+    /// Fetch one fact by its database-local id within one scope.
+    async fn get_fact(&self, scope: ScopeRef, id: i64) -> Result<Option<MemoryItem>, MemoryError>;
+    /// List the skill catalog. Always reads the **global** database;
+    /// project databases do not duplicate skills.
+    async fn list_skills(&self) -> Result<Vec<SkillSummary>, MemoryError>;
+    /// Fetch one skill (with body) from the global database.
+    async fn get_skill(&self, id: i64) -> Result<Option<SkillDetail>, MemoryError>;
+}
+
+/// One `memory_scopes` row: Postgres' mirror of a Mem_Gods database
+/// file. The database file itself (under `MEM_GODS_DB_ROOT`) is created
+/// and owned by the sidecar; this row only records where it lives.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MemoryScope {
+    /// Row id.
+    pub id: Uuid,
+    /// The scope this database file serves.
+    pub scope: ScopeRef,
+    /// Database file path as recorded by the router.
+    pub db_path: String,
+    /// When the row was created.
+    pub created_at: DateTime<Utc>,
+}
+
+/// Persistence port for the `memory_scopes` mirror table. Implementations
+/// are idempotent (`ensure`): racing callers converge on one row per
+/// scope, and for projects the foreign key to `projects` means a scope
+/// row can only be recorded for a real project.
+#[async_trait]
+pub trait MemoryScopeRepository: Send + Sync {
+    /// Fetch the recorded scope row, if one exists yet.
+    async fn get(&self, scope: ScopeRef) -> Result<Option<MemoryScope>, RepoError>;
+    /// Record (or refresh the path of) the scope row for `scope`,
+    /// creating it on first use. Returns the stored row.
+    async fn ensure(&self, scope: ScopeRef, db_path: &Path) -> Result<MemoryScope, RepoError>;
+    /// List every recorded scope row.
+    async fn list(&self) -> Result<Vec<MemoryScope>, RepoError>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scope_labels_round_trip() {
+        let project = Uuid::now_v7();
+        assert_eq!(ScopeRef::Global.label(), "global");
+        assert_eq!(ScopeRef::Global.kind(), "global");
+        assert_eq!(ScopeRef::Global.project_id(), None);
+        assert_eq!(
+            ScopeRef::Project(project).label(),
+            format!("project:{project}")
+        );
+        assert_eq!(ScopeRef::Project(project).kind(), "project");
+        assert_eq!(ScopeRef::Project(project).project_id(), Some(project));
+
+        assert_eq!(ScopeRef::parse_label("global"), Some(ScopeRef::Global));
+        assert_eq!(
+            ScopeRef::parse_label(&format!("project:{project}")),
+            Some(ScopeRef::Project(project))
+        );
+        assert_eq!(ScopeRef::parse_label("project:nope"), None);
+        assert_eq!(ScopeRef::parse_label("tenant:x"), None);
+        assert_eq!(ScopeRef::parse_label(""), None);
+        assert_eq!("global".parse::<ScopeRef>().unwrap(), ScopeRef::Global);
+        assert!("bogus".parse::<ScopeRef>().is_err());
+    }
+
+    #[test]
+    fn scope_ref_serializes_as_its_label() {
+        let project = Uuid::now_v7();
+        let value = serde_json::to_value(ScopeRef::Project(project)).unwrap();
+        assert_eq!(value, serde_json::json!(format!("project:{project}")));
+        let parsed: ScopeRef = serde_json::from_value(value).unwrap();
+        assert_eq!(parsed, ScopeRef::Project(project));
+        assert_eq!(
+            serde_json::to_value(ScopeRef::Global).unwrap(),
+            serde_json::json!("global")
+        );
+    }
+
+    #[test]
+    fn recall_budget_defaults_and_caps() {
+        let request = |budget_tokens| RecallRequest {
+            project_id: None,
+            query: "q".to_owned(),
+            budget_tokens,
+            include_skills: true,
+        };
+        assert_eq!(request(None).effective_budget_tokens(), 1_200);
+        assert_eq!(request(Some(50)).effective_budget_tokens(), 50);
+        assert_eq!(request(Some(99_999)).effective_budget_tokens(), 4_000);
+        assert_eq!(request(Some(0)).effective_budget_tokens(), 0);
+    }
+}

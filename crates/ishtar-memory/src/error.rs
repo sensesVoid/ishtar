@@ -49,6 +49,10 @@ pub enum MemoryError {
     /// Local process/transport failure while spawning or talking to the child.
     #[error("sidecar I/O error: {0}")]
     Io(String),
+    /// Local scope routing/storage failure (filesystem or the
+    /// `memory_scopes` mirror). Added by MEM-02's router.
+    #[error("memory storage error: {0}")]
+    Storage(String),
 }
 
 impl MemoryError {

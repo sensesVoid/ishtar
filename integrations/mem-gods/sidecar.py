@@ -11,6 +11,7 @@ Methods (params are JSON objects):
 
     health({db_paths?}) -> {ok, schema_version, protocol_version, degraded,
                             dbs: [{path, ok, error?}]}
+    ensure_db({db_path}) -> {ok, created, schema_version}
     recall({db_path, scope, query, budget_tokens?, include_skills?}) ->
         {items: [{kind, id, text, score, why, tokens, scope}], tokens, degraded}
     search({db_path, scope, query, limit?}) -> {items: [...]}
@@ -37,10 +38,12 @@ write records an idempotency key in ``meta`` as ``ishtar:idem:<key>`` ->
 fact id (replayed writes return the same row) and touches
 ``ishtar:last_write`` for health.
 
-Compatibility note: the installed ``mem_gods`` 0.1.0 package stores vectors
-only in ``vectors.bin`` and has no ``meta`` table, while the newer source
-checkout stores ``fact.vec`` and ships ``meta``. This sidecar probes the
-live package/SQLite schema and supports both, so it works with whichever
+Compatibility note: the verified ``mem_gods`` 1.0.2 package stores row
+vectors in ``fact.vec``, ships a ``meta`` table, and its ``recall`` takes
+no ``vectors`` argument. This sidecar probes the live package/SQLite
+schema and also supports the older 0.1.0 shape (vectors only in
+``vectors.bin`` via ``VectorStore``, no ``fact.vec``, no ``meta``,
+``recall`` taking a ``vectors`` argument), so it works with whichever
 ``mem_gods`` the configured interpreter (``MEM_GODS_PYTHON``) imports.
 """
 
@@ -115,12 +118,12 @@ try:
     from mem_gods.recall import estimate_tokens, recall as _mem_recall
     from mem_gods.vectors import ENC_VER, encode_text
 
-    try:  # installed 0.1.0 vector sidecar file; absent in the source checkout
+    try:  # 0.1.0 vector sidecar file; absent in mem_gods 1.0.2 (row `fact.vec`)
         from mem_gods.vectors import VectorStore
     except Exception:  # pragma: no cover - depends on installed package
         VectorStore = None  # type: ignore[assignment]
 
-    try:  # source-checkout vector scan helper; absent in installed 0.1.0
+    try:  # row-vector scan helper (1.0.2); absent in 0.1.0 (VectorStore scan)
         from mem_gods.vectors import scan_pairs as _scan_pairs
     except Exception:  # pragma: no cover - depends on installed package
         _scan_pairs = None  # type: ignore[assignment]
@@ -202,7 +205,7 @@ def write_conn(db_path: Path) -> sqlite3.Connection:
 
 
 def ensure_meta(conn: sqlite3.Connection) -> None:
-    """Installed 0.1.0 has no meta table; the source checkout ships one."""
+    """mem_gods 1.0.2 ships `meta`; 0.1.0 does not, so ensure it exists."""
     conn.execute(
         "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)"
     )
@@ -290,7 +293,7 @@ def insert_fact(
 
 
 def sync_vector_file(conn: sqlite3.Connection, db_path: Path, fact_id: int, vec: bytes) -> None:
-    """Append the new hypervector to vectors.bin (installed package only).
+    """Append the new hypervector to vectors.bin (mem_gods 0.1.0 only).
 
     The file is a derived cache (SQLite is the truth), so failures degrade
     to a rebuild attempt from the fact statements and then a stderr warning
@@ -378,6 +381,38 @@ def method_health(params: dict) -> dict:
     }
 
 
+def method_ensure_db(params: dict) -> dict:
+    """Create (or open) one scope database with schema v1 (MEM-02).
+
+    Goes through ``write_conn``/``open_db`` so Mem_Gods owns schema
+    creation; idempotent and safe to call on an existing database.
+    """
+    db_path = require_db_path(params)
+    existed = db_path.exists()
+    conn = write_conn(db_path)
+    try:
+        return {"ok": True, "created": not existed, "schema_version": SCHEMA_VERSION}
+    finally:
+        conn.close()
+
+
+def _recall_with_tier(conn, db_path: Path, scope: str, query: str, budget, tier: str):
+    """One mem_gods recall call, probing the vectors-argument variant."""
+    budget_value = int(budget) if budget is not None else None
+    if _RECALL_TAKES_VECTORS and VectorStore is not None:
+        return _mem_recall(
+            conn,
+            VectorStore(vectors_path_of(db_path)),
+            scope,
+            query,
+            budget_value,
+            tier=tier,
+        )
+    if _RECALL_TAKES_VECTORS:
+        raise RpcError(ERR_INTERNAL, "mem_gods recall needs a VectorStore")
+    return _mem_recall(conn, scope, query, budget_value, tier=tier)
+
+
 def method_recall(params: dict) -> dict:
     db_path = require_db_path(params)
     scope = optional_str(params, "scope")
@@ -388,25 +423,15 @@ def method_recall(params: dict) -> dict:
     include_skills = params.get("include_skills", True)
     conn = read_only_conn(db_path)
     try:
-        if _RECALL_TAKES_VECTORS and VectorStore is not None:
-            hits = _mem_recall(
-                conn,
-                VectorStore(vectors_path_of(db_path)),
-                scope,
-                query,
-                int(budget) if budget is not None else None,
-                tier="T1",
-            )
-        elif _RECALL_TAKES_VECTORS:
-            raise RpcError(ERR_INTERNAL, "mem_gods recall needs a VectorStore")
-        else:
-            hits = _mem_recall(
-                conn,
-                scope,
-                query,
-                int(budget) if budget is not None else None,
-                tier="T1",
-            )
+        hits = list(_recall_with_tier(conn, db_path, scope, query, budget, "T1"))
+        # MEM-02 merge expects T0 agent state ahead of T1 facts/skills.
+        # Guarded: a package variant whose T0 call shape differs simply
+        # degrades to the T1-only behaviour MEM-01 shipped.
+        try:
+            t0_hits = _recall_with_tier(conn, db_path, scope, query, budget, "T0")
+            hits = [*t0_hits, *hits]
+        except Exception as exc:
+            log(f"T0 recall failed ({exc!r}); returning T1 hits only")
     finally:
         conn.close()
     items = []
@@ -683,6 +708,7 @@ def method_archive(params: dict) -> dict:
 
 METHODS = {
     "health": method_health,
+    "ensure_db": method_ensure_db,
     "recall": method_recall,
     "search": method_search,
     "get_fact": method_get_fact,

@@ -11,7 +11,7 @@ executes one request against one database file at a time.
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `MEM_GODS_PYTHON` | `python` | Sidecar interpreter (Python 3.12 with `mem_gods==0.1.0`, see `requirements.txt`) |
+| `MEM_GODS_PYTHON` | `python` | Sidecar interpreter (Python 3.12 with `mem_gods==1.0.2`, see `requirements.txt`) |
 | `MEM_GODS_SIDECAR` | `integrations/mem-gods/sidecar.py` | This entrypoint |
 | `MEM_GODS_DB_ROOT` | `./.dev/memory` | Scope DB root (global + per-project DB files live under it; routing is MEM-02) |
 | `MEM_GODS_TIMEOUT_MS` | `10000` | Supervisor request timeout |
@@ -19,8 +19,8 @@ executes one request against one database file at a time.
 
 Install with `pip install -r integrations/mem-gods/requirements.txt` into the
 interpreter selected by `MEM_GODS_PYTHON`. Do not edit the `mem_gods` source
-checkout for ISHTAR work; if the installed package and the source checkout
-diverge (see below), fix the sidecar's capability probes, not upstream.
+checkout for ISHTAR work; if the installed package's capabilities change (see
+below), fix the sidecar's capability probes, not upstream.
 
 ## Protocol
 
@@ -34,6 +34,7 @@ version at startup.
 | Method | Params | Result |
 |---|---|---|
 | `health` | `{db_paths?}` | `{ok, schema_version, protocol_version, degraded, dbs: [{path, ok, error?}]}` |
+| `ensure_db` | `{db_path}` | `{ok, created, schema_version}` (opens read-write via `open_db`; creates schema v1 on first use) |
 | `recall` | `{db_path, scope, query, budget_tokens?, include_skills?}` | `{items: [{kind, id, text, score, why, tokens, scope}], tokens, degraded}` |
 | `search` | `{db_path, scope, query, limit?}` | `{items: [...]}` (same item shape) |
 | `get_fact` | `{db_path, scope, id}` | `{item \| null}` |
@@ -63,14 +64,17 @@ method, `-32602` invalid params, `-32603` internal, `-32001` secret detected,
 
 ## Installed-package compatibility
 
-The verified runtime is the installed `mem_gods` 0.1.0 package, which differs
-from the newer source checkout at `C:\Users\geral\mem_gods`: vectors live in
-`vectors.bin` (via `VectorStore`) instead of a `fact.vec` column, `recall`
-takes a `vectors` argument, and there is no `meta` table. `sidecar.py` probes
+The verified runtime is `mem_gods` **1.0.2** (schema v1), confirmed against
+the live package: `fact` carries a `vec` column, a `meta` table exists,
+`recall(conn, scope, query, budget_tokens, tier)` takes no `vectors`
+argument, and there is no `VectorStore`/`vectors.bin` — row vectors plus
+`mem_gods.vectors.scan_pairs` serve search and recall. `sidecar.py` probes
 the live package and SQLite schema (`PRAGMA table_info(fact)`, signature
-inspection, optional imports) so it works against either. After a committed
-write it appends/rebuilds `vectors.bin` when `VectorStore` exists; vector
-storage is a derived cache — SQLite remains the source of truth.
+inspection, optional imports) and still tolerates the older 0.1.0 shape
+(vectors in `vectors.bin` via `VectorStore`, no `fact.vec`, no `meta`,
+`recall` taking a `vectors` argument) should that pin ever be restored:
+after a committed write it appends/rebuilds `vectors.bin` only when
+`VectorStore` exists. SQLite remains the source of truth either way.
 
 ## Quick smoke
 

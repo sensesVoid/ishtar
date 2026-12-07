@@ -7,6 +7,7 @@ pub mod audit_repository;
 pub mod blob_store;
 pub mod event_store;
 pub mod generative_ui;
+pub mod memory;
 pub mod message_repository;
 pub mod model_gateway;
 pub mod project_repository;
@@ -21,6 +22,11 @@ pub use event_store::{EventError, EventStore, NewEvent};
 pub use generative_ui::{
     ActionError, ExtractedColumn, ExtractedField, ExtractedForm, ExtractedTable, GenerativeUi,
     ResponseValidationError, UiContext, ValidatedAction, ValidatedResponse,
+};
+pub use memory::{
+    DEFAULT_RECALL_BUDGET_TOKENS, MAX_RECALL_BUDGET_TOKENS, MemoryError, MemoryItem, MemoryPort,
+    MemoryScope, MemoryScopeRepository, RecallPacket, RecallRequest, ScopeRef, SkillDetail,
+    SkillSummary,
 };
 pub use message_repository::{
     MessageRepository, MirroredMessage, MirroredPart, OpenUiPartUpdate, openui_parse_status,
