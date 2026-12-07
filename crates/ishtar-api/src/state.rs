@@ -164,6 +164,13 @@ impl AppState {
         ProjectService::new(Arc::clone(&self.projects))
     }
 
+    /// The generative-UI contract (GUI-06): the same embedded instance
+    /// used for action validation now also composes `openui` prompts
+    /// and validates responses before persistence.
+    pub fn generative_ui(&self) -> Arc<dyn GenerativeUi> {
+        Arc::clone(&self.generative_ui)
+    }
+
     /// The chat streaming use case, assembled from the ports in state.
     pub fn chat_service(&self) -> ChatService {
         ChatService::with_in_flight_registry(
@@ -172,6 +179,7 @@ impl AppState {
             Arc::clone(&self.gateway),
             Arc::clone(&self.chat_in_flight),
         )
+        .with_generative_ui(Arc::clone(&self.generative_ui))
     }
 
     pub fn readiness(&self) -> Arc<dyn Readiness> {

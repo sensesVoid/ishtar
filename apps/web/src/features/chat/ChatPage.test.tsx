@@ -50,6 +50,7 @@ function userMessage(id: string, text: string): ChatMessage {
     model_provider: null,
     model_id: null,
     attempt: 1,
+    output_mode: "text",
     content: { text },
     created_at: "2026-12-07T10:00:00Z",
     parts: [
@@ -75,6 +76,7 @@ function assistantMessage(id: string, attempt: number): ChatMessage {
     model_provider: "opencode",
     model_id: "gpt-5",
     attempt,
+    output_mode: "text",
     content: {},
     created_at: "2026-12-07T10:00:01Z",
     parts: [],

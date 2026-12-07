@@ -1,63 +1,26 @@
 import { expect, test } from "@playwright/test";
 
-// GUI-03 acceptance flow: a persisted `openui` message part (history
-// replay, exactly as the transcript query returns it) renders through
-// the streaming renderer in the real browser, the raw source stays
-// available behind "Show source", and a malformed replay degrades to
-// the error callout instead of breaking the transcript.
-//
-// The backend OpenUI generation mode lands in GUI-06, so this spec
-// intercepts only the transcript read (`GET …/sessions/:id/messages`)
-// and serves a stored openui part; session creation still runs against
-// the real API + fake OpenCode gateway wired in playwright.config.ts.
-const MESSAGE_ID = "0192f0c0-0000-7000-8000-0000000000d1";
-const PART_ID = "0192f0c0-0000-7000-8000-0000000000d2";
+// GUI-06 acceptance flow against the real API + Postgres with the fake
+// OpenCode gateway (e2e/fake-opencode.mjs): request a dashboard in
+// Generative UI mode → the server composes the registry prompt, streams
+// OpenUI Lang back, validates it, and persists an `openui` part →
+// filter/refresh/export actions run through the validated gateway →
+// reload replays the stored interface with NO new model call → a
+// malformed response is rejected server-side and replays as the error
+// fallback with its source.
 
-const dashboardSource = [
-  'root = Stack([title, metrics, table], "md")',
-  'title = Text("Generative overview", "h1", "default")',
-  'metrics = Grid([m1, m2], 2, "md")',
-  'm1 = Metric("Projects", "3", "+1", "up")',
-  'm2 = Metric("Artifacts", "12")',
-  'table = DataTable("artifacts", [{key: "name", label: "Name"}, {key: "size", label: "Size", format: "number"}], [{name: "plan.md", size: 120}, {name: "notes.md", size: 40}])',
-].join("\n");
+const INVALID_SOURCE = ['root = Stack([x], "md")', 'x = Widget("hi")'].join("\n");
 
-const unknownSource = ['root = Stack([x], "md")', 'x = Widget("hi")'].join("\n");
-
-function transcriptPayload(sessionId: string, source: string) {
-  return {
-    items: [
-      {
-        id: MESSAGE_ID,
-        session_id: sessionId,
-        opencode_message_id: "msg_asst_openui",
-        role: "assistant",
-        status: "completed",
-        model_provider: "fake",
-        model_id: "fast",
-        attempt: 1,
-        content: {},
-        created_at: "2026-12-07T10:00:00Z",
-        parts: [
-          {
-            id: PART_ID,
-            message_id: MESSAGE_ID,
-            ordinal: 0,
-            part_type: "openui",
-            content: { text: source, status: "completed" },
-            created_at: "2026-12-07T10:00:00Z",
-          },
-        ],
-      },
-    ],
-    next_cursor: null,
-  };
+async function promptCount(page: import("@playwright/test").Page): Promise<number> {
+  const response = await page.request.get("http://127.0.0.1:4099/debug/prompt-count");
+  const body = (await response.json()) as { total: number };
+  return body.total;
 }
 
-test("generative UI: persisted dashboard renders, source disclosure and malformed fallback work", async ({
+test("generative UI: dashboard request, actions, replay without a model call, malformed rejection", async ({
   page,
 }) => {
-  test.setTimeout(120_000);
+  test.setTimeout(180_000);
 
   await page.goto("/?token=test-token");
   await expect(page.getByRole("heading", { name: "Overview" })).toBeVisible();
@@ -76,50 +39,78 @@ test("generative UI: persisted dashboard renders, source disclosure and malforme
     timeout: 15_000,
   });
 
-  // Serve a stored openui part for the transcript read from now on.
-  let source = dashboardSource;
-  await page.route("**/api/v1/sessions/*/messages", async (route) => {
-    if (route.request().method() !== "GET") {
-      await route.continue();
-      return;
-    }
-    const sessionId = new URL(route.request().url()).pathname.split("/")[4] ?? "";
-    await route.fulfill({
-      status: 200,
-      contentType: "application/json",
-      body: JSON.stringify(transcriptPayload(sessionId, source)),
-    });
-  });
+  // Generative UI mode → real backend generation (no intercepted reads).
+  await page.getByTestId("output-mode-openui").click();
+  await page.getByRole("textbox", { name: "Message" }).fill(
+    "Build a dashboard comparing my artifacts by type and size.",
+  );
+  await page.getByRole("button", { name: "Send message" }).click();
 
-  // Replay from history: no model call, the stored source renders.
-  await page.reload();
-  await expect(page.getByRole("heading", { name: "E2E generative" })).toBeVisible({
-    timeout: 15_000,
-  });
-  await expect(page.getByTestId("openui-part")).toBeVisible({ timeout: 15_000 });
-  // Scoped + exact: the source disclosure and the sidebar nav also
-  // contain these strings.
-  const generated = page.getByTestId("generative-message");
-  await expect(generated.getByText("Generative overview", { exact: true })).toBeVisible();
-  await expect(generated.getByText("Projects", { exact: true })).toBeVisible();
+  const generated = page.getByTestId("generative-message").last();
+  await expect(page.getByTestId("openui-part")).toBeVisible({ timeout: 20_000 });
+  await expect(generated.getByText("Project overview", { exact: true })).toBeVisible();
+  await expect(generated.getByText("Artifacts", { exact: true }).first()).toBeVisible();
   await expect(generated.getByText("plan.md", { exact: true })).toBeVisible();
+  await expect(generated.getByText("count", { exact: true })).toBeVisible();
 
   // The exact stored source is behind the disclosure.
-  await page.getByText("Show source").click();
-  const shown = page.getByTestId("openui-source-text");
-  await expect(shown).toBeVisible();
-  expect(await shown.textContent()).toBe(dashboardSource);
+  await generated.getByText("Show source").click();
+  await expect(generated.getByTestId("openui-source-text")).toContainText("DataTable");
 
-  // A malformed/unknown-component replay degrades to the callout, and
-  // the transcript (heading above) stays up.
-  source = unknownSource;
+  // Filter (remote FilterTable through the action gateway): EMEA only.
+  await generated.getByLabel("Filter column").selectOption("region");
+  await page.locator("#openui-filter-artifacts-value").fill("EMEA");
+  await generated.getByRole("button", { name: "Apply filter" }).click();
+  await expect(generated.getByText("notes.md", { exact: true })).toHaveCount(0, {
+    timeout: 15_000,
+  });
+  await expect(generated.getByText("plan.md", { exact: true })).toBeVisible();
+
+  // Refresh (RefreshData allowlisted query) completes via the gateway.
+  await generated.getByRole("button", { name: "Refresh", exact: true }).click();
+  await expect(page.getByTestId("generative-action-success").last()).toBeVisible({
+    timeout: 15_000,
+  });
+
+  // Export creates a real CSV artifact in the project (unfiled here).
+  await generated.getByRole("button", { name: "Export CSV" }).click();
+  await expect(generated.getByText(/Exported artifacts\.csv/).first()).toBeVisible({
+    timeout: 15_000,
+  });
+  const artifactsResponse = await page.request.get("/api/v1/artifacts", {
+    headers: { Authorization: "Bearer test-token" },
+  });
+  expect(artifactsResponse.ok()).toBeTruthy();
+  const artifactsBody = (await artifactsResponse.json()) as {
+    items: Array<{ name: string }>;
+  };
+  expect(artifactsBody.items.some((item) => item.name === "artifacts.csv")).toBeTruthy();
+
+  // Reload replays the persisted dashboard with no new model call.
+  const promptsBeforeReload = await promptCount(page);
   await page.reload();
   await expect(page.getByRole("heading", { name: "E2E generative" })).toBeVisible({
     timeout: 15_000,
   });
-  const fallback = page.getByTestId("openui-error-fallback");
-  await expect(fallback).toBeVisible({ timeout: 15_000 });
+  const replayed = page.getByTestId("generative-message").last();
+  await expect(replayed.getByText("Project overview", { exact: true })).toBeVisible({
+    timeout: 15_000,
+  });
+  await expect(replayed.getByText("plan.md", { exact: true })).toBeVisible();
+  // Action-result state is ephemeral per mount: full rows are back.
+  await expect(replayed.getByText("notes.md", { exact: true })).toBeVisible();
+  expect(await promptCount(page)).toBe(promptsBeforeReload);
+
+  // A malformed generation is rejected server-side: error fallback +
+  // source, never rendered as a valid interface.
+  await page.getByTestId("output-mode-openui").click();
+  await page.getByRole("textbox", { name: "Message" }).fill("malformed-openui-trigger please");
+  await page.getByRole("button", { name: "Send message" }).click();
+  const fallback = page.getByTestId("openui-error-fallback").last();
+  await expect(fallback).toBeVisible({ timeout: 20_000 });
   await expect(fallback).toContainText(/could not be displayed/i);
-  await page.getByText("Show source").click();
-  expect(await page.getByTestId("openui-source-text").textContent()).toBe(unknownSource);
+  await fallback.getByText("Show source").click();
+  expect(
+    (await fallback.getByTestId("openui-source-text").textContent())?.trim(),
+  ).toBe(INVALID_SOURCE);
 });

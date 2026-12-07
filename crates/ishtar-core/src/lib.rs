@@ -11,9 +11,10 @@ pub use ports::{
     ExtractedField, ExtractedForm, ExtractedTable, GatewayError, GatewayEvent, GatewayEventKind,
     GatewayHealth, GatewayMessage, GatewayPrompt, GatewaySession, GatewaySkillRef, GenerativeUi,
     InstructionEntry, MAX_BLOB_BYTES, MessageRepository, MirroredMessage, MirroredPart,
-    ModelGateway, ModelRef, ModelSummary, NewAuditRecord, NewEvent, ProjectRepository,
-    PromptReceipt, ProviderSummary, PutBlobRequest, Readiness, RepoError, ResponseValidationError,
-    SessionRepository, UiContext, ValidatedAction, ValidatedResponse,
+    ModelGateway, ModelRef, ModelSummary, NewAuditRecord, NewEvent, OpenUiPartUpdate,
+    ProjectRepository, PromptReceipt, ProviderSummary, PutBlobRequest, Readiness, RepoError,
+    ResponseValidationError, SessionRepository, UiContext, ValidatedAction, ValidatedResponse,
+    openui_parse_status,
 };
 pub use services::{
     ACTION_RATE_WINDOW, ActionContext, ActionRateRegistry, ChatService, ChatServiceError,

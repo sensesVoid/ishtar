@@ -104,6 +104,11 @@ export const partTypeSchema = z.enum([
   "error",
 ]);
 
+/** GUI-06: whether a turn was requested as plain text or generated UI. */
+export const outputModeSchema = z.enum(["text", "openui"]);
+
+export type OutputMode = z.infer<typeof outputModeSchema>;
+
 /** One ordered message part; `content` shape depends on `part_type`. */
 export const messagePartSchema = z.object({
   id: z.uuid(),
@@ -111,6 +116,8 @@ export const messagePartSchema = z.object({
   ordinal: z.number().int(),
   part_type: partTypeSchema,
   content: z.unknown(),
+  /** GUI-06 part metadata (registry hash / parse status for openui parts). */
+  metadata: z.unknown().optional(),
   created_at: z.string(),
 });
 
@@ -127,6 +134,7 @@ export const chatMessageSchema = z.object({
   model_provider: z.string().nullable(),
   model_id: z.string().nullable(),
   attempt: z.number().int(),
+  output_mode: outputModeSchema.default("text"),
   content: z.unknown(),
   created_at: z.string(),
   parts: z.array(messagePartSchema),
@@ -148,6 +156,8 @@ export const promptReceiptSchema = z.object({
   turn_id: z.string(),
   assistant_message_id: z.uuid(),
   session_id: z.uuid(),
+  output_mode: outputModeSchema.optional(),
+  registry_hash: z.string().nullable().optional(),
 });
 
 export type PromptReceipt = z.infer<typeof promptReceiptSchema>;
@@ -176,6 +186,9 @@ export const chatEventDataSchema = z
     opencode_message_id: z.string().nullable().optional(),
     tool_call_id: z.string().nullable().optional(),
     name: z.string().nullable().optional(),
+    output_mode: outputModeSchema.optional(),
+    parse_status: z.string().optional(),
+    registry_hash: z.string().nullable().optional(),
   })
   .passthrough();
 
@@ -200,6 +213,39 @@ export function partText(part: MessagePart): string {
 export function partStatus(part: MessagePart): string {
   const status = partContentRecord(part)?.status;
   return typeof status === "string" ? status : "";
+}
+
+/** A part's GUI-06 metadata as a record (metadata column first, then content). */
+export function partMetadataRecord(part: MessagePart): Record<string, unknown> {
+  const metadata = part.metadata;
+  if (metadata != null && typeof metadata === "object" && !Array.isArray(metadata)) {
+    return metadata as Record<string, unknown>;
+  }
+  return partContentRecord(part) ?? {};
+}
+
+function metadataString(part: MessagePart, key: string): string | undefined {
+  const fromMetadata = partMetadataRecord(part)[key];
+  if (typeof fromMetadata === "string" && fromMetadata !== "") {
+    return fromMetadata;
+  }
+  const fromContent = partContentRecord(part)?.[key];
+  return typeof fromContent === "string" && fromContent !== "" ? fromContent : undefined;
+}
+
+/** Registry hash an `openui` part was validated/rendered against (GUI-06). */
+export function openUiRegistryHash(part: MessagePart): string | undefined {
+  return metadataString(part, "registry_hash");
+}
+
+/** Stored parse verdict (`ok`/`error`) for an `openui` part, when known. */
+export function openUiParseStatus(part: MessagePart): string | undefined {
+  return metadataString(part, "parse_status");
+}
+
+/** Stored validation/render error for an `openui` part, when known. */
+export function openUiParseError(part: MessagePart): string | undefined {
+  return metadataString(part, "error");
 }
 
 /** Compact projection text of a message (`content.text` or its text parts). */

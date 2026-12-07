@@ -1,0 +1,3 @@
+root = Stack([note, form], "md")
+note = Callout("info", "Review", "Confirm the details below.")
+form = Form("project-form", [{name: "title", label: "Title", kind: "text", required: true}, {name: "notes", label: "Notes", kind: "textarea"}])

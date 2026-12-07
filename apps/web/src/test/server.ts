@@ -14,4 +14,17 @@ export const server = setupServer(
   http.get("/api/v1/sessions/:id/messages", () =>
     HttpResponse.json({ items: [], next_cursor: null }),
   ),
+  // GUI-06 parse-status report; tests override to capture bodies.
+  http.patch("/api/v1/messages/:id/parts/:partId", async ({ request, params }) => {
+    const body = (await request.json().catch(() => ({}))) as { parse_status?: string };
+    return HttpResponse.json({
+      id: params.partId,
+      message_id: params.id,
+      ordinal: 0,
+      part_type: "openui",
+      content: {},
+      metadata: { parse_status: body.parse_status ?? "ok" },
+      created_at: "2026-12-07T10:00:00Z",
+    });
+  }),
 );

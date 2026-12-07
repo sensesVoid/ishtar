@@ -18,17 +18,19 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use ishtar_domain::message::{
-    Message, MessageRole, MessageStatus, MessageWithParts, NewMessage, NewMessagePart, PartType,
+    Message, MessagePart, MessageRole, MessageStatus, MessageWithParts, NewMessage, NewMessagePart,
+    OutputMode, PartType,
 };
 use ishtar_domain::session::{Session, SessionStatus};
 use serde_json::{Map, Value, json};
 use tokio::sync::broadcast;
 use uuid::Uuid;
 
-use crate::ports::message_repository::tool_status;
+use crate::ports::message_repository::{openui_parse_status, tool_status};
 use crate::ports::{
-    GatewayError, GatewayEvent, GatewayEventKind, GatewayMessage, GatewayPrompt, MessageRepository,
-    MirroredMessage, MirroredPart, ModelGateway, ModelRef, RepoError, SessionRepository,
+    GatewayError, GatewayEvent, GatewayEventKind, GatewayMessage, GatewayPrompt, GenerativeUi,
+    MessageRepository, MirroredMessage, MirroredPart, ModelGateway, ModelRef, OpenUiPartUpdate,
+    RepoError, ResponseValidationError, SessionRepository, UiContext,
 };
 
 /// Input to [`ChatService::prompt`].
@@ -38,6 +40,21 @@ pub struct PromptRequest {
     pub model: Option<ModelRef>,
     /// Optional OpenCode agent name; `None` uses the session default.
     pub agent: Option<String>,
+    /// Requested response mode (GUI-06): `Text` (default) or `Openui`.
+    /// OpenUI turns send the registry-composed prompt upstream and store
+    /// the streamed response as an `openui` part after server validation.
+    pub output_mode: OutputMode,
+}
+
+impl Default for PromptRequest {
+    fn default() -> Self {
+        Self {
+            text: String::new(),
+            model: None,
+            agent: None,
+            output_mode: OutputMode::Text,
+        }
+    }
 }
 
 /// The accepted prompt: the persisted user message, the gateway turn id,
@@ -50,6 +67,8 @@ pub struct PromptOutcome {
     pub turn_id: String,
     /// Local id of the assistant placeholder.
     pub assistant_message_id: Uuid,
+    /// The output mode the turn was accepted with (GUI-06).
+    pub output_mode: OutputMode,
 }
 
 /// Errors returned by the chat use cases.
@@ -132,6 +151,12 @@ pub struct ChatService {
     messages: Arc<dyn MessageRepository>,
     gateway: Arc<dyn ModelGateway>,
     in_flight: InFlightRegistry,
+    /// GUI-06: the generative-UI contract used to compose `openui`
+    /// prompts and validate responses before they are persisted as
+    /// valid parts. `None` (direct construction in older tests) makes
+    /// `openui` prompts fail closed instead of persisting unvalidated
+    /// generated interfaces.
+    ui: Option<Arc<dyn GenerativeUi>>,
 }
 
 impl ChatService {
@@ -157,7 +182,15 @@ impl ChatService {
             messages,
             gateway,
             in_flight,
+            ui: None,
         }
+    }
+
+    /// Wire the OpenUI contract (GUI-06): enables `openui` output mode
+    /// prompt composition and pre-persistence validation.
+    pub fn with_generative_ui(mut self, ui: Arc<dyn GenerativeUi>) -> Self {
+        self.ui = Some(ui);
+        self
     }
 
     /// Acquire the one-in-flight slot for a session, checking both the
@@ -227,6 +260,7 @@ impl ChatService {
             model,
             request.agent,
             1,
+            request.output_mode,
         )
         .await
     }
@@ -285,8 +319,19 @@ impl ChatService {
             }
         };
         validate_text(&text)?;
-        self.start_turn(&session, &opencode_session_id, &text, model, None, attempt)
-            .await
+        // GUI-06: a retry keeps the failed turn's output mode, so an
+        // `openui` dashboard retry recomposes the registry prompt.
+        let output_mode = target.output_mode;
+        self.start_turn(
+            &session,
+            &opencode_session_id,
+            &text,
+            model,
+            None,
+            attempt,
+            output_mode,
+        )
+        .await
     }
 
     /// Interrupt the in-flight turn: tell the gateway to stop, then mark
@@ -353,6 +398,157 @@ impl ChatService {
         Ok(found)
     }
 
+    /// Validate an `openui` turn's accumulated source and settle the
+    /// assistant message (GUI-06). Valid source: every `openui` part is
+    /// stamped `parse_status: ok` with the validated registry hash and
+    /// the message completes. Invalid source is never persisted as a
+    /// valid interface: the part keeps the raw source with
+    /// `parse_status: error` (so replay shows the error fallback plus
+    /// source), the error detail is recorded, and the message fails
+    /// with a structured `invalid_openui_response` error part.
+    async fn finalize_openui_assistant(&self, message_id: Uuid) -> Result<Uuid, ChatServiceError> {
+        let item = self
+            .messages
+            .get_message_with_parts(message_id)
+            .await?
+            .ok_or(ChatServiceError::NotFound)?;
+        let openui_parts: Vec<&MessagePart> = item
+            .parts
+            .iter()
+            .filter(|part| part.part_type == PartType::Openui)
+            .collect();
+        if openui_parts.is_empty() {
+            let details = json!({
+                "code": "invalid_openui_response",
+                "validation_code": "missing_root",
+                "message": "generated interface failed validation: openui response defines no root",
+            });
+            self.messages
+                .mark_failed_with_details(message_id, Some(details))
+                .await?;
+            return Ok(message_id);
+        }
+
+        let source: String = openui_parts
+            .iter()
+            .map(|part| part_text_of(part))
+            .collect::<Vec<&str>>()
+            .join("");
+        let outcome = match &self.ui {
+            Some(ui) => ui.validate_response(&source),
+            None => Err(ResponseValidationError::Malformed {
+                message: "openui contract unavailable".to_owned(),
+            }),
+        };
+
+        match outcome {
+            Ok(validated) => {
+                for (index, part) in openui_parts.iter().enumerate() {
+                    self.messages
+                        .update_openui_part(
+                            message_id,
+                            part.id,
+                            OpenUiPartUpdate {
+                                source: (index == 0).then(|| validated.source.clone()),
+                                parse_status: Some(openui_parse_status::OK.to_owned()),
+                                registry_hash: Some(validated.registry_hash.clone()),
+                                error: None,
+                                rendered_summary: None,
+                            },
+                        )
+                        .await?;
+                }
+                self.messages.complete_message(message_id).await?;
+            }
+            Err(error) => {
+                let registry_hash = self.ui.as_ref().map(|ui| ui.registry_hash().to_owned());
+                for (index, part) in openui_parts.iter().enumerate() {
+                    self.messages
+                        .update_openui_part(
+                            message_id,
+                            part.id,
+                            OpenUiPartUpdate {
+                                source: (index == 0).then(|| source.clone()),
+                                parse_status: Some(openui_parse_status::ERROR.to_owned()),
+                                registry_hash: registry_hash.clone(),
+                                error: Some(error.to_string()),
+                                rendered_summary: None,
+                            },
+                        )
+                        .await?;
+                }
+                let details = json!({
+                    "code": "invalid_openui_response",
+                    "validation_code": error.code(),
+                    "message": format!("generated interface failed validation: {error}"),
+                });
+                self.messages
+                    .mark_failed_with_details(message_id, Some(details))
+                    .await?;
+            }
+        }
+        Ok(message_id)
+    }
+
+    /// Record the client renderer's parse verdict for one `openui` part
+    /// (GUI-06, `PATCH /api/v1/messages/{id}/parts/{part_id}`). This is
+    /// best-effort from the client's side and never alters the stored
+    /// source: it only stamps `parse_status`/`error` (and preserves the
+    /// stored registry hash) so a reload replays the same outcome.
+    pub async fn report_openui_parse_status(
+        &self,
+        message_id: Uuid,
+        part_id: Uuid,
+        parse_status: &str,
+        error: Option<String>,
+    ) -> Result<MessagePart, ChatServiceError> {
+        if !matches!(
+            parse_status,
+            openui_parse_status::OK | openui_parse_status::ERROR
+        ) {
+            return Err(ChatServiceError::Validation(format!(
+                "parse_status must be 'ok' or 'error', got '{parse_status}'"
+            )));
+        }
+        let item = self
+            .messages
+            .get_message_with_parts(message_id)
+            .await?
+            .ok_or(ChatServiceError::NotFound)?;
+        let part = item
+            .parts
+            .iter()
+            .find(|part| part.id == part_id)
+            .ok_or(ChatServiceError::NotFound)?;
+        if part.part_type != PartType::Openui {
+            return Err(ChatServiceError::Validation(
+                "part is not an openui part".to_owned(),
+            ));
+        }
+        let registry_hash = part
+            .metadata
+            .get("registry_hash")
+            .and_then(Value::as_str)
+            .or_else(|| part.content.get("registry_hash").and_then(Value::as_str))
+            .map(str::to_owned)
+            .or_else(|| self.ui.as_ref().map(|ui| ui.registry_hash().to_owned()));
+        let updated = self
+            .messages
+            .update_openui_part(
+                message_id,
+                part_id,
+                OpenUiPartUpdate {
+                    source: None,
+                    parse_status: Some(parse_status.to_owned()),
+                    registry_hash,
+                    error,
+                    rendered_summary: None,
+                },
+            )
+            .await?;
+        Ok(updated)
+    }
+
     /// Handle one normalized gateway event outside a prompt consumer
     /// (routing by the event's OpenCode session id). Returns the affected
     /// local message id, if any. Events for unknown sessions and kinds
@@ -401,7 +597,19 @@ impl ChatService {
         });
         let mut count = 0;
         for gateway_message in &gateway_messages {
-            if let Some(mirrored) = parse_mirrored_message(gateway_message) {
+            // GUI-06: an existing local row's output mode decides whether
+            // mirrored assistant text lands as `text` or `openui` parts;
+            // the completion path then validates the accumulated source
+            // before it can complete as a valid interface.
+            let output_mode = match self
+                .messages
+                .get_by_opencode_message_id(session_id, &gateway_message.id)
+                .await
+            {
+                Ok(Some(existing)) => existing.output_mode,
+                _ => OutputMode::Text,
+            };
+            if let Some(mirrored) = parse_mirrored_message(gateway_message, output_mode) {
                 self.messages.mirror_message(session_id, mirrored).await?;
                 count += 1;
             }
@@ -411,6 +619,7 @@ impl ChatService {
 
     /// Shared prompt path for `prompt` and `retry`: subscribe, persist,
     /// spawn the consumer, then call the gateway.
+    #[allow(clippy::too_many_arguments)]
     async fn start_turn(
         &self,
         session: &Session,
@@ -419,7 +628,15 @@ impl ChatService {
         model: Option<ModelRef>,
         agent: Option<String>,
         attempt: i32,
+        output_mode: OutputMode,
     ) -> Result<PromptOutcome, ChatServiceError> {
+        // GUI-06: an `openui` turn needs the contract to compose its
+        // prompt; fail closed before anything is persisted.
+        if output_mode == OutputMode::Openui && self.ui.is_none() {
+            return Err(ChatServiceError::Validation(
+                "openui output requires the OpenUI contract".to_owned(),
+            ));
+        }
         // COR-07 busy guard: one in-flight prompt per session. Checked
         // before anything is persisted, so a rejected second prompt
         // leaves no stray user message behind. The token moves into the
@@ -442,11 +659,13 @@ impl ChatService {
                 model_provider: model_provider.clone(),
                 model_id: model_id.clone(),
                 attempt: 1,
+                output_mode,
                 content: json!({ "text": text }),
                 parts: vec![NewMessagePart {
                     ordinal: 0,
                     part_type: PartType::Text,
                     content: json!({ "text": text, "status": "completed" }),
+                    metadata: json!({}),
                 }],
             })
             .await?;
@@ -461,6 +680,7 @@ impl ChatService {
                 model_provider,
                 model_id,
                 attempt,
+                output_mode,
                 content: json!({}),
                 parts: Vec::new(),
             })
@@ -482,12 +702,35 @@ impl ChatService {
                 .await;
         });
 
+        // GUI-06: `openui` turns send the registry-composed prompt
+        // (embedded registry prompt + ISHTAR rules + escaped context +
+        // the user's request); the persisted user message above keeps
+        // the user's original text. Context is the session's own
+        // binding facts only — never invented data.
+        let gateway_text = if output_mode == OutputMode::Openui {
+            let ui = self
+                .ui
+                .as_ref()
+                .expect("openui availability checked at turn start");
+            let context = UiContext::new(format!(
+                "session_id: {}\nproject_id: {}",
+                session.id,
+                session
+                    .project_id
+                    .map(|id| id.to_string())
+                    .unwrap_or_else(|| "none".to_owned())
+            ));
+            ui.compose_prompt(text, &context)
+        } else {
+            text.to_owned()
+        };
+
         let prompt_result = self
             .gateway
             .prompt(
                 opencode_session_id,
                 GatewayPrompt {
-                    text: text.to_owned(),
+                    text: gateway_text,
                     model,
                     agent,
                     skills: Vec::new(),
@@ -514,6 +757,7 @@ impl ChatService {
                     message_id: user.id,
                     turn_id: receipt.message_id,
                     assistant_message_id: placeholder.id,
+                    output_mode,
                 })
             }
             Err(error) => {
@@ -624,14 +868,23 @@ impl ChatService {
             }
 
             GatewayEventKind::TextDelta | GatewayEventKind::ReasoningDelta => {
-                let part_type = if event.kind == GatewayEventKind::TextDelta {
-                    PartType::Text
-                } else {
-                    PartType::Reasoning
-                };
                 let assistant = self
                     .ensure_assistant(session_id, placeholder_id, event)
                     .await?;
+                // GUI-06: text deltas of an `openui` turn accumulate into
+                // an `openui` part (status streaming) so the renderer
+                // streams it progressively; the part only becomes a
+                // *valid* persisted interface at finalization, after
+                // server-side validation (see `finalize_openui_assistant`).
+                let part_type = if event.kind == GatewayEventKind::TextDelta {
+                    if assistant.output_mode == OutputMode::Openui {
+                        PartType::Openui
+                    } else {
+                        PartType::Text
+                    }
+                } else {
+                    PartType::Reasoning
+                };
                 self.messages
                     .append_delta(
                         assistant.id,
@@ -647,6 +900,18 @@ impl ChatService {
                 let assistant = self
                     .ensure_assistant(session_id, placeholder_id, event)
                     .await?;
+                if assistant.output_mode == OutputMode::Openui {
+                    self.messages
+                        .finalize_part(
+                            assistant.id,
+                            PartType::Openui,
+                            payload_ordinal(&event.payload),
+                            payload_final_text(&event.payload),
+                        )
+                        .await?;
+                    self.finalize_openui_assistant(assistant.id).await?;
+                    return Ok(Some(assistant.id));
+                }
                 self.messages
                     .finalize_part(
                         assistant.id,
@@ -733,6 +998,13 @@ impl ChatService {
                     }
                 }
                 if let Some(active) = self.messages.latest_streaming_assistant(session_id).await? {
+                    if active.output_mode == OutputMode::Openui {
+                        // The mirror above may have supplied parts the
+                        // deltas missed; validate the accumulated source
+                        // before completing (fail-closed).
+                        self.finalize_openui_assistant(active.id).await?;
+                        return Ok(Some(active.id));
+                    }
                     self.messages.complete_message(active.id).await?;
                     return Ok(Some(active.id));
                 }
@@ -825,6 +1097,7 @@ impl ChatService {
                 }
             }
             let attempt = self.turn_attempt(placeholder_id).await;
+            let output_mode = self.turn_output_mode(placeholder_id).await;
             let (model_provider, model_id) = self
                 .event_model(session_id, payload_provider, payload_model_id)
                 .await;
@@ -838,6 +1111,7 @@ impl ChatService {
                     model_provider,
                     model_id,
                     attempt,
+                    output_mode,
                     content: json!({}),
                     parts: Vec::new(),
                 })
@@ -855,6 +1129,7 @@ impl ChatService {
         let (model_provider, model_id) = self
             .event_model(session_id, payload_provider, payload_model_id)
             .await;
+        let output_mode = self.turn_output_mode(placeholder_id).await;
         Ok(self
             .messages
             .create_message(NewMessage {
@@ -865,6 +1140,7 @@ impl ChatService {
                 model_provider,
                 model_id,
                 attempt: 1,
+                output_mode,
                 content: json!({}),
                 parts: Vec::new(),
             })
@@ -893,6 +1169,18 @@ impl ChatService {
         match placeholder_id {
             Some(placeholder) => Ok(self.messages.get_message(placeholder).await?),
             None => Ok(None),
+        }
+    }
+
+    /// Output mode inherited from the turn's placeholder (GUI-06), so a
+    /// follow-up assistant row created mid-turn stays an `openui` turn.
+    async fn turn_output_mode(&self, placeholder_id: Option<Uuid>) -> OutputMode {
+        match placeholder_id {
+            Some(placeholder) => match self.messages.get_message(placeholder).await {
+                Ok(Some(message)) => message.output_mode,
+                _ => OutputMode::Text,
+            },
+            None => OutputMode::Text,
         }
     }
 
@@ -1116,7 +1404,10 @@ fn payload_tool_output(payload: &Value) -> Option<Value> {
 /// Normalize one gateway message projection into a [`MirroredMessage`].
 /// Returns `None` for non-turn messages (`idle`, `system`, …) the live
 /// server interleaves into the projection.
-pub(crate) fn parse_mirrored_message(gateway: &GatewayMessage) -> Option<MirroredMessage> {
+pub(crate) fn parse_mirrored_message(
+    gateway: &GatewayMessage,
+    output_mode: OutputMode,
+) -> Option<MirroredMessage> {
     let raw = &gateway.raw;
     let role_name = payload_str(raw, &["role", "type"]).unwrap_or(gateway.role.as_str());
     let role = match role_name {
@@ -1154,6 +1445,7 @@ pub(crate) fn parse_mirrored_message(gateway: &GatewayMessage) -> Option<Mirrore
                 parts.push(MirroredPart {
                     part_type: PartType::Text,
                     content: json!({ "text": text, "status": "completed" }),
+                    metadata: json!({}),
                 });
             }
         }
@@ -1182,20 +1474,28 @@ pub(crate) fn parse_mirrored_message(gateway: &GatewayMessage) -> Option<Mirrore
                                         "status": "completed",
                                         "source_ordinal": source,
                                     }),
+                                    metadata: json!({}),
                                 });
                             }
                         }
                         _ => {
                             // `text` parts and any other part carrying text.
+                            // GUI-06: in an `openui` turn they accumulate as
+                            // `openui` parts (validated before completion).
                             if let Some(text) = payload_str(item, &["text", "content"]) {
                                 let source = next_source(&mut counters, "text");
                                 parts.push(MirroredPart {
-                                    part_type: PartType::Text,
+                                    part_type: if output_mode == OutputMode::Openui {
+                                        PartType::Openui
+                                    } else {
+                                        PartType::Text
+                                    },
                                     content: json!({
                                         "text": text,
                                         "status": "completed",
                                         "source_ordinal": source,
                                     }),
+                                    metadata: json!({}),
                                 });
                             }
                         }
@@ -1203,12 +1503,17 @@ pub(crate) fn parse_mirrored_message(gateway: &GatewayMessage) -> Option<Mirrore
                 }
             } else if let Some(text) = payload_str(raw, &["text"]) {
                 parts.push(MirroredPart {
-                    part_type: PartType::Text,
+                    part_type: if output_mode == OutputMode::Openui {
+                        PartType::Openui
+                    } else {
+                        PartType::Text
+                    },
                     content: json!({
                         "text": text,
                         "status": "completed",
                         "source_ordinal": 0,
                     }),
+                    metadata: json!({}),
                 });
             }
         }
@@ -1217,7 +1522,7 @@ pub(crate) fn parse_mirrored_message(gateway: &GatewayMessage) -> Option<Mirrore
 
     let text = parts
         .iter()
-        .filter(|part| part.part_type == PartType::Text)
+        .filter(|part| part.part_type == PartType::Text || part.part_type == PartType::Openui)
         .filter_map(|part| part.content.get("text").and_then(Value::as_str))
         .collect::<Vec<_>>()
         .join("");
@@ -1230,6 +1535,7 @@ pub(crate) fn parse_mirrored_message(gateway: &GatewayMessage) -> Option<Mirrore
         model_id,
         attempt: 1,
         content: json!({ "text": text }),
+        output_mode,
         parts,
     })
 }
@@ -1288,5 +1594,14 @@ fn mirrored_tool_part(item: &Value) -> MirroredPart {
     MirroredPart {
         part_type: PartType::Tool,
         content: Value::Object(object),
+        metadata: json!({}),
     }
+}
+
+/// The raw text/source carried by one part's content (`""` when absent).
+fn part_text_of(part: &MessagePart) -> &str {
+    part.content
+        .get("text")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
 }

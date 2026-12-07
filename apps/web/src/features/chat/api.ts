@@ -3,14 +3,17 @@ import { apiFetch, apiFetchEmpty } from "@/lib/api";
 import {
   chatMessageSchema,
   messageListSchema,
+  messagePartSchema,
   modelListSchema,
   promptReceiptSchema,
   providerListSchema,
   sessionListSchema,
   sessionSchema,
   type ChatMessage,
+  type MessagePart,
   type ModelList,
   type ModelRef,
+  type OutputMode,
   type PromptReceipt,
   type ProviderSummary,
   type Session,
@@ -67,6 +70,8 @@ export async function listMessages(sessionId: string): Promise<ChatMessage[]> {
 export interface PromptInput {
   text: string;
   model?: ModelRef;
+  /** GUI-06: `"openui"` asks the model for a generated interface. */
+  output?: OutputMode;
 }
 
 /** Send a chat prompt; streaming continues over the event stream. */
@@ -93,6 +98,23 @@ export function retryMessage(
   return apiFetch(`/sessions/${sessionId}/retry`, promptReceiptSchema, {
     method: "POST",
     body: JSON.stringify({ message_id: messageId }),
+  });
+}
+
+/**
+ * Report the client renderer's parse verdict for one `openui` part
+ * (GUI-06 `PATCH /api/v1/messages/{id}/parts/{part_id}`). Best-effort:
+ * callers must not block or fail rendering on the outcome.
+ */
+export function reportOpenUiParseStatus(
+  messageId: string,
+  partId: string,
+  parseStatus: "ok" | "error",
+  error?: string,
+): Promise<MessagePart> {
+  return apiFetch(`/messages/${messageId}/parts/${partId}`, messagePartSchema, {
+    method: "PATCH",
+    body: JSON.stringify(error != null ? { parse_status: parseStatus, error } : { parse_status: parseStatus }),
   });
 }
 

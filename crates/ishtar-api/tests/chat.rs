@@ -1094,3 +1094,323 @@ async fn gateway_failures_map_to_stable_codes_without_leaking_bodies(pool: PgPoo
     assert_eq!(missing.status(), StatusCode::NOT_FOUND);
     assert_eq!(body_json(missing).await["error"]["code"], "model_not_found");
 }
+
+// ---------------------------------------------------------------------
+// GUI-06: persistence, replay, and registry versioning
+// ---------------------------------------------------------------------
+
+const PINNED_REGISTRY_HASH: &str =
+    "sha256:b2384298b7710a88faa22b5dafc480dad2c1079419697b0ef0e080cd5a9b44b8";
+
+const OPENUI_DASHBOARD: &str = r#"root = Stack([title, metrics, table], "md")
+title = Text("Project overview", "h1", "default")
+metrics = Grid([m1, m2], 2, "md")
+m1 = Metric("Projects", "3", "+1", "up")
+m2 = Metric("Artifacts", "12")
+table = DataTable("artifacts", [{key: "name", label: "Name"}, {key: "size", label: "Size", format: "number"}], [{name: "plan.md", size: 120}, {name: "notes.md", size: 40}])"#;
+
+fn openui_part(assistant: &Value) -> Option<Value> {
+    assistant["parts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|part| part["part_type"] == "openui")
+        .cloned()
+}
+
+/// Stream `source` as text deltas for the current turn and end it.
+async fn stream_openui_turn(gateway: &FakeGateway, opencode_id: &str, source: &str) {
+    gateway.emit(ev(
+        opencode_id,
+        GatewayEventKind::TextStarted,
+        json!({"assistantMessageID": "msg_asst_ui", "ordinal": 0}),
+    ));
+    let split = source.len() / 2;
+    gateway.emit(ev(
+        opencode_id,
+        GatewayEventKind::TextDelta,
+        json!({"assistantMessageID": "msg_asst_ui", "ordinal": 0, "delta": &source[..split]}),
+    ));
+    gateway.emit(ev(
+        opencode_id,
+        GatewayEventKind::TextDelta,
+        json!({"assistantMessageID": "msg_asst_ui", "ordinal": 0, "delta": &source[split..]}),
+    ));
+    gateway
+        .set_mirrored(vec![
+            GatewayMessage {
+                id: "msg_user_1".to_owned(),
+                role: "user".to_owned(),
+                raw: json!({"id": "msg_user_1", "type": "user", "payload": {"text": "Build a dashboard"}}),
+            },
+            GatewayMessage {
+                id: "msg_asst_ui".to_owned(),
+                role: "assistant".to_owned(),
+                raw: json!({
+                    "id": "msg_asst_ui", "type": "assistant",
+                    "model": {"id": "m1", "providerID": "opencode"},
+                    "content": [{"type": "text", "text": source}]
+                }),
+            },
+        ])
+        .await;
+    gateway.emit(ev(
+        opencode_id,
+        GatewayEventKind::TextEnded,
+        json!({"assistantMessageID": "msg_asst_ui", "ordinal": 0, "text": source}),
+    ));
+    gateway.emit(ev(
+        opencode_id,
+        GatewayEventKind::ExecutionSucceeded,
+        json!({}),
+    ));
+}
+
+#[sqlx::test]
+async fn openui_prompt_composes_registry_prompt_and_stores_validated_part(pool: PgPool) {
+    MIGRATOR.run(&pool).await.unwrap();
+    let gateway = FakeGateway::new();
+    let app = router(state(pool.clone(), gateway.clone()));
+    let (session_id, opencode_id) = create_session(&app, r#"{"title":"UI"}"#).await;
+
+    let prompted = post_message(
+        &app,
+        &session_id,
+        r#"{"text":"Build a dashboard","output":"openui"}"#,
+    )
+    .await;
+    assert_eq!(prompted.status(), StatusCode::ACCEPTED);
+    let body = body_json(prompted).await;
+    assert_eq!(body["output_mode"], "openui");
+    assert_eq!(body["registry_hash"], PINNED_REGISTRY_HASH);
+
+    // The gateway received the composed registry prompt, not the raw text.
+    let prompts = gateway.prompts().await;
+    assert_eq!(prompts.len(), 1);
+    let sent = &prompts[0].1.text;
+    assert!(sent.contains("<ishtar_rules>"), "rules missing: {sent}");
+    assert!(
+        sent.contains("Output only OpenUI Lang"),
+        "rule missing: {sent}"
+    );
+    assert!(
+        sent.contains("Build a dashboard"),
+        "request missing: {sent}"
+    );
+    assert_ne!(sent, "Build a dashboard");
+
+    stream_openui_turn(&gateway, &opencode_id, OPENUI_DASHBOARD).await;
+
+    let items = wait_for_messages(&app, &session_id, |items| {
+        assistants(items).iter().any(|a| {
+            a["status"] == "completed"
+                && openui_part(a).is_some_and(|part| part["metadata"]["parse_status"] == "ok")
+        })
+    })
+    .await;
+    let found = assistants(&items);
+    assert_eq!(found.len(), 1, "one assistant message: {items}");
+    let assistant = &found[0];
+    assert_eq!(assistant["output_mode"], "openui");
+    let part = openui_part(assistant).expect("an openui part is stored");
+    assert_eq!(part["content"]["text"], OPENUI_DASHBOARD);
+    assert_eq!(part["content"]["status"], "completed");
+    assert_eq!(part["metadata"]["registry_hash"], PINNED_REGISTRY_HASH);
+    assert_eq!(part["metadata"]["parse_status"], "ok");
+    assert_eq!(part["content"]["registry_hash"], PINNED_REGISTRY_HASH);
+
+    // The persisted user turn keeps the original request text.
+    let array = items.as_array().unwrap();
+    assert_eq!(array[0]["output_mode"], "openui");
+    assert_eq!(array[0]["parts"][0]["content"]["text"], "Build a dashboard");
+
+    // Replay is a transcript read: no further model call happens.
+    let prompt_count = gateway.prompts().await.len();
+    let replayed = get_messages(&app, &session_id).await;
+    assert_eq!(
+        openui_part(&assistants(&replayed)[0]).expect("replayed openui part")["content"]["text"],
+        OPENUI_DASHBOARD
+    );
+    assert_eq!(gateway.prompts().await.len(), prompt_count);
+
+    // The completion was logged as an openui.completed event.
+    let completed: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM events WHERE type = 'openui.completed'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(completed >= 1, "openui.completed events: {completed}");
+
+    // Actions validate against the persisted part's hash and data.
+    let message_id = assistant["id"].to_string();
+    let action = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/api/v1/generative/actions",
+            Some(&format!(
+                r#"{{"message_id":{message_id},"registry_hash":"{PINNED_REGISTRY_HASH}","action":"FilterTable","args":{{"tableId":"artifacts","column":"name","value":"plan.md"}}}}"#
+            )),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(action.status(), StatusCode::OK);
+    let action_body = body_json(action).await;
+    assert_eq!(action_body["result"]["count"], 1);
+}
+
+#[sqlx::test]
+async fn openui_invalid_response_is_not_valid_and_fails_with_error_part(pool: PgPool) {
+    MIGRATOR.run(&pool).await.unwrap();
+    let gateway = FakeGateway::new();
+    let app = router(state(pool.clone(), gateway.clone()));
+    let (session_id, opencode_id) = create_session(&app, r#"{"title":"Bad UI"}"#).await;
+
+    let prompted = post_message(
+        &app,
+        &session_id,
+        r#"{"text":"Build a dashboard","output":"openui"}"#,
+    )
+    .await;
+    assert_eq!(prompted.status(), StatusCode::ACCEPTED);
+
+    let invalid = "root = Stack([x], \"md\")\nx = Widget(\"hi\")";
+    stream_openui_turn(&gateway, &opencode_id, invalid).await;
+
+    let items = wait_for_messages(&app, &session_id, |items| {
+        assistants(items).iter().any(|a| a["status"] == "failed")
+    })
+    .await;
+    let found = assistants(&items);
+    assert_eq!(found.len(), 1);
+    let assistant = &found[0];
+    // The raw source is retained for the error fallback + disclosure...
+    let part = openui_part(assistant).expect("the invalid openui part is retained");
+    assert_eq!(part["content"]["text"], invalid);
+    // ...but never as a valid interface.
+    assert_eq!(part["metadata"]["parse_status"], "error");
+    assert_eq!(part["metadata"]["registry_hash"], PINNED_REGISTRY_HASH);
+    assert!(
+        part["metadata"]["error"]
+            .as_str()
+            .unwrap()
+            .contains("Widget"),
+        "validation error recorded: {part}"
+    );
+    let error = error_part(assistant);
+    assert_eq!(error["code"], "invalid_openui_response");
+    assert_eq!(error["validation_code"], "unknown_component");
+}
+
+#[sqlx::test]
+async fn openui_parse_status_patch_persists_and_validates(pool: PgPool) {
+    MIGRATOR.run(&pool).await.unwrap();
+    let gateway = FakeGateway::new();
+    let app = router(state(pool.clone(), gateway.clone()));
+    let (session_id, _opencode_id) = create_session(&app, r#"{"title":"Patch"}"#).await;
+
+    let prompted = post_message(
+        &app,
+        &session_id,
+        r#"{"text":"Build a dashboard","output":"openui"}"#,
+    )
+    .await;
+    assert_eq!(prompted.status(), StatusCode::ACCEPTED);
+    let body = body_json(prompted).await;
+    let assistant_id = body["assistant_message_id"].as_str().unwrap().to_owned();
+    let opencode_id = gateway.prompts().await[0].0.clone();
+    stream_openui_turn(&gateway, &opencode_id, OPENUI_DASHBOARD).await;
+    wait_for_messages(&app, &session_id, |items| {
+        assistants(items).iter().any(|a| a["status"] == "completed")
+    })
+    .await;
+    let items = get_messages(&app, &session_id).await;
+    let part = openui_part(&assistants(&items)[0]).expect("openui part");
+    let part_id = part["id"].as_str().unwrap().to_owned();
+
+    let patch = |payload: String| {
+        let app = app.clone();
+        let assistant_id = assistant_id.clone();
+        let part_id = part_id.clone();
+        async move {
+            app.oneshot(request(
+                "PATCH",
+                &format!("/api/v1/messages/{assistant_id}/parts/{part_id}"),
+                Some(&payload),
+            ))
+            .await
+            .unwrap()
+        }
+    };
+
+    // Client reports a render failure: persisted, source untouched.
+    let response = patch(r#"{"parse_status":"error","error":"renderer boom"}"#.to_owned()).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let updated = body_json(response).await;
+    assert_eq!(updated["metadata"]["parse_status"], "error");
+    assert_eq!(updated["metadata"]["error"], "renderer boom");
+    assert_eq!(updated["metadata"]["registry_hash"], PINNED_REGISTRY_HASH);
+    assert_eq!(updated["content"]["text"], OPENUI_DASHBOARD);
+
+    let items = get_messages(&app, &session_id).await;
+    let reloaded = openui_part(&assistants(&items)[0]).expect("reloaded part");
+    assert_eq!(reloaded["metadata"]["parse_status"], "error");
+    assert_eq!(reloaded["metadata"]["error"], "renderer boom");
+
+    // A later ok report clears the error.
+    let response = patch(r#"{"parse_status":"ok"}"#.to_owned()).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let updated = body_json(response).await;
+    assert_eq!(updated["metadata"]["parse_status"], "ok");
+    assert!(updated["metadata"].get("error").is_none());
+
+    // Unknown status -> 422; unknown part -> 404.
+    let bad = patch(r#"{"parse_status":"maybe"}"#.to_owned()).await;
+    assert_eq!(bad.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let missing_part = app
+        .clone()
+        .oneshot(request(
+            "PATCH",
+            &format!("/api/v1/messages/{assistant_id}/parts/{}", Uuid::now_v7()),
+            Some(r#"{"parse_status":"ok"}"#),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(missing_part.status(), StatusCode::NOT_FOUND);
+
+    // Patching a text part (the user turn) is a validation error.
+    let user_id = body["message_id"].as_str().unwrap().to_owned();
+    let items = get_messages(&app, &session_id).await;
+    let user_text_part = items.as_array().unwrap()[0]["parts"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let text_patch = app
+        .clone()
+        .oneshot(request(
+            "PATCH",
+            &format!("/api/v1/messages/{user_id}/parts/{user_text_part}"),
+            Some(r#"{"parse_status":"ok"}"#),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(text_patch.status(), StatusCode::UNPROCESSABLE_ENTITY);
+}
+
+#[sqlx::test]
+async fn unknown_output_mode_is_rejected_before_prompting(pool: PgPool) {
+    MIGRATOR.run(&pool).await.unwrap();
+    let gateway = FakeGateway::new();
+    let app = router(state(pool.clone(), gateway.clone()));
+    let (session_id, _opencode_id) = create_session(&app, r#"{"title":"Modes"}"#).await;
+
+    let response = post_message(&app, &session_id, r#"{"text":"hi","output":"html"}"#).await;
+    assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(
+        body_json(response).await["error"]["code"],
+        "validation_error"
+    );
+    assert_eq!(gateway.prompts().await.len(), 0);
+    let items = get_messages(&app, &session_id).await;
+    assert_eq!(items.as_array().unwrap().len(), 0);
+}

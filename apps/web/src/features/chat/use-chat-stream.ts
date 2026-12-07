@@ -15,6 +15,7 @@ import {
   type MessageRole,
   type MessageStatus,
   type ModelRef,
+  type OutputMode,
 } from "@/features/chat/types";
 
 const CHAT_EVENT_TYPES = new Set([
@@ -25,6 +26,9 @@ const CHAT_EVENT_TYPES = new Set([
   "tool_call.started",
   "tool_call.completed",
   "tool_call.failed",
+  // GUI-06: a server/client parse verdict landed on an openui part;
+  // refetch so the stored parse status (and any error fallback) shows.
+  "openui.completed",
 ]);
 
 export function chatMessagesKey(sessionId: string) {
@@ -40,7 +44,7 @@ export interface UseChatStreamResult {
   /** Whether any assistant message is still streaming. */
   streaming: boolean;
   /** Send a prompt as the user; resolves once the API accepts it (202). */
-  send: (text: string, model?: ModelRef) => Promise<void>;
+  send: (text: string, model?: ModelRef, output?: OutputMode) => Promise<void>;
   /** Interrupt the in-flight turn; marks it interrupted locally at once. */
   stop: () => Promise<void>;
   /** Re-send a failed/interrupted turn as the next attempt. */
@@ -128,6 +132,7 @@ function applyDelta(
       model_provider: data.model_provider ?? null,
       model_id: data.model_id ?? null,
       attempt: data.attempt ?? 1,
+      output_mode: data.output_mode ?? (deltaPartType(data) === "openui" ? "openui" : "text"),
       content: {},
       created_at: occurredAt,
       parts: [part],
@@ -187,6 +192,7 @@ function applyStarted(
     ...(data.opencode_message_id !== undefined
       ? { opencode_message_id: data.opencode_message_id }
       : {}),
+    ...(data.output_mode !== undefined ? { output_mode: data.output_mode } : {}),
   };
   if (messages.some((message) => message.id === messageId)) {
     return mapMessage(messages, messageId, (message) => ({ ...message, ...patch }));
@@ -200,6 +206,7 @@ function applyStarted(
     model_provider: data.model_provider ?? null,
     model_id: data.model_id ?? null,
     attempt: data.attempt ?? 1,
+    output_mode: data.output_mode ?? "text",
     content: {},
     created_at: occurredAt,
     parts: [],
@@ -348,6 +355,7 @@ function optimisticUserMessage(
   text: string,
   model: ModelRef | undefined,
   occurredAt: string,
+  outputMode: OutputMode = "text",
 ): ChatMessage {
   return {
     id: messageId,
@@ -358,6 +366,7 @@ function optimisticUserMessage(
     model_provider: model?.provider_id ?? null,
     model_id: model?.model_id ?? null,
     attempt: 1,
+    output_mode: outputMode,
     content: { text },
     created_at: occurredAt,
     parts: [
@@ -379,6 +388,7 @@ function optimisticAssistantMessage(
   attempt: number,
   model: ModelRef | undefined,
   occurredAt: string,
+  outputMode: OutputMode = "text",
 ): ChatMessage {
   return {
     id: messageId,
@@ -389,6 +399,7 @@ function optimisticAssistantMessage(
     model_provider: model?.provider_id ?? null,
     model_id: model?.model_id ?? null,
     attempt,
+    output_mode: outputMode,
     content: {},
     created_at: occurredAt,
     parts: [],
@@ -464,6 +475,12 @@ export function useChatStream(sessionId: string | undefined): UseChatStreamResul
         data.session_id ??
         (event.aggregate.type === "session" ? event.aggregate.id : undefined);
       if (eventSessionId !== sessionId) {
+        continue;
+      }
+
+      if (event.type === "openui.completed") {
+        // GUI-06 parse verdict landed server-side; refetch the part.
+        void queryClient.invalidateQueries({ queryKey: key });
         continue;
       }
 
@@ -547,7 +564,7 @@ export function useChatStream(sessionId: string | undefined): UseChatStreamResul
   );
 
   const promptMutation = useMutation({
-    mutationFn: (input: { text: string; model?: ModelRef }) =>
+    mutationFn: (input: { text: string; model?: ModelRef; output?: OutputMode }) =>
       promptMessage(sessionId as string, input),
     onSuccess: (receipt, variables) => {
       if (!sessionId) {
@@ -555,13 +572,21 @@ export function useChatStream(sessionId: string | undefined): UseChatStreamResul
       }
       const now = new Date().toISOString();
       appendTurn(
-        optimisticUserMessage(sessionId, receipt.message_id, variables.text, variables.model, now),
+        optimisticUserMessage(
+          sessionId,
+          receipt.message_id,
+          variables.text,
+          variables.model,
+          now,
+          variables.output ?? "text",
+        ),
         optimisticAssistantMessage(
           sessionId,
           receipt.assistant_message_id,
           1,
           variables.model,
           now,
+          variables.output ?? "text",
         ),
       );
     },
@@ -621,13 +646,21 @@ export function useChatStream(sessionId: string | undefined): UseChatStreamResul
             }
           : undefined;
       appendTurn(
-        optimisticUserMessage(sessionId, receipt.message_id, variables.text, model, now),
+        optimisticUserMessage(
+          sessionId,
+          receipt.message_id,
+          variables.text,
+          model,
+          now,
+          variables.message.output_mode,
+        ),
         optimisticAssistantMessage(
           sessionId,
           receipt.assistant_message_id,
           variables.attempt,
           model,
           now,
+          variables.message.output_mode,
         ),
       );
     },
@@ -639,11 +672,11 @@ export function useChatStream(sessionId: string | undefined): UseChatStreamResul
   });
 
   const send = useCallback(
-    async (text: string, model?: ModelRef) => {
+    async (text: string, model?: ModelRef, output?: OutputMode) => {
       if (!sessionId) {
         return;
       }
-      await promptMutation.mutateAsync({ text, model });
+      await promptMutation.mutateAsync({ text, model, output });
     },
     [promptMutation, sessionId],
   );

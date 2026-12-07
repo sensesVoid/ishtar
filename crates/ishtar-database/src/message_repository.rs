@@ -9,10 +9,13 @@ use std::collections::HashSet;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use ishtar_core::ports::message_repository::tool_status;
-use ishtar_core::ports::{MessageRepository, MirroredMessage, MirroredPart, RepoError};
+use ishtar_core::ports::message_repository::{openui_parse_status, tool_status};
+use ishtar_core::ports::{
+    MessageRepository, MirroredMessage, MirroredPart, OpenUiPartUpdate, RepoError,
+};
 use ishtar_domain::message::{
-    Message, MessagePart, MessageRole, MessageStatus, MessageWithParts, NewMessage, PartType,
+    Message, MessagePart, MessageRole, MessageStatus, MessageWithParts, NewMessage, OutputMode,
+    PartType,
 };
 use ishtar_events::EventBus;
 use ishtar_protocol::{AggregateRef, EventEnvelope};
@@ -23,8 +26,8 @@ use uuid::Uuid;
 use crate::tx::{AppendedEvent, NewEventRow, append_event};
 
 const MESSAGE_COLUMNS: &str = "id, session_id, opencode_message_id, role, status, \
-    model_provider, model_id, attempt, content, created_at";
-const PART_COLUMNS: &str = "id, message_id, ordinal, part_type, content, created_at";
+    model_provider, model_id, attempt, output_mode, content, created_at";
+const PART_COLUMNS: &str = "id, message_id, ordinal, part_type, content, metadata, created_at";
 
 #[derive(sqlx::FromRow)]
 struct MessageRow {
@@ -36,6 +39,7 @@ struct MessageRow {
     model_provider: Option<String>,
     model_id: Option<String>,
     attempt: i32,
+    output_mode: String,
     content: Value,
     created_at: DateTime<Utc>,
 }
@@ -51,6 +55,7 @@ impl MessageRow {
             model_provider: self.model_provider,
             model_id: self.model_id,
             attempt: self.attempt,
+            output_mode: OutputMode::from_db(&self.output_mode),
             content: self.content,
             created_at: self.created_at,
         }
@@ -64,6 +69,7 @@ struct PartRow {
     ordinal: i32,
     part_type: String,
     content: Value,
+    metadata: Value,
     created_at: DateTime<Utc>,
 }
 
@@ -75,6 +81,7 @@ impl PartRow {
             ordinal: self.ordinal,
             part_type: PartType::from_db(&self.part_type),
             content: self.content,
+            metadata: self.metadata,
             created_at: self.created_at,
         }
     }
@@ -145,6 +152,7 @@ fn started_payload(message: &Message) -> Value {
         "role": message.role.as_str(),
         "status": message.status.as_str(),
         "attempt": message.attempt,
+        "output_mode": message.output_mode.as_str(),
         "model_provider": message.model_provider,
         "model_id": message.model_id,
         "opencode_message_id": message.opencode_message_id,
@@ -159,6 +167,7 @@ fn completed_payload(message: &Message) -> Value {
         "role": message.role.as_str(),
         "status": "completed",
         "attempt": message.attempt,
+        "output_mode": message.output_mode.as_str(),
         "model_provider": message.model_provider,
         "model_id": message.model_id,
         "opencode_message_id": message.opencode_message_id,
@@ -264,7 +273,9 @@ fn part_content(
     let mut object = Map::new();
     object.insert("text".to_owned(), Value::String(text.to_owned()));
     object.insert("status".to_owned(), Value::String(status.to_owned()));
-    if (part_type == PartType::Text || part_type == PartType::Reasoning)
+    if (part_type == PartType::Text
+        || part_type == PartType::Reasoning
+        || part_type == PartType::Openui)
         && let Some(source) = source_ordinal
     {
         object.insert("source_ordinal".to_owned(), json!(source));
@@ -299,8 +310,8 @@ impl MessageRepository for PgMessageRepository {
         let mut tx = self.pool.begin().await.map_err(db_err)?;
         let row = sqlx::query_as::<_, MessageRow>(&format!(
             "INSERT INTO messages \
-             (id, session_id, opencode_message_id, role, status, model_provider, model_id, attempt, content) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING {MESSAGE_COLUMNS}"
+             (id, session_id, opencode_message_id, role, status, model_provider, model_id, attempt, output_mode, content) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING {MESSAGE_COLUMNS}"
         ))
         .bind(id)
         .bind(new.session_id)
@@ -310,6 +321,7 @@ impl MessageRepository for PgMessageRepository {
         .bind(&new.model_provider)
         .bind(&new.model_id)
         .bind(new.attempt)
+        .bind(new.output_mode.as_str())
         .bind(&new.content)
         .fetch_one(&mut *tx)
         .await
@@ -318,14 +330,15 @@ impl MessageRepository for PgMessageRepository {
 
         for part in &new.parts {
             sqlx::query(
-                "INSERT INTO message_parts (id, message_id, ordinal, part_type, content) \
-                 VALUES ($1, $2, $3, $4, $5)",
+                "INSERT INTO message_parts (id, message_id, ordinal, part_type, content, metadata) \
+                 VALUES ($1, $2, $3, $4, $5, $6)",
             )
             .bind(Uuid::now_v7())
             .bind(id)
             .bind(part.ordinal)
             .bind(part.part_type.as_str())
             .bind(&part.content)
+            .bind(&part.metadata)
             .execute(&mut *tx)
             .await
             .map_err(db_err)?;
@@ -789,6 +802,115 @@ impl MessageRepository for PgMessageRepository {
         Ok(part)
     }
 
+    async fn update_openui_part(
+        &self,
+        message_id: Uuid,
+        part_id: Uuid,
+        update: OpenUiPartUpdate,
+    ) -> Result<MessagePart, RepoError> {
+        if let Some(status) = &update.parse_status
+            && !matches!(
+                status.as_str(),
+                openui_parse_status::OK | openui_parse_status::ERROR
+            )
+        {
+            return Err(RepoError::Validation(format!(
+                "parse_status must be 'ok' or 'error', got '{status}'"
+            )));
+        }
+
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        let message = lock_message(&mut tx, message_id).await?;
+        let parts = select_parts(&mut *tx, message_id).await.map_err(db_err)?;
+        let part = parts
+            .iter()
+            .find(|part| part.id == part_id)
+            .ok_or(RepoError::NotFound)?;
+        if part.part_type != PartType::Openui {
+            return Err(RepoError::Validation(
+                "part is not an openui part".to_owned(),
+            ));
+        }
+
+        let mut content = part.content.as_object().cloned().unwrap_or_default();
+        if let Some(source) = &update.source {
+            content.insert("text".to_owned(), json!(source));
+            content.insert("status".to_owned(), json!("completed"));
+        }
+        if let Some(status) = &update.parse_status {
+            content.insert("parse_status".to_owned(), json!(status));
+        }
+        if let Some(hash) = &update.registry_hash {
+            content.insert("registry_hash".to_owned(), json!(hash));
+        }
+        let reports_ok = update.parse_status.as_deref() == Some(openui_parse_status::OK);
+        if reports_ok {
+            content.remove("error");
+        } else if update.parse_status.as_deref() == Some(openui_parse_status::ERROR)
+            && let Some(error) = &update.error
+        {
+            content.insert("error".to_owned(), json!(error));
+        }
+
+        let mut metadata = part.metadata.as_object().cloned().unwrap_or_default();
+        if let Some(hash) = &update.registry_hash {
+            metadata.insert("registry_hash".to_owned(), json!(hash));
+        }
+        if let Some(status) = &update.parse_status {
+            metadata.insert("parse_status".to_owned(), json!(status));
+        }
+        if reports_ok {
+            metadata.remove("error");
+        } else if let Some(error) = &update.error {
+            metadata.insert("error".to_owned(), json!(error));
+        }
+        if let Some(summary) = &update.rendered_summary {
+            metadata.insert("rendered_summary".to_owned(), json!(summary));
+        }
+
+        let content = Value::Object(content);
+        let metadata_value = Value::Object(metadata.clone());
+        let row = sqlx::query_as::<_, PartRow>(&format!(
+            "UPDATE message_parts SET content = $2, metadata = $3 WHERE id = $1 RETURNING {PART_COLUMNS}"
+        ))
+        .bind(part_id)
+        .bind(&content)
+        .bind(&metadata_value)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        let updated = row.into_domain();
+
+        let effective_status = update.parse_status.clone().or_else(|| {
+            metadata
+                .get("parse_status")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        });
+        let effective_hash = update.registry_hash.clone().or_else(|| {
+            metadata
+                .get("registry_hash")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        });
+        let event = event_row(
+            "openui.completed",
+            message.session_id,
+            json!({
+                "message_id": message_id,
+                "session_id": message.session_id,
+                "part_id": part_id,
+                "parse_status": effective_status,
+                "registry_hash": effective_hash,
+                "error": metadata.get("error").cloned().unwrap_or(Value::Null),
+            }),
+        );
+        let appended = append_event(&mut *tx, &event).await.map_err(db_err)?;
+        tx.commit().await.map_err(db_err)?;
+        self.publish(&event, &appended);
+        Ok(updated)
+    }
+
     async fn mark_failed(
         &self,
         message_id: Uuid,
@@ -846,8 +968,8 @@ impl MessageRepository for PgMessageRepository {
                 let id = Uuid::now_v7();
                 let row = sqlx::query_as::<_, MessageRow>(&format!(
                     "INSERT INTO messages \
-                     (id, session_id, opencode_message_id, role, status, model_provider, model_id, attempt, content) \
-                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING {MESSAGE_COLUMNS}"
+                     (id, session_id, opencode_message_id, role, status, model_provider, model_id, attempt, output_mode, content) \
+                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING {MESSAGE_COLUMNS}"
                 ))
                 .bind(id)
                 .bind(session_id)
@@ -857,6 +979,7 @@ impl MessageRepository for PgMessageRepository {
                 .bind(&mirrored.model_provider)
                 .bind(&mirrored.model_id)
                 .bind(mirrored.attempt)
+                .bind(mirrored.output_mode.as_str())
                 .bind(&mirrored.content)
                 .fetch_one(&mut *tx)
                 .await
@@ -864,14 +987,15 @@ impl MessageRepository for PgMessageRepository {
                 let message = row.into_domain();
                 for (index, part) in mirrored.parts.iter().enumerate() {
                     sqlx::query(
-                        "INSERT INTO message_parts (id, message_id, ordinal, part_type, content) \
-                         VALUES ($1, $2, $3, $4, $5)",
+                        "INSERT INTO message_parts (id, message_id, ordinal, part_type, content, metadata) \
+                         VALUES ($1, $2, $3, $4, $5, $6)",
                     )
                     .bind(Uuid::now_v7())
                     .bind(id)
                     .bind(index as i32)
                     .bind(part.part_type.as_str())
                     .bind(&part.content)
+                    .bind(&part.metadata)
                     .execute(&mut *tx)
                     .await
                     .map_err(db_err)?;
@@ -1113,14 +1237,15 @@ async fn reconcile_parts(
             None => {
                 let ordinal = next_ordinal(&current);
                 let row = sqlx::query_as::<_, PartRow>(&format!(
-                    "INSERT INTO message_parts (id, message_id, ordinal, part_type, content) \
-                     VALUES ($1, $2, $3, $4, $5) RETURNING {PART_COLUMNS}"
+                    "INSERT INTO message_parts (id, message_id, ordinal, part_type, content, metadata) \
+                     VALUES ($1, $2, $3, $4, $5, $6) RETURNING {PART_COLUMNS}"
                 ))
                 .bind(Uuid::now_v7())
                 .bind(message_id)
                 .bind(ordinal)
                 .bind(mirrored.part_type.as_str())
                 .bind(&mirrored.content)
+                .bind(&mirrored.metadata)
                 .fetch_one(&mut *tx)
                 .await
                 .map_err(db_err)?;

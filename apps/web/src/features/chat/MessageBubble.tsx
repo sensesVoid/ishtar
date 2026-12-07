@@ -1,4 +1,4 @@
-import type { ComponentPropsWithoutRef } from "react";
+import { useRef, type ComponentPropsWithoutRef } from "react";
 import { Bot, Brain, RotateCcw, TriangleAlert, User } from "lucide-react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
@@ -11,14 +11,19 @@ import { Button } from "@/components/ui/button";
 import { errorInfoFromContent, presentationForCode } from "@/lib/errors";
 import { cn } from "@/lib/utils";
 
+import { reportOpenUiParseStatus } from "@/features/chat/api";
 import { ToolCallCard } from "@/features/chat/ToolCallCard";
 import {
   GenerativeMessage,
   openUiResponseFromContent,
+  type GenerativeMessageErrorReport,
 } from "@/features/openui/GenerativeMessage";
 import {
   isStreaming,
   messageText,
+  openUiParseError,
+  openUiParseStatus,
+  openUiRegistryHash,
   partStatus,
   partText,
   type ChatMessage,
@@ -94,6 +99,69 @@ export function MarkdownText({ text }: { text: string }) {
     >
       {text}
     </ReactMarkdown>
+  );
+}
+
+/**
+ * One persisted/streamed `openui` part (GUI-06): threads the stored
+ * registry hash + parse verdict into the renderer and reports fresh
+ * client parse results back (`PATCH …/parts/{part_id}`) best-effort —
+ * deduped per part and never blocking or failing the render.
+ */
+function OpenUiPartView({
+  part,
+  messageId,
+  streaming,
+}: {
+  part: MessagePart;
+  messageId: string;
+  streaming: boolean;
+}) {
+  const reportedRef = useRef<Set<string>>(new Set());
+  const registryHash = openUiRegistryHash(part);
+  const parseStatus = openUiParseStatus(part);
+  const parseError = openUiParseError(part);
+
+  const report = (status: "ok" | "error", error?: string) => {
+    const key = `${part.id}:${status}`;
+    if (reportedRef.current.has(key)) {
+      return;
+    }
+    reportedRef.current.add(key);
+    void reportOpenUiParseStatus(messageId, part.id, status, error).catch(() => {
+      // Best-effort by design (GUI-06): a failed report never affects
+      // rendering; the next mount may retry.
+      reportedRef.current.delete(key);
+    });
+  };
+
+  const handleError = (reportData: GenerativeMessageErrorReport) => {
+    if (parseStatus === "error") {
+      return;
+    }
+    report("error", reportData.errors[0]?.message ?? "generated interface could not be parsed");
+  };
+
+  const handleParsed = () => {
+    // Only report `ok` when no verdict is stored yet (the server stamps
+    // its own validation verdict at finalization).
+    if (parseStatus != null) {
+      return;
+    }
+    report("ok");
+  };
+
+  return (
+    <GenerativeMessage
+      messageId={messageId}
+      response={openUiResponseFromContent(part.content)}
+      isStreaming={streaming}
+      registryHash={registryHash}
+      parseStatus={parseStatus}
+      parseError={parseError}
+      onError={handleError}
+      onParsed={handleParsed}
+    />
   );
 }
 
@@ -286,14 +354,15 @@ export function MessageBubble({ message, onRetry, retryPending = false }: Messag
                     />
                   );
                 case "openui":
-                  // GUI-03: streamed and persisted OpenUI parts render
-                  // through the streaming renderer (history included).
+                  // GUI-03/GUI-06: streamed and persisted OpenUI parts
+                  // render through the streaming renderer (history
+                  // included), with stored registry/parse metadata.
                   return (
                     <div key={part.id} data-testid="openui-part">
-                      <GenerativeMessage
+                      <OpenUiPartView
+                        part={part}
                         messageId={message.id}
-                        response={openUiResponseFromContent(part.content)}
-                        isStreaming={streaming || partStatus(part) === "streaming"}
+                        streaming={streaming || partStatus(part) === "streaming"}
                       />
                     </div>
                   );

@@ -22,7 +22,9 @@ use ishtar_database::{
     MIGRATOR, PgArtifactRepository, PgAuditRepository, PgMessageRepository, PgProjectRepository,
     PgReadiness, PgSessionRepository,
 };
-use ishtar_domain::message::{MessageRole, MessageStatus, NewMessage, NewMessagePart, PartType};
+use ishtar_domain::message::{
+    MessageRole, MessageStatus, NewMessage, NewMessagePart, OutputMode, PartType,
+};
 use ishtar_domain::project::NewProject;
 use ishtar_domain::session::{NewSession, SessionStatus};
 use ishtar_events::{EventBus, PgEventStore};
@@ -226,11 +228,17 @@ async fn seed(pool: &PgPool, bus: &EventBus, openui: bool) -> (Uuid, Uuid) {
             model_provider: Some("fake".to_owned()),
             model_id: Some("fast".to_owned()),
             attempt: 1,
+            output_mode: if openui {
+                OutputMode::Openui
+            } else {
+                OutputMode::Text
+            },
             content: json!({}),
             parts: vec![NewMessagePart {
                 ordinal: 0,
                 part_type,
                 content,
+                metadata: json!({}),
             }],
         })
         .await

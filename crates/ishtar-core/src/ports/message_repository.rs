@@ -15,7 +15,8 @@
 
 use async_trait::async_trait;
 use ishtar_domain::message::{
-    Message, MessagePart, MessageRole, MessageStatus, MessageWithParts, NewMessage, PartType,
+    Message, MessagePart, MessageRole, MessageStatus, MessageWithParts, NewMessage, OutputMode,
+    PartType,
 };
 use serde_json::Value;
 use uuid::Uuid;
@@ -37,6 +38,9 @@ pub struct MirroredMessage {
     pub attempt: i32,
     /// Compact projection, e.g. `{"text": "…"}`.
     pub content: Value,
+    /// Output mode recorded when the mirror creates the row (GUI-06);
+    /// existing rows keep their own mode.
+    pub output_mode: OutputMode,
     pub parts: Vec<MirroredPart>,
 }
 
@@ -47,6 +51,38 @@ pub struct MirroredMessage {
 pub struct MirroredPart {
     pub part_type: PartType,
     pub content: Value,
+    /// Part metadata (GUI-06); `{}` unless the mirror knows more.
+    pub metadata: Value,
+}
+
+/// Parse-status values stored on an `openui` part (GUI-06): the server
+/// validation verdict and the client renderer's report share one field.
+pub mod openui_parse_status {
+    /// The source validated (and/or rendered) successfully.
+    pub const OK: &str = "ok";
+    /// The source failed server validation or client rendering.
+    pub const ERROR: &str = "error";
+}
+
+/// One `openui` part update (GUI-06): the server finalization after
+/// `validate_response`, and the client's best-effort parse report
+/// (`PATCH /api/v1/messages/{id}/parts/{part_id}`) both land here.
+/// `None` fields are left unchanged; `error: Some(None)`-style clearing
+/// is expressed by reporting a fresh `ok` status (which removes any
+/// stored error).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct OpenUiPartUpdate {
+    /// Replacement raw OpenUI Lang source; also marks the part completed.
+    pub source: Option<String>,
+    /// `openui_parse_status` value (`ok`/`error`).
+    pub parse_status: Option<String>,
+    /// Registry hash the source was validated/rendered against.
+    pub registry_hash: Option<String>,
+    /// Validation/render failure detail; stored only when the update
+    /// reports `error` and an error is supplied.
+    pub error: Option<String>,
+    /// Optional rendered summary (metadata only).
+    pub rendered_summary: Option<String>,
 }
 
 /// The tool lifecycle states a tool part moves through; `status` in the
@@ -181,6 +217,20 @@ pub trait MessageRepository: Send + Sync {
     /// `message.failed` with `reason: "interrupted"`. Returns whether the
     /// transition happened.
     async fn mark_interrupted(&self, message_id: Uuid) -> Result<bool, RepoError>;
+
+    /// Update one `openui` part's source/validation outcome (GUI-06):
+    /// merges `update` into the part content (source + status) and its
+    /// `metadata` column (`registry_hash`, `parse_status`, `error`,
+    /// `rendered_summary`), and appends an `openui.completed` event in
+    /// the same transaction. A part that is not `openui` is a
+    /// [`RepoError::Validation`]; a missing message/part is
+    /// [`RepoError::NotFound`].
+    async fn update_openui_part(
+        &self,
+        message_id: Uuid,
+        part_id: Uuid,
+        update: OpenUiPartUpdate,
+    ) -> Result<MessagePart, RepoError>;
 
     /// Reconcile one gateway message into the store: create it (with
     /// `message.started` plus a terminal event when applicable) or update
