@@ -1,0 +1,6 @@
+# Mem_Gods sidecar runtime (Python 3.12).
+# The sidecar imports the installed `mem_gods` package; there is no vendored
+# copy in this repository. Pin matches the verified local install:
+#   pip show mem_gods  ->  Name: mem_gods, Version: 0.1.0
+# (`sqac` / `cactus-compute` arrive transitively as mem_gods dependencies.)
+mem_gods==0.1.0
