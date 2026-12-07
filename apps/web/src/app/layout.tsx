@@ -1,4 +1,4 @@
-import { Activity, FolderKanban, LayoutDashboard, MessageSquare } from "lucide-react";
+import { Activity, Brain, FolderKanban, LayoutDashboard, MessageSquare } from "lucide-react";
 import { useQuery } from "@tanstack/react-query";
 import { NavLink, Outlet } from "react-router-dom";
 
@@ -13,6 +13,7 @@ const NAV = [
   { to: "/activity", label: "Activity", icon: Activity, end: false },
   { to: "/chat", label: "Chat", icon: MessageSquare, end: false },
   { to: "/projects", label: "Projects", icon: FolderKanban, end: false },
+  { to: "/memory", label: "Memory", icon: Brain, end: false },
 ];
 
 const STREAM_LABEL: Record<string, string> = {
