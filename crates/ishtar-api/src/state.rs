@@ -12,6 +12,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use ishtar_agents::AgentService;
 use ishtar_artifacts::ArtifactService;
 use ishtar_core::config::Settings;
 use ishtar_core::ports::{
@@ -124,6 +125,11 @@ pub struct AppState {
     /// without a sidecar) makes the write routes return 503; reads
     /// are unaffected.
     memory_admin: Option<Arc<MemoryAdminService>>,
+    /// AGT-01: the agent use case (Postgres repository + sidecar-backed
+    /// skill resolver), wired by the composition root. `None` makes the
+    /// agent routes return 503; skill-free agent writes still work when
+    /// the resolver has no memory behind it.
+    agents: Option<Arc<AgentService>>,
 }
 
 impl AppState {
@@ -159,6 +165,7 @@ impl AppState {
             memory: None,
             memory_retrievals: None,
             memory_admin: None,
+            agents: None,
         }
     }
 
@@ -190,6 +197,15 @@ impl AppState {
     /// enforced by middleware before any handler runs.
     pub fn with_memory_admin(mut self, service: Arc<MemoryAdminService>) -> Self {
         self.memory_admin = Some(service);
+        self
+    }
+
+    /// Wire the agent service (AGT-01). The composition root builds it
+    /// from `PgAgentRepository` plus a skill resolver over the memory
+    /// port (or an unavailable resolver when memory is unwired, so
+    /// skill-free writes still succeed).
+    pub fn with_agents(mut self, service: Arc<AgentService>) -> Self {
+        self.agents = Some(service);
         self
     }
 
@@ -304,6 +320,11 @@ impl AppState {
     /// The audited memory write service, when wired (MEM-05).
     pub fn memory_admin(&self) -> Option<Arc<MemoryAdminService>> {
         self.memory_admin.clone()
+    }
+
+    /// The agent use case (AGT-01), when wired.
+    pub fn agents(&self) -> Option<Arc<AgentService>> {
+        self.agents.clone()
     }
 
     /// The artifact upload/version/read use case (COR-06).

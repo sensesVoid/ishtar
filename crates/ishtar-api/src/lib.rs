@@ -16,7 +16,7 @@ use tracing_subscriber::EnvFilter;
 use tracing_subscriber::prelude::*;
 
 use crate::routes::{
-    artifacts, events, generative, health, memories, messages, models, projects, sessions,
+    agents, artifacts, events, generative, health, memories, messages, models, projects, sessions,
 };
 
 /// Build the API router.
@@ -106,6 +106,10 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/memories/{id}", get(memories::get))
         .route("/api/v1/memories/{id}/archive", post(memories::archive))
         .route("/api/v1/memories/{id}/reverse", post(memories::reverse))
+        .route("/api/v1/agents", get(agents::list).post(agents::create))
+        .route("/api/v1/agents/{id}", get(agents::get).put(agents::update))
+        .route("/api/v1/agents/{id}/status", post(agents::set_status))
+        .route("/api/v1/agents/{id}/versions", get(agents::versions))
         .route("/api/v1/skills", get(memories::list_skills))
         .route("/api/v1/skills/{id}", get(memories::get_skill))
         .layer(middleware::from_fn_with_state(

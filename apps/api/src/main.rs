@@ -3,17 +3,19 @@
 use std::sync::Arc;
 
 use anyhow::Context;
+use ishtar_agents::{AgentService, MemorySkillResolver};
 use ishtar_api::{AppState, CompositeReadiness, init_tracing, router};
 use ishtar_artifacts::{ArtifactService, FsBlobStore};
 use ishtar_core::config::{Environment, Settings};
 use ishtar_core::ports::{
     MemoryPort, MemoryRetrievalRepository, MemoryWritePort, ModelGateway, Readiness,
+    SkillRepository,
 };
 use ishtar_core::services::MemoryAdminService;
 use ishtar_database::{
-    PgArtifactRepository, PgAuditRepository, PgMemoryAdminRepository, PgMemoryRetrievalRepository,
-    PgMemoryScopeRepository, PgMessageRepository, PgProjectRepository, PgReadiness,
-    PgSessionRepository, migrate,
+    PgAgentRepository, PgArtifactRepository, PgAuditRepository, PgMemoryAdminRepository,
+    PgMemoryRetrievalRepository, PgMemoryScopeRepository, PgMessageRepository, PgProjectRepository,
+    PgReadiness, PgSessionRepository, migrate,
 };
 use ishtar_events::{EventBus, PgEventStore};
 use ishtar_memory::{
@@ -122,7 +124,7 @@ async fn main() -> anyhow::Result<()> {
         None => Arc::new(PgReadiness::new(pool.clone())),
     };
 
-    let mut state = AppState::new(
+    let state = AppState::new(
         settings,
         readiness,
         projects,
@@ -136,6 +138,19 @@ async fn main() -> anyhow::Result<()> {
     // GUI-04: dispatched generative actions write audit_logs rows
     // plus the openui.action event in one transaction.
     .with_audit_repository(Arc::new(PgAuditRepository::new(pool.clone(), bus.clone())));
+
+    // AGT-01: versioned agents over Postgres; skill references resolve
+    // through the sidecar-backed resolver. Without a memory port the
+    // resolver is explicitly unavailable, so skill-free agent writes
+    // still succeed and skill-referencing writes fail 503.
+    let skill_resolver: Arc<dyn SkillRepository> = match &memory_sidecar {
+        Some((_, _, memory, _)) => Arc::new(MemorySkillResolver::new(memory.clone())),
+        None => Arc::new(MemorySkillResolver::unavailable()),
+    };
+    let mut state = state.with_agents(Arc::new(AgentService::new(
+        Arc::new(PgAgentRepository::new(pool.clone(), bus.clone())),
+        skill_resolver,
+    )));
     if let Some((_, _, memory, writes)) = &memory_sidecar {
         state = state.with_memory_context(memory.clone(), memory_retrievals);
         // MEM-05: audited writes (corrections + events + audit rows)

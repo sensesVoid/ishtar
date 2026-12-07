@@ -1,0 +1,18 @@
+[package]
+name = "ishtar-agents"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+chrono.workspace = true
+ishtar-core = { path = "../ishtar-core" }
+ishtar-domain = { path = "../ishtar-domain" }
+serde_json.workspace = true
+thiserror.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true

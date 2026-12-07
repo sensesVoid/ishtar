@@ -11,6 +11,7 @@ chrono.workspace = true
 async-stream.workspace = true
 async-trait.workspace = true
 axum.workspace = true
+ishtar-agents = { path = "../ishtar-agents" }
 ishtar-artifacts = { path = "../ishtar-artifacts" }
 ishtar-core = { path = "../ishtar-core" }
 ishtar-domain = { path = "../ishtar-domain" }
