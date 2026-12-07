@@ -19,6 +19,7 @@ ishtar-database = { path = "../../crates/ishtar-database" }
 ishtar-domain = { path = "../../crates/ishtar-domain" }
 ishtar-events = { path = "../../crates/ishtar-events" }
 ishtar-protocol = { path = "../../crates/ishtar-protocol" }
+sqlx.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true

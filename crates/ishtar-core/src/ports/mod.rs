@@ -1,0 +1,24 @@
+//! Ports (traits) that adapters implement. The core crate defines the
+//! contracts; concrete adapters live in `ishtar-database`, `ishtar-events`, etc.
+
+pub mod project_repository;
+pub mod readiness;
+pub mod session_repository;
+
+pub use project_repository::ProjectRepository;
+pub use readiness::Readiness;
+pub use session_repository::SessionRepository;
+
+/// Error returned by every repository. Kept free of any adapter types so the
+/// core crate never depends on SQLx; adapters map their native errors in.
+#[derive(Debug, thiserror::Error)]
+pub enum RepoError {
+    #[error("database error: {0}")]
+    Database(String),
+    #[error("invalid input: {0}")]
+    Validation(String),
+    #[error("not found")]
+    NotFound,
+    #[error("conflict: {0}")]
+    Conflict(String),
+}

@@ -10,6 +10,7 @@ anyhow.workspace = true
 async-trait.workspace = true
 axum.workspace = true
 ishtar-core = { path = "../ishtar-core" }
+ishtar-domain = { path = "../ishtar-domain" }
 ishtar-events = { path = "../ishtar-events" }
 ishtar-protocol = { path = "../ishtar-protocol" }
 serde.workspace = true
@@ -21,4 +22,6 @@ tracing-subscriber.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+ishtar-database = { path = "../ishtar-database" }
+sqlx.workspace = true
 tower = { workspace = true, features = ["util"] }
