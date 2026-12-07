@@ -2,11 +2,17 @@
 //! contracts; concrete adapters live in `ishtar-database`, `ishtar-events`, etc.
 
 pub mod event_store;
+pub mod model_gateway;
 pub mod project_repository;
 pub mod readiness;
 pub mod session_repository;
 
 pub use event_store::{EventError, EventStore, NewEvent};
+pub use model_gateway::{
+    CreateGatewaySession, GatewayError, GatewayEvent, GatewayEventKind, GatewayHealth,
+    GatewayMessage, GatewayPrompt, GatewaySession, GatewaySkillRef, InstructionEntry, ModelGateway,
+    ModelRef, ModelSummary, PromptReceipt, ProviderSummary,
+};
 pub use project_repository::ProjectRepository;
 pub use readiness::Readiness;
 pub use session_repository::SessionRepository;

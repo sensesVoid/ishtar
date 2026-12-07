@@ -1,0 +1,22 @@
+{
+  "data": {
+    "id": "ses_db190f6a8ffeBtfzWJLOXiN6OF",
+    "projectID": "5ee9a0bb7d5a621ef406d8e4cbcf6a880526b774",
+    "agent": "general",
+    "model": {
+      "id": "deepseek-v4.1-flash-free",
+      "providerID": "opencode",
+      "variant": "max"
+    },
+    "cost": 0,
+    "tokens": {
+      "input": 141058,
+      "output": 6248,
+      "reasoning": 8386,
+      "cache": { "read": 2091008, "write": 0 }
+    },
+    "time": { "created": 1796612229894, "updated": 1796612509953, "busy": 1796612229917 },
+    "title": "Implement COR-01 OpenCode adapter",
+    "location": { "directory": "C:\\Users\\geral\\ishtar" }
+  }
+}

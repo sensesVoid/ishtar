@@ -5,5 +5,8 @@ pub mod config;
 pub mod ports;
 
 pub use ports::{
-    EventError, EventStore, NewEvent, ProjectRepository, Readiness, RepoError, SessionRepository,
+    CreateGatewaySession, EventError, EventStore, GatewayError, GatewayEvent, GatewayEventKind,
+    GatewayHealth, GatewayMessage, GatewayPrompt, GatewaySession, GatewaySkillRef,
+    InstructionEntry, ModelGateway, ModelRef, ModelSummary, NewEvent, ProjectRepository,
+    PromptReceipt, ProviderSummary, Readiness, RepoError, SessionRepository,
 };

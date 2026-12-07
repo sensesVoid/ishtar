@@ -1,0 +1,8 @@
+{
+  "version": "2.4.3",
+  "pid": 23788,
+  "hostname": "sensesVoid",
+  "urls": ["http://127.0.0.1:4096"],
+  "paths": { "tmp": "C:\\Users\\geral\\AppData\\Local\\Temp\\opencode" },
+  "capabilities": { "persistentPty": true }
+}
