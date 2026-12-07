@@ -11,18 +11,24 @@
 //! ([`MemGodsMemoryAdapter`]) implementing the core
 //! [`MemoryPort`](ishtar_core::MemoryPort) with merged, budgeted
 //! global+project recall. Skills are always read from the global DB.
-//! Writes/corrections are MEM-05.
+//!
+//! MEM-05 adds the write adapter ([`MemGodsMemoryAdmin`], behind the
+//! separate core `MemoryWritePort`) and the suspected-secret screen
+//! ([`redact`], re-exported from the core write policy).
 //!
 //! [`MemoryError`]: crate::error::MemoryError
 //! [`protocol`]: crate::protocol
 
 pub mod adapter;
+pub mod admin;
 pub mod error;
 pub mod protocol;
+pub mod redact;
 pub mod router;
 pub mod sidecar;
 
 pub use adapter::MemGodsMemoryAdapter;
+pub use admin::MemGodsMemoryAdmin;
 pub use error::MemoryError;
 pub use protocol::{
     CorrectParams, CorrectResponse, DbHealth, EXPECTED_SCHEMA_VERSION, EnsureDbParams,

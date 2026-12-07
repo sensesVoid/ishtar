@@ -12,6 +12,7 @@ ishtar-domain = { path = "../ishtar-domain" }
 ishtar-protocol = { path = "../ishtar-protocol" }
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true

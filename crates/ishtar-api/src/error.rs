@@ -78,6 +78,17 @@ pub enum ApiError {
         message: String,
         details: Value,
     },
+    /// MEM-05: a rejected memory write with a stable machine code
+    /// (`secret_detected`, `memory_write_failed`,
+    /// `scope_not_writable`, …) and safe structured details — the
+    /// message/details never carry secret values or statement text.
+    #[error("{message}")]
+    Coded {
+        status: u16,
+        code: &'static str,
+        message: String,
+        details: Value,
+    },
     #[error(transparent)]
     Internal(#[from] anyhow::Error),
 }
@@ -167,6 +178,22 @@ impl ApiError {
             },
         }
     }
+
+    /// Build a coded error (MEM-05 memory writes): explicit HTTP
+    /// status, stable machine `code`, and safe `details`.
+    pub fn coded(
+        status: u16,
+        code: &'static str,
+        message: impl Into<String>,
+        details: Value,
+    ) -> Self {
+        Self::Coded {
+            status,
+            code,
+            message: message.into(),
+            details,
+        }
+    }
 }
 
 /// Merge caller details with the COR-07 `retry_after` affordance: a
@@ -210,6 +237,10 @@ impl ApiError {
                 StatusCode::from_u16(*status).unwrap_or(StatusCode::UNPROCESSABLE_ENTITY),
                 *code,
             ),
+            ApiError::Coded { status, code, .. } => (
+                StatusCode::from_u16(*status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+                *code,
+            ),
             ApiError::Internal(_) => (StatusCode::INTERNAL_SERVER_ERROR, "internal_error"),
         }
     }
@@ -248,6 +279,7 @@ impl IntoResponse for ApiError {
             | ApiError::GatewayTimeout { details, .. }
             | ApiError::GatewayUnauthorized { details }
             | ApiError::GenerativeAction { details, .. }
+            | ApiError::Coded { details, .. }
             | ApiError::RateLimited { details, .. } => details.clone(),
             _ => json!({}),
         };

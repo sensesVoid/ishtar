@@ -24,9 +24,12 @@ pub use generative_ui::{
     ResponseValidationError, UiContext, ValidatedAction, ValidatedResponse,
 };
 pub use memory::{
-    DEFAULT_RECALL_BUDGET_TOKENS, MAX_RECALL_BUDGET_TOKENS, MemoryError, MemoryItem, MemoryPort,
-    MemoryRetrieval, MemoryRetrievalRepository, MemoryScope, MemoryScopeRepository,
-    NewMemoryRetrieval, RecallPacket, RecallRequest, ScopeRef, SkillDetail, SkillSummary,
+    CorrectedFact, DEFAULT_RECALL_BUDGET_TOKENS, MAX_RECALL_BUDGET_TOKENS, MemoryAdminRepository,
+    MemoryCorrection, MemoryError, MemoryItem, MemoryPort, MemoryRetrieval,
+    MemoryRetrievalRepository, MemoryScope, MemoryScopeRepository, MemoryWritePort,
+    NewIdempotencyRecord, NewMemoryCorrection, NewMemoryRetrieval, RecallPacket, RecallRequest,
+    RecordMemoryWrite, RememberedFact, ScopeRef, SkillDetail, SkillSummary,
+    StoredIdempotencyRecord,
 };
 pub use message_repository::{
     MessageRepository, MirroredMessage, MirroredPart, OpenUiPartUpdate, openui_parse_status,

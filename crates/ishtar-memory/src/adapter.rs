@@ -39,7 +39,7 @@ use crate::router::MemoryRouter;
 use crate::sidecar::Sidecar;
 
 /// Map a sidecar/router error into the core port's error type.
-fn map_error(error: SidecarError) -> ishtar_core::MemoryError {
+pub(crate) fn map_error(error: SidecarError) -> ishtar_core::MemoryError {
     use ishtar_core::MemoryError as CoreError;
     match error {
         SidecarError::Protocol(message) => CoreError::Protocol(message),
@@ -56,7 +56,7 @@ fn map_error(error: SidecarError) -> ishtar_core::MemoryError {
 
 /// Convert one wire item, stamping the authoritative scope label (the
 /// database file the item was read from) over whatever the sidecar echoed.
-fn convert_item(item: WireItem, scope: ScopeRef) -> ishtar_core::MemoryItem {
+pub(crate) fn convert_item(item: WireItem, scope: ScopeRef) -> ishtar_core::MemoryItem {
     ishtar_core::MemoryItem {
         kind: item.kind,
         id: item.id,
@@ -192,7 +192,7 @@ impl MemGodsMemoryAdapter {
     }
 
     /// Resolve + prepare one scope's database file for reading.
-    async fn scoped_db_path(
+    pub(crate) async fn scoped_db_path(
         &self,
         scope: ScopeRef,
     ) -> Result<std::path::PathBuf, ishtar_core::MemoryError> {

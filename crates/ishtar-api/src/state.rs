@@ -21,7 +21,7 @@ use ishtar_core::ports::{
 };
 use ishtar_core::services::{
     ActionRateRegistry, ChatService, EventOnlyAuditRepository, GenerativeActionService,
-    InFlightRegistry, MemoryContextService, ProjectService, SessionService,
+    InFlightRegistry, MemoryAdminService, MemoryContextService, ProjectService, SessionService,
     new_action_rate_registry, new_in_flight_registry,
 };
 use ishtar_events::EventBus;
@@ -80,6 +80,11 @@ pub struct AppState {
     /// MEM-03: retrieval provenance persistence, wired together with
     /// `memory` by [`AppState::with_memory_context`].
     memory_retrievals: Option<Arc<dyn MemoryRetrievalRepository>>,
+    /// MEM-05: the audited memory write service, wired by
+    /// [`AppState::with_memory_admin`]. `None` (composition roots
+    /// without a sidecar) makes the write routes return 503; reads
+    /// are unaffected.
+    memory_admin: Option<Arc<MemoryAdminService>>,
 }
 
 impl AppState {
@@ -114,6 +119,7 @@ impl AppState {
             action_rate: new_action_rate_registry(),
             memory: None,
             memory_retrievals: None,
+            memory_admin: None,
         }
     }
 
@@ -135,6 +141,16 @@ impl AppState {
     ) -> Self {
         self.memory = Some(memory);
         self.memory_retrievals = Some(retrievals);
+        self
+    }
+
+    /// Wire the audited memory write service (MEM-05). The service
+    /// is built by the composition root from the sidecar write port
+    /// and the Postgres admin repository; the write routes return
+    /// 503 until it is wired. Auth (the local-user bearer token) is
+    /// enforced by middleware before any handler runs.
+    pub fn with_memory_admin(mut self, service: Arc<MemoryAdminService>) -> Self {
+        self.memory_admin = Some(service);
         self
     }
 
@@ -244,6 +260,11 @@ impl AppState {
     /// The retrieval provenance repository, when wired (MEM-03).
     pub fn memory_retrievals(&self) -> Option<Arc<dyn MemoryRetrievalRepository>> {
         self.memory_retrievals.clone()
+    }
+
+    /// The audited memory write service, when wired (MEM-05).
+    pub fn memory_admin(&self) -> Option<Arc<MemoryAdminService>> {
+        self.memory_admin.clone()
     }
 
     /// The artifact upload/version/read use case (COR-06).

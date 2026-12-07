@@ -4,10 +4,12 @@ import { expect, test, type Route } from "@playwright/test";
 // provenance detail → correction (preview → confirm → before/after) →
 // archive + reverse → retrieval packet → skill catalog retired filter.
 //
-// MEM-05 write routes do not exist yet, so the memory endpoints are
-// served by deterministic route fixtures with the same shapes the UI
-// calls (MEM-03 reads, assumed MEM-05 writes). The shell and sidebar run
-// for real; only the memory API surface is intercepted.
+// The MEM-05 write routes exist now (covered by the Rust API tests
+// against real Postgres), but this spec still serves the memory
+// endpoints from deterministic route fixtures with the same shapes
+// the UI calls (MEM-03 reads, MEM-05 writes) so the browser flow is
+// hermetic. The shell and sidebar run for real; only the memory API
+// surface is intercepted.
 test("memory manager: search, detail, correct, archive/reverse, retrievals, skills", async ({
   page,
 }) => {

@@ -1,6 +1,8 @@
-//! Memory read endpoints (MEM-03): fact list/get/search within one
-//! scope, retrieval provenance activity, and the global skill catalog.
-//! Writes/corrections are MEM-05 and deliberately absent here.
+//! Memory endpoints: fact list/get/search within one scope,
+//! retrieval provenance activity, and the global skill catalog
+//! (MEM-03 reads), plus the audited write endpoints (MEM-05:
+//! `remember`/`correct`/`{id}/archive`/`{id}/reverse` behind the
+//! `MemoryAdminService`).
 //!
 //! Scope is always explicit (`?scope=global` or `?scope=project:<uuid>`):
 //! the Mem_Gods database file *is* the fact scope (ADR-004), so there is
@@ -13,8 +15,13 @@ use std::sync::Arc;
 
 use axum::Json;
 use axum::extract::{Path, Query, State};
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use ishtar_core::ports::{MemoryError, MemoryPort, MemoryRetrievalRepository, ScopeRef};
+use ishtar_core::ports::{MemoryError, MemoryPort, MemoryRetrievalRepository, RepoError, ScopeRef};
+use ishtar_core::services::{
+    ArchiveMemoryRequest, CorrectMemoryRequest, MemoryAdminError, MemoryAdminService,
+    RememberMemoryRequest, ReverseMemoryRequest,
+};
 use serde::Deserialize;
 use serde_json::json;
 use uuid::Uuid;
@@ -176,6 +183,233 @@ pub async fn get_skill(
     Ok(Json(skill).into_response())
 }
 
+// ---------------------------------------------------------------------------
+// MEM-05 writes. All require the `Idempotency-Key` header (the MEM-04
+// web client sends it, for `correct` also mirrored in the body — the
+// header is authoritative here) and run behind the bearer-token
+// middleware, so only the authenticated local user can write.
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+pub struct RememberMemoryRequestBody {
+    /// Scope label: `global` or `project:<uuid>`.
+    pub scope: String,
+    pub statement: String,
+    #[serde(default)]
+    pub kind: Option<String>,
+    pub reason: String,
+    #[serde(default)]
+    pub actor: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CorrectMemoryRequestBody {
+    /// Scope label: `global` or `project:<uuid>`.
+    pub scope: String,
+    pub old_id: i64,
+    /// Replacement statement (MEM-04 sends `statement`).
+    pub statement: String,
+    pub reason: String,
+    #[serde(default)]
+    pub actor: Option<String>,
+    // `idempotency_key` may be mirrored in the body by MEM-04; the
+    // `Idempotency-Key` header is authoritative and required.
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct RetireMemoryRequestBody {
+    /// Scope label; may also come from `?scope=` (MEM-04 sends both;
+    /// when both are present they must agree).
+    #[serde(default)]
+    pub scope: Option<String>,
+    #[serde(default)]
+    pub actor: Option<String>,
+    /// Optional reason (`archive` per MEM-04; accepted for `reverse`
+    /// too). Absent/blank stores an explicit generated reason.
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+/// `POST /api/v1/memories/remember` — remember one fact (201 with
+/// `{item, created}`; a replay returns the stored response).
+pub async fn remember(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<RememberMemoryRequestBody>,
+) -> Result<Response, ApiError> {
+    let service = require_memory_admin(&state)?;
+    let idempotency_key = require_idempotency_key(&headers)?;
+    let scope = parse_scope(Some(&request.scope))?;
+    let outcome = service
+        .remember(RememberMemoryRequest {
+            scope,
+            statement: request.statement,
+            kind: request.kind,
+            reason: request.reason,
+            actor: request.actor,
+            idempotency_key,
+        })
+        .await
+        .map_err(map_admin_error)?;
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({ "item": outcome.item, "created": outcome.created })),
+    )
+        .into_response())
+}
+
+/// `POST /api/v1/memories/correct` — retire the old belief and create
+/// the new one (201 with `{item, outcome}`).
+pub async fn correct(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<CorrectMemoryRequestBody>,
+) -> Result<Response, ApiError> {
+    let service = require_memory_admin(&state)?;
+    let idempotency_key = require_idempotency_key(&headers)?;
+    let scope = parse_scope(Some(&request.scope))?;
+    let outcome = service
+        .correct(CorrectMemoryRequest {
+            scope,
+            old_id: request.old_id,
+            statement: request.statement,
+            reason: request.reason,
+            actor: request.actor,
+            idempotency_key,
+        })
+        .await
+        .map_err(map_admin_error)?;
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({ "item": outcome.item, "outcome": outcome.outcome })),
+    )
+        .into_response())
+}
+
+/// `POST /api/v1/memories/{id}/archive?scope=…` — archive one fact
+/// (200 `{ok:true}`; MEM-04 ignores the body via `apiFetchEmpty`).
+pub async fn archive(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    Query(params): Query<ListMemoriesParams>,
+    headers: HeaderMap,
+    Json(request): Json<RetireMemoryRequestBody>,
+) -> Result<Response, ApiError> {
+    let service = require_memory_admin(&state)?;
+    let idempotency_key = require_idempotency_key(&headers)?;
+    let scope = effective_scope(params.scope.as_deref(), request.scope.as_deref())?;
+    service
+        .archive(ArchiveMemoryRequest {
+            scope,
+            fact_id: id,
+            reason: request.reason,
+            actor: request.actor,
+            idempotency_key,
+        })
+        .await
+        .map_err(map_admin_error)?;
+    Ok(Json(json!({ "ok": true })).into_response())
+}
+
+/// `POST /api/v1/memories/{id}/reverse?scope=…` — reverse a
+/// retirement (200 `{ok:true}`).
+pub async fn reverse(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    Query(params): Query<ListMemoriesParams>,
+    headers: HeaderMap,
+    Json(request): Json<RetireMemoryRequestBody>,
+) -> Result<Response, ApiError> {
+    let service = require_memory_admin(&state)?;
+    let idempotency_key = require_idempotency_key(&headers)?;
+    let scope = effective_scope(params.scope.as_deref(), request.scope.as_deref())?;
+    service
+        .reverse(ReverseMemoryRequest {
+            scope,
+            fact_id: id,
+            reason: request.reason,
+            actor: request.actor,
+            idempotency_key,
+        })
+        .await
+        .map_err(map_admin_error)?;
+    Ok(Json(json!({ "ok": true })).into_response())
+}
+
+fn require_idempotency_key(headers: &HeaderMap) -> Result<String, ApiError> {
+    let key = headers
+        .get("idempotency-key")
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| ApiError::Validation("Idempotency-Key header is required".to_owned()))?;
+    Ok(key.to_owned())
+}
+
+/// Scope for archive/reverse: body wins, query is the fallback
+/// (MEM-04 sends both); disagreement is a validation error.
+fn effective_scope(query: Option<&str>, body: Option<&str>) -> Result<ScopeRef, ApiError> {
+    let query = query.filter(|value| !value.trim().is_empty());
+    let body = body.filter(|value| !value.trim().is_empty());
+    if let (Some(query_scope), Some(body_scope)) = (query, body)
+        && query_scope != body_scope
+    {
+        return Err(ApiError::Validation(
+            "scope query parameter and body scope disagree".to_owned(),
+        ));
+    }
+    parse_scope(body.or(query))
+}
+
+fn require_memory_admin(state: &AppState) -> Result<Arc<MemoryAdminService>, ApiError> {
+    state.memory_admin().ok_or_else(|| {
+        ApiError::Unavailable("memory writes are unavailable (not configured)".to_owned())
+    })
+}
+
+fn map_admin_error(error: MemoryAdminError) -> ApiError {
+    match error {
+        MemoryAdminError::Validation(message) => ApiError::Validation(message),
+        MemoryAdminError::SecretDetected(class) => ApiError::coded(
+            422,
+            "secret_detected",
+            format!("secret_detected: {class}"),
+            json!({ "pattern_class": class }),
+        ),
+        MemoryAdminError::ScopeNotWritable(message) => {
+            ApiError::coded(422, "scope_not_writable", message, json!({}))
+        }
+        MemoryAdminError::FactRetired(message) => {
+            ApiError::coded(422, "memory_fact_retired", message, json!({}))
+        }
+        MemoryAdminError::FactNotRetired(message) => {
+            ApiError::coded(422, "memory_fact_not_retired", message, json!({}))
+        }
+        MemoryAdminError::NotFound(message) => {
+            ApiError::coded(404, "memory_not_found", message, json!({}))
+        }
+        MemoryAdminError::IdempotencyConflict => ApiError::coded(
+            409,
+            "idempotency_conflict",
+            "Idempotency-Key was already used with a different request",
+            json!({}),
+        ),
+        MemoryAdminError::AgentActorRejected => ApiError::coded(
+            403,
+            "agent_write_not_allowed",
+            "agents cannot write memory in Phase 3",
+            json!({}),
+        ),
+        MemoryAdminError::MemoryWriteFailed(message) => ApiError::coded(
+            502,
+            "memory_write_failed",
+            "memory write failed",
+            json!({ "cause": message }),
+        ),
+        MemoryAdminError::Repo(error) => map_repo_error(error),
+    }
+}
+
 fn parse_scope(raw: Option<&str>) -> Result<ScopeRef, ApiError> {
     let raw = raw
         .filter(|value| !value.trim().is_empty())
@@ -231,8 +465,7 @@ fn map_memory_error(error: MemoryError) -> ApiError {
     }
 }
 
-fn map_repo_error(error: ishtar_core::ports::RepoError) -> ApiError {
-    use ishtar_core::ports::RepoError;
+fn map_repo_error(error: RepoError) -> ApiError {
     match error {
         RepoError::Validation(message) => ApiError::Validation(message),
         RepoError::NotFound => ApiError::NotFound,

@@ -20,9 +20,12 @@ use std::path::Path;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde_json::Value;
 use uuid::Uuid;
 
 use super::RepoError;
+use super::audit_repository::NewAuditRecord;
+use super::event_store::NewEvent;
 
 /// Default token budget for one merged recall packet (MEM-02).
 pub const DEFAULT_RECALL_BUDGET_TOKENS: u64 = 1_200;
@@ -422,6 +425,194 @@ pub trait MemoryRetrievalRepository: Send + Sync {
         task_id: Option<Uuid>,
         limit: u64,
     ) -> Result<Vec<MemoryRetrieval>, RepoError>;
+}
+
+/// Result of a sidecar `remember` write (MEM-05 write port): the
+/// created (or replayed/deduplicated) fact and whether this call
+/// created it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RememberedFact {
+    /// The fact now current in the scope database.
+    pub item: MemoryItem,
+    /// False on a sidecar idempotency replay or normalized-duplicate hit.
+    pub created: bool,
+}
+
+/// Result of a sidecar `correct` write (MEM-05 write port): the new
+/// challenger fact plus the supersession outcome (`corrected`,
+/// `superseded`, `tension`, or `replayed` on an idempotency replay).
+#[derive(Clone, Debug, PartialEq)]
+pub struct CorrectedFact {
+    /// The newly created fact that replaces the old belief.
+    pub item: MemoryItem,
+    /// Supersession outcome reported by the sidecar.
+    pub outcome: String,
+}
+
+/// The memory **write** port (MEM-05). Deliberately separate from the
+/// read-only [`MemoryPort`]: agents get no access to this port in
+/// Phase 3, only the authenticated local user's audited write service
+/// does. Implementations go through the supervised Mem_Gods sidecar —
+/// ISHTAR never writes SQLite files directly.
+#[async_trait]
+pub trait MemoryWritePort: Send + Sync {
+    /// Remember one human-authored fact in one scope. The
+    /// `idempotency_key` is the sidecar-replay key (namespaced by the
+    /// admin service); a replay returns the originally created row.
+    async fn remember(
+        &self,
+        scope: ScopeRef,
+        statement: &str,
+        kind: &str,
+        source: Option<&str>,
+        idempotency_key: &str,
+    ) -> Result<RememberedFact, MemoryError>;
+
+    /// Correct one fact: create the replacement statement and retire
+    /// the old fact reversibly (the old row is never deleted).
+    async fn correct(
+        &self,
+        scope: ScopeRef,
+        old_id: i64,
+        statement: &str,
+        actor: &str,
+        idempotency_key: &str,
+    ) -> Result<CorrectedFact, MemoryError>;
+
+    /// Reverse a retirement (correction or archive): clears the
+    /// fact's `tx_to` so the old belief is current again.
+    async fn reverse(&self, scope: ScopeRef, fact_id: i64, actor: &str) -> Result<(), MemoryError>;
+
+    /// Archive one fact: set its `tx_to` so it hides from current
+    /// recall (reversible via [`MemoryWritePort::reverse`]).
+    async fn archive(&self, scope: ScopeRef, fact_id: i64, actor: &str) -> Result<(), MemoryError>;
+
+    /// Fetch one fact for before/after snapshots and retired checks.
+    async fn get_fact(&self, scope: ScopeRef, id: i64) -> Result<Option<MemoryItem>, MemoryError>;
+}
+
+/// One persisted `memory_corrections` row (MEM-05): the local audit
+/// record of one sidecar-confirmed write. `before`/`after` are full
+/// fact snapshots for the local user only; events and `audit_logs`
+/// payloads carry ids/actions, never statement text.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MemoryCorrection {
+    /// Row id (also the `memory.corrected` event aggregate id).
+    pub id: Uuid,
+    /// Scope label the write targeted.
+    pub scope: String,
+    /// Mem_Gods table the fact lives in (`fact` in Phase 3).
+    pub mem_table: String,
+    /// Database-local fact id the action targeted. For `correct` this
+    /// is the *old* fact id (the `after` snapshot carries the new
+    /// fact); for `remember` it is the created fact id.
+    pub mem_id: i64,
+    /// `remember`, `correct`, `reverse`, or `archive`.
+    pub action: String,
+    /// Why the write happened (1–500 chars, secret-screened).
+    pub reason: String,
+    /// Fact snapshot before the write, when one existed.
+    pub before: Option<Value>,
+    /// Fact snapshot after the write.
+    pub after: Option<Value>,
+    /// Who issued the write (the local user in Phase 3).
+    pub actor: String,
+    /// When the local record was written.
+    pub created_at: DateTime<Utc>,
+}
+
+/// Input for one `memory_corrections` insert. The id is assigned by
+/// the caller so the correction, its audit row, and its event can
+/// share one correlation id.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NewMemoryCorrection {
+    /// Row id (UUIDv7); also the event aggregate id.
+    pub id: Uuid,
+    /// Scope label the write targeted.
+    pub scope: String,
+    /// Mem_Gods table (`fact` in Phase 3).
+    pub mem_table: String,
+    /// Targeted fact id (see [`MemoryCorrection::mem_id`]).
+    pub mem_id: i64,
+    /// `remember`, `correct`, `reverse`, or `archive`.
+    pub action: String,
+    /// Why the write happened.
+    pub reason: String,
+    /// Fact snapshot before the write, when one existed.
+    pub before: Option<Value>,
+    /// Fact snapshot after the write.
+    pub after: Option<Value>,
+    /// Who issued the write.
+    pub actor: String,
+}
+
+/// One stored `idempotency_keys` replay record (MEM-05 reuses the
+/// global table): the namespaced key, its route, the SHA-256 of the
+/// canonical request, and the exact response body to replay.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StoredIdempotencyRecord {
+    /// Namespaced store key (`memory.<action>:<actor>:<key>`).
+    pub key: String,
+    /// Route the key was recorded for.
+    pub route: String,
+    /// Hex SHA-256 of the canonical request payload.
+    pub request_hash: String,
+    /// Stored response JSON, replayed verbatim.
+    pub response: Value,
+}
+
+/// Input to record one idempotency replay entry in the same
+/// transaction as the correction/audit/event writes.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NewIdempotencyRecord {
+    /// Namespaced store key.
+    pub key: String,
+    /// Route the key is recorded for.
+    pub route: String,
+    /// Hex SHA-256 of the canonical request payload.
+    pub request_hash: String,
+    /// Response JSON to replay.
+    pub response: Value,
+}
+
+/// The atomic local record of one sidecar-confirmed memory write
+/// (MEM-05): correction row + audit row + `memory.corrected` event +
+/// idempotency record, committed in one transaction and published
+/// after commit (persist before broadcast, ADR-006).
+#[derive(Clone, Debug)]
+pub struct RecordMemoryWrite {
+    /// The `memory_corrections` row (snapshots included).
+    pub correction: NewMemoryCorrection,
+    /// The `audit_logs` row (redacted payload: no statement text).
+    pub audit: NewAuditRecord,
+    /// The `memory.corrected` event (aggregate = correction id).
+    pub event: NewEvent,
+    /// The idempotency replay record for this write.
+    pub idempotency: NewIdempotencyRecord,
+}
+
+/// Persistence port for MEM-05 write bookkeeping. Implementations
+/// must write correction + audit + event + idempotency in one
+/// transaction; a conflicting idempotency key surfaces as
+/// [`RepoError::Conflict`] so the service can replay the stored
+/// response instead of duplicating the write.
+#[async_trait]
+pub trait MemoryAdminRepository: Send + Sync {
+    /// Whether `scope` accepts writes. Global is always writable; a
+    /// project scope is writable only while the project exists and
+    /// is `active` (unknown or archived projects are not).
+    async fn scope_is_writable(&self, scope: ScopeRef) -> Result<bool, RepoError>;
+
+    /// Look up a stored idempotency record by its namespaced key.
+    async fn idempotency_lookup(
+        &self,
+        key: &str,
+    ) -> Result<Option<StoredIdempotencyRecord>, RepoError>;
+
+    /// Atomically record one confirmed write and return its
+    /// correction row. Publishing the event happens after commit,
+    /// inside the implementation.
+    async fn record_write(&self, write: RecordMemoryWrite) -> Result<MemoryCorrection, RepoError>;
 }
 
 /// One `memory_scopes` row: Postgres' mirror of a Mem_Gods database
