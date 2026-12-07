@@ -33,11 +33,8 @@ pub async fn list_models(State(state): State<AppState>) -> Result<Response, ApiE
     Ok(Json(json!({ "items": items, "providers": providers })).into_response())
 }
 
-/// Gateway failures surface as 502s until COR-07 maps them onto stable
-/// problem codes; the message is the port error text, never credentials.
+/// Gateway failures map onto the stable COR-07 codes (a generic upstream
+/// 5xx stays a 502 `bad_gateway`); messages never carry credentials.
 fn map_gateway_error(error: GatewayError) -> ApiError {
-    ApiError::BadGateway {
-        message: error.to_string(),
-        details: json!({}),
-    }
+    ApiError::from_gateway_error(error)
 }

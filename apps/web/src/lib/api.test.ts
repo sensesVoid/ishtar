@@ -32,6 +32,27 @@ describe("apiFetch", () => {
     ).rejects.toMatchObject({ status: 422, code: "validation_error" });
   });
 
+  it("captures Retry-After (header first, then details) on ApiError", async () => {
+    server.use(
+      http.post("/api/v1/projects", () =>
+        HttpResponse.json(
+          {
+            error: {
+              code: "rate_limited",
+              message: "slow down",
+              details: { retry_after: "7" },
+            },
+          },
+          { status: 429, headers: { "Retry-After": "7" } },
+        ),
+      ),
+    );
+
+    await expect(
+      apiFetch("/projects", projectSchema, { method: "POST", body: "{}" }),
+    ).rejects.toMatchObject({ status: 429, code: "rate_limited", retryAfter: "7" });
+  });
+
   it("sends the bearer token", async () => {
     let auth = "";
     server.use(

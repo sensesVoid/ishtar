@@ -37,6 +37,10 @@ struct FakeGateway {
     prompts: TokioMutex<Vec<(String, GatewayPrompt)>>,
     interrupts: TokioMutex<Vec<String>>,
     mirrored: TokioMutex<Vec<GatewayMessage>>,
+    /// One-shot gateway failures for the COR-07 mapping tests: the next
+    /// prompt (or interrupt) fails with this error instead of succeeding.
+    prompt_error: TokioMutex<Option<GatewayError>>,
+    interrupt_error: TokioMutex<Option<GatewayError>>,
     sender: broadcast::Sender<GatewayEvent>,
 }
 
@@ -49,8 +53,18 @@ impl FakeGateway {
             prompts: TokioMutex::new(Vec::new()),
             interrupts: TokioMutex::new(Vec::new()),
             mirrored: TokioMutex::new(Vec::new()),
+            prompt_error: TokioMutex::new(None),
+            interrupt_error: TokioMutex::new(None),
             sender,
         })
+    }
+
+    async fn set_prompt_error(&self, error: GatewayError) {
+        *self.prompt_error.lock().await = Some(error);
+    }
+
+    async fn set_interrupt_error(&self, error: GatewayError) {
+        *self.interrupt_error.lock().await = Some(error);
     }
 
     fn emit(&self, event: GatewayEvent) {
@@ -118,6 +132,9 @@ impl ModelGateway for FakeGateway {
             .lock()
             .await
             .push((session_id.to_owned(), request));
+        if let Some(error) = self.prompt_error.lock().await.take() {
+            return Err(error);
+        }
         let n = self.prompt_counter.fetch_add(1, Ordering::SeqCst) + 1;
         Ok(PromptReceipt {
             message_id: format!("msg_user_{n}"),
@@ -128,6 +145,9 @@ impl ModelGateway for FakeGateway {
 
     async fn interrupt(&self, session_id: &str) -> Result<(), GatewayError> {
         self.interrupts.lock().await.push(session_id.to_owned());
+        if let Some(error) = self.interrupt_error.lock().await.take() {
+            return Err(error);
+        }
         Ok(())
     }
 
@@ -764,4 +784,313 @@ async fn prompt_validates_session_state_and_text(pool: PgPool) {
     assert_eq!(archived.status(), StatusCode::OK);
     let after_archive = post_message(&app, &session_id, r#"{"text":"hi"}"#).await;
     assert_eq!(after_archive.status(), StatusCode::CONFLICT);
+}
+
+fn error_part(assistant: &Value) -> Value {
+    assistant["parts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|part| part["part_type"] == "error")
+        .expect("failed assistant carries an error part")["content"]
+        .clone()
+}
+
+#[sqlx::test]
+async fn rate_limited_prompt_returns_429_retry_after_and_persists_error_part(pool: PgPool) {
+    MIGRATOR.run(&pool).await.unwrap();
+    let gateway = FakeGateway::new();
+    let app = router(state(pool.clone(), gateway.clone()));
+    let (session_id, _opencode_id) = create_session(&app, r#"{"title":"Limited"}"#).await;
+
+    gateway
+        .set_prompt_error(GatewayError::RateLimited {
+            retry_after: Some("7".to_owned()),
+            message: "slow down".to_owned(),
+        })
+        .await;
+    let response = post_message(&app, &session_id, r#"{"text":"hello?"}"#).await;
+    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(
+        response
+            .headers()
+            .get("retry-after")
+            .and_then(|value| value.to_str().ok()),
+        Some("7")
+    );
+    let body = body_json(response).await;
+    assert_eq!(body["error"]["code"], "rate_limited");
+    assert_eq!(body["error"]["details"]["retry_after"], "7");
+
+    // Reloading the transcript shows the persisted structured error part.
+    let items = get_messages(&app, &session_id).await;
+    let found = assistants(&items);
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0]["status"], "failed");
+    let part = error_part(&found[0]);
+    assert_eq!(part["code"], "rate_limited");
+    assert_eq!(part["retry_after"], "7");
+    assert!(
+        part["error"].as_str().unwrap().contains("rate limited"),
+        "error part was: {part}"
+    );
+}
+
+#[sqlx::test]
+async fn timeout_prompt_returns_504_marks_failed_and_retry_creates_attempt_2(pool: PgPool) {
+    MIGRATOR.run(&pool).await.unwrap();
+    let gateway = FakeGateway::new();
+    let app = router(state(pool.clone(), gateway.clone()));
+    let (session_id, opencode_id) = create_session(&app, r#"{"title":"Slow"}"#).await;
+
+    gateway
+        .set_prompt_error(GatewayError::Timeout("timed out after 30s".to_owned()))
+        .await;
+    let response = post_message(&app, &session_id, r#"{"text":"are you there"}"#).await;
+    assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
+    let body = body_json(response).await;
+    assert_eq!(body["error"]["code"], "gateway_timeout");
+
+    let items = get_messages(&app, &session_id).await;
+    let found = assistants(&items);
+    assert_eq!(found[0]["status"], "failed");
+    let first_id = found[0]["id"].as_str().unwrap().to_owned();
+    assert_eq!(error_part(&found[0])["code"], "gateway_timeout");
+
+    // The one-shot failure is spent: retry re-sends the original text as
+    // attempt 2 while attempt 1 (with its error part) stays intact.
+    let retried = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            &format!("/api/v1/sessions/{session_id}/retry"),
+            Some(&format!(r#"{{"message_id":"{first_id}"}}"#)),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(retried.status(), StatusCode::ACCEPTED);
+
+    gateway.emit(ev(
+        &opencode_id,
+        GatewayEventKind::TextStarted,
+        json!({"assistantMessageID": "msg_asst_retry", "ordinal": 0}),
+    ));
+    gateway.emit(ev(
+        &opencode_id,
+        GatewayEventKind::TextDelta,
+        json!({"assistantMessageID": "msg_asst_retry", "ordinal": 0, "delta": "here now"}),
+    ));
+    gateway.emit(ev(
+        &opencode_id,
+        GatewayEventKind::TextEnded,
+        json!({"assistantMessageID": "msg_asst_retry", "ordinal": 0, "text": "here now"}),
+    ));
+
+    let items = wait_for_messages(&app, &session_id, |items| {
+        assistants(items)
+            .iter()
+            .any(|a| a["attempt"] == 2 && a["status"] == "completed")
+    })
+    .await;
+    let found = assistants(&items);
+    let attempt1 = found.iter().find(|a| a["attempt"] == 1).unwrap();
+    let attempt2 = found.iter().find(|a| a["attempt"] == 2).unwrap();
+    assert_eq!(attempt1["status"], "failed");
+    assert_eq!(error_part(attempt1)["code"], "gateway_timeout");
+    assert_eq!(attempt2["status"], "completed");
+    assert_eq!(attempt2["parts"][0]["content"]["text"], "here now");
+    assert_eq!(gateway.prompts().await.len(), 2);
+}
+
+#[sqlx::test]
+async fn second_prompt_while_streaming_returns_409_session_busy(pool: PgPool) {
+    MIGRATOR.run(&pool).await.unwrap();
+    let gateway = FakeGateway::new();
+    let app = router(state(pool.clone(), gateway.clone()));
+    let (session_id, opencode_id) = create_session(&app, r#"{"title":"Busy"}"#).await;
+
+    let first = post_message(&app, &session_id, r#"{"text":"first"}"#).await;
+    assert_eq!(first.status(), StatusCode::ACCEPTED);
+    let first_body = body_json(first).await;
+    let assistant_id = first_body["assistant_message_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // One in-flight prompt per session: a second prompt — and a retry —
+    // are both refused before anything is persisted or sent upstream.
+    let second = post_message(&app, &session_id, r#"{"text":"second"}"#).await;
+    assert_eq!(second.status(), StatusCode::CONFLICT);
+    let body = body_json(second).await;
+    assert_eq!(body["error"]["code"], "session_busy");
+
+    let retry = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            &format!("/api/v1/sessions/{session_id}/retry"),
+            Some(&format!(r#"{{"message_id":"{assistant_id}"}}"#)),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(retry.status(), StatusCode::CONFLICT);
+    assert_eq!(body_json(retry).await["error"]["code"], "session_busy");
+
+    assert_eq!(gateway.prompts().await.len(), 1);
+    let items = get_messages(&app, &session_id).await;
+    assert_eq!(items.as_array().unwrap().len(), 2, "no stray rows: {items}");
+
+    // Once the turn completes, the slot frees and prompting works again.
+    gateway.emit(ev(
+        &opencode_id,
+        GatewayEventKind::TextStarted,
+        json!({"assistantMessageID": "msg_asst_busy", "ordinal": 0}),
+    ));
+    gateway.emit(ev(
+        &opencode_id,
+        GatewayEventKind::TextDelta,
+        json!({"assistantMessageID": "msg_asst_busy", "ordinal": 0, "delta": "done"}),
+    ));
+    gateway.emit(ev(
+        &opencode_id,
+        GatewayEventKind::TextEnded,
+        json!({"assistantMessageID": "msg_asst_busy", "ordinal": 0, "text": "done"}),
+    ));
+    gateway.emit(ev(
+        &opencode_id,
+        GatewayEventKind::ExecutionSucceeded,
+        json!({}),
+    ));
+    wait_for_messages(&app, &session_id, |items| {
+        assistants(items).iter().any(|a| a["status"] == "completed")
+    })
+    .await;
+    // The consumer releases the slot as it exits after the terminal
+    // event; poll briefly through real prompts until one is accepted.
+    let mut accepted = false;
+    for _ in 0..40 {
+        let third = post_message(&app, &session_id, r#"{"text":"third"}"#).await;
+        if third.status() == StatusCode::ACCEPTED {
+            accepted = true;
+            break;
+        }
+        assert_eq!(third.status(), StatusCode::CONFLICT);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(accepted, "prompt after completion must be accepted");
+}
+
+#[sqlx::test]
+async fn interrupt_is_idempotent_for_idle_and_streaming_sessions(pool: PgPool) {
+    MIGRATOR.run(&pool).await.unwrap();
+    let gateway = FakeGateway::new();
+    let app = router(state(pool.clone(), gateway.clone()));
+    let (session_id, opencode_id) = create_session(&app, r#"{"title":"Idle stop"}"#).await;
+
+    // Idle session: interrupting twice is 204 both times — even when the
+    // gateway reports the session already gone (404).
+    gateway
+        .set_interrupt_error(GatewayError::NotFound("session gone".to_owned()))
+        .await;
+    for _ in 0..2 {
+        let stopped = app
+            .clone()
+            .oneshot(request(
+                "POST",
+                &format!("/api/v1/sessions/{session_id}/interrupt"),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(stopped.status(), StatusCode::NO_CONTENT);
+    }
+    assert_eq!(gateway.interrupts().await.len(), 2);
+
+    // Streaming session: first interrupt marks it, second is a no-op 204.
+    let prompted = post_message(&app, &session_id, r#"{"text":"long answer"}"#).await;
+    assert_eq!(prompted.status(), StatusCode::ACCEPTED);
+    gateway.emit(ev(
+        &opencode_id,
+        GatewayEventKind::TextStarted,
+        json!({"assistantMessageID": "msg_asst_stop", "ordinal": 0}),
+    ));
+    gateway.emit(ev(
+        &opencode_id,
+        GatewayEventKind::TextDelta,
+        json!({"assistantMessageID": "msg_asst_stop", "ordinal": 0, "delta": "working"}),
+    ));
+    wait_for_messages(&app, &session_id, |items| {
+        assistants(items).iter().any(|a| {
+            a["status"] == "streaming"
+                && a["parts"].as_array().is_some_and(|parts| !parts.is_empty())
+        })
+    })
+    .await;
+    for _ in 0..2 {
+        let stopped = app
+            .clone()
+            .oneshot(request(
+                "POST",
+                &format!("/api/v1/sessions/{session_id}/interrupt"),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(stopped.status(), StatusCode::NO_CONTENT);
+    }
+    let items = get_messages(&app, &session_id).await;
+    assert_eq!(assistants(&items)[0]["status"], "interrupted");
+}
+
+#[sqlx::test]
+async fn gateway_failures_map_to_stable_codes_without_leaking_bodies(pool: PgPool) {
+    MIGRATOR.run(&pool).await.unwrap();
+    let gateway = FakeGateway::new();
+    let app = router(state(pool.clone(), gateway.clone()));
+
+    // Unavailable -> 503 provider_unavailable.
+    let (down_id, _) = create_session(&app, r#"{"title":"Down"}"#).await;
+    gateway
+        .set_prompt_error(GatewayError::Unavailable("connection refused".to_owned()))
+        .await;
+    let down = post_message(&app, &down_id, r#"{"text":"hi"}"#).await;
+    assert_eq!(down.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        body_json(down).await["error"]["code"],
+        "provider_unavailable"
+    );
+    let items = get_messages(&app, &down_id).await;
+    let found = assistants(&items);
+    assert_eq!(found[0]["status"], "failed");
+    assert_eq!(error_part(&found[0])["code"], "provider_unavailable");
+
+    // Unauthorized -> 502 gateway_unauthorized, and the upstream body
+    // (which here carries a sentinel token) never reaches the client or
+    // the persisted error part.
+    let (auth_id, _) = create_session(&app, r#"{"title":"Auth"}"#).await;
+    gateway
+        .set_prompt_error(GatewayError::Upstream(401, "token=secret-pw".to_owned()))
+        .await;
+    let auth = post_message(&app, &auth_id, r#"{"text":"hi"}"#).await;
+    assert_eq!(auth.status(), StatusCode::BAD_GATEWAY);
+    let body = body_json(auth).await;
+    assert_eq!(body["error"]["code"], "gateway_unauthorized");
+    assert!(!body.to_string().contains("secret-pw"), "leaked: {body}");
+    let items = get_messages(&app, &auth_id).await;
+    let found = assistants(&items);
+    assert_eq!(error_part(&found[0])["code"], "gateway_unauthorized");
+    assert!(
+        !error_part(&found[0]).to_string().contains("secret-pw"),
+        "persisted part leaked: {}",
+        error_part(&found[0])
+    );
+
+    // Not found -> 404 model_not_found.
+    let (model_id_session, _) = create_session(&app, r#"{"title":"No model"}"#).await;
+    gateway
+        .set_prompt_error(GatewayError::NotFound("model xyz missing".to_owned()))
+        .await;
+    let missing = post_message(&app, &model_id_session, r#"{"text":"hi"}"#).await;
+    assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+    assert_eq!(body_json(missing).await["error"]["code"], "model_not_found");
 }

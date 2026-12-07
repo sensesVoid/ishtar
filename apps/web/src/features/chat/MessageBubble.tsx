@@ -8,6 +8,7 @@ import "highlight.js/styles/github.css";
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { errorInfoFromContent, presentationForCode } from "@/lib/errors";
 import { cn } from "@/lib/utils";
 
 import { ToolCallCard } from "@/features/chat/ToolCallCard";
@@ -125,20 +126,36 @@ function ErrorPart({
     part.content != null && typeof part.content === "object" && !Array.isArray(part.content)
       ? (part.content as Record<string, unknown>)
       : {};
-  const error =
+  const rawError =
     typeof content.error === "string"
       ? content.error
       : typeof content.reason === "string"
         ? content.reason
         : "This turn failed.";
+  // COR-07: structured gateway errors persisted on the part carry a
+  // stable code (+ retry-after); show the actionable mapping for it,
+  // falling back to the raw error text for unstructured failures.
+  const info = errorInfoFromContent(part.content);
+  const coded =
+    info.code != null
+      ? presentationForCode(info.code, {
+          retryAfter: info.retryAfter,
+          serverMessage: info.message ?? rawError,
+        })
+      : null;
+  const error = coded ? coded.message : rawError;
   return (
     <div
       className="flex items-start gap-2 rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-sm"
       data-testid="error-part"
+      data-code={info.code ?? undefined}
     >
       <TriangleAlert className="mt-0.5 h-4 w-4 shrink-0 text-destructive" />
       <div className="min-w-0 flex-1">
         <p className="text-destructive">{error}</p>
+        {coded ? (
+          <p className="pt-0.5 font-mono text-xs text-muted-foreground">{coded.code}</p>
+        ) : null}
       </div>
       {onRetry ? (
         <Button

@@ -14,6 +14,7 @@
 //! transaction as the state change, so every event is durable before it
 //! is broadcast (ADR-006).
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use ishtar_domain::message::{
@@ -60,6 +61,10 @@ pub enum ChatServiceError {
     NotFound,
     #[error("conflict: {0}")]
     Conflict(String),
+    /// COR-07 busy guard: the session already has one prompt in flight.
+    /// Maps to HTTP 409 `session_busy` at the API layer.
+    #[error("session busy: {0}")]
+    SessionBusy(String),
     #[error("database error: {0}")]
     Database(String),
     #[error("model gateway error: {0}")]
@@ -83,6 +88,41 @@ impl From<GatewayError> for ChatServiceError {
     }
 }
 
+/// Shared per-session in-flight registry for the COR-07 busy guard: maps a
+/// session id to the token of the turn currently in flight. One registry
+/// per API process (`AppState` owns it and hands it to every
+/// `ChatService` it builds); the persisted streaming placeholder is the
+/// durable backstop.
+pub type InFlightRegistry = Arc<std::sync::Mutex<HashMap<Uuid, Uuid>>>;
+
+/// Create an empty in-flight registry.
+pub fn new_in_flight_registry() -> InFlightRegistry {
+    Arc::new(std::sync::Mutex::new(HashMap::new()))
+}
+
+/// Ownership token for one in-flight turn. Dropping it releases the busy
+/// slot — but only when the registry still holds this token, so a stale
+/// consumer finishing late cannot release a newer turn's slot.
+struct InFlightToken {
+    registry: InFlightRegistry,
+    session_id: Uuid,
+    token: Uuid,
+}
+
+impl Drop for InFlightToken {
+    fn drop(&mut self) {
+        release_in_flight(&self.registry, self.session_id, self.token);
+    }
+}
+
+fn release_in_flight(registry: &InFlightRegistry, session_id: Uuid, token: Uuid) {
+    if let Ok(mut locked) = registry.lock()
+        && locked.get(&session_id) == Some(&token)
+    {
+        locked.remove(&session_id);
+    }
+}
+
 /// Streaming chat over the session and message repositories plus the
 /// model gateway. Cheap to clone (the ports are `Arc`s); a clone is moved
 /// into each prompt's consumer task.
@@ -91,6 +131,7 @@ pub struct ChatService {
     sessions: Arc<dyn SessionRepository>,
     messages: Arc<dyn MessageRepository>,
     gateway: Arc<dyn ModelGateway>,
+    in_flight: InFlightRegistry,
 }
 
 impl ChatService {
@@ -99,10 +140,70 @@ impl ChatService {
         messages: Arc<dyn MessageRepository>,
         gateway: Arc<dyn ModelGateway>,
     ) -> Self {
+        Self::with_in_flight_registry(sessions, messages, gateway, new_in_flight_registry())
+    }
+
+    /// Build with a caller-shared in-flight registry (see
+    /// [`InFlightRegistry`]). Services built per request must share the
+    /// registry or the busy guard cannot see concurrent prompts.
+    pub fn with_in_flight_registry(
+        sessions: Arc<dyn SessionRepository>,
+        messages: Arc<dyn MessageRepository>,
+        gateway: Arc<dyn ModelGateway>,
+        in_flight: InFlightRegistry,
+    ) -> Self {
         Self {
             sessions,
             messages,
             gateway,
+            in_flight,
+        }
+    }
+
+    /// Acquire the one-in-flight slot for a session, checking both the
+    /// shared registry and the durable streaming placeholder. The
+    /// returned token is held for the turn's lifetime (by the consumer
+    /// task) and releases the slot on drop.
+    async fn acquire_turn(&self, session_id: Uuid) -> Result<InFlightToken, ChatServiceError> {
+        let token = Uuid::now_v7();
+        {
+            let mut locked = self
+                .in_flight
+                .lock()
+                .map_err(|_| ChatServiceError::Database("in-flight registry poisoned".into()))?;
+            if locked.contains_key(&session_id) {
+                return Err(ChatServiceError::SessionBusy(
+                    "session already has a message in flight".to_owned(),
+                ));
+            }
+            locked.insert(session_id, token);
+        }
+        let acquired = InFlightToken {
+            registry: Arc::clone(&self.in_flight),
+            session_id,
+            token,
+        };
+        match self.messages.latest_streaming_assistant(session_id).await {
+            Ok(None) => Ok(acquired),
+            Ok(Some(_)) => Err(ChatServiceError::SessionBusy(
+                "session already has a message in flight".to_owned(),
+            )),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// Release a turn's slot explicitly (prompt failure, interrupt). The
+    /// consumer token's own drop becomes a no-op afterwards because the
+    /// registry no longer holds its token (or holds a newer turn's).
+    fn release_turn(&self, session_id: Uuid, token: Uuid) {
+        release_in_flight(&self.in_flight, session_id, token);
+    }
+
+    /// Release whatever slot a session holds, regardless of token
+    /// (interrupt path: the in-flight turn is over from the user's view).
+    fn clear_turn(&self, session_id: Uuid) {
+        if let Ok(mut locked) = self.in_flight.lock() {
+            locked.remove(&session_id);
         }
     }
 
@@ -200,7 +301,15 @@ impl ChatService {
             .ok_or_else(|| {
                 ChatServiceError::Conflict("session has no gateway mapping".to_owned())
             })?;
-        self.gateway.interrupt(&opencode_session_id).await?;
+        // Idempotent (COR-07): interrupting an idle session is a 204, so a
+        // gateway that reports the session already idle/gone
+        // (404/409) is treated as success; other failures still surface.
+        match self.gateway.interrupt(&opencode_session_id).await {
+            Ok(()) => {}
+            Err(GatewayError::NotFound(_) | GatewayError::Conflict(_)) => {}
+            Err(error) => return Err(error.into()),
+        }
+        self.clear_turn(session_id);
         if let Some(active) = self.messages.latest_streaming_assistant(session_id).await? {
             self.messages.mark_interrupted(active.id).await?;
         }
@@ -311,6 +420,12 @@ impl ChatService {
         agent: Option<String>,
         attempt: i32,
     ) -> Result<PromptOutcome, ChatServiceError> {
+        // COR-07 busy guard: one in-flight prompt per session. Checked
+        // before anything is persisted, so a rejected second prompt
+        // leaves no stray user message behind. The token moves into the
+        // consumer task and releases the slot when the turn ends.
+        let in_flight = self.acquire_turn(session.id).await?;
+        let in_flight_token = in_flight.token;
         // Subscribe BEFORE prompting: the broadcast has no replay, so a
         // subscription created after the gateway call could miss the
         // first streamed events.
@@ -362,6 +477,7 @@ impl ChatService {
                     consumer_opencode_id,
                     placeholder_id,
                     receiver,
+                    in_flight,
                 )
                 .await;
         });
@@ -402,9 +518,13 @@ impl ChatService {
             }
             Err(error) => {
                 handle.abort();
+                self.release_turn(session.id, in_flight_token);
+                // Structured gateway error (COR-07): the stable code and
+                // retry-after land on the assistant's error part, so a
+                // reload still shows exactly what happened.
                 if let Err(mark_error) = self
                     .messages
-                    .mark_failed(placeholder.id, Some(error.to_string()))
+                    .mark_failed_with_details(placeholder.id, Some(error.stable_details()))
                     .await
                 {
                     tracing::warn!(
@@ -426,6 +546,9 @@ impl ChatService {
         opencode_session_id: String,
         placeholder_id: Uuid,
         mut receiver: broadcast::Receiver<GatewayEvent>,
+        // Held for the turn's lifetime; dropping it (terminal event,
+        // channel close, or task abort) releases the busy slot.
+        _in_flight: InFlightToken,
     ) {
         loop {
             match receiver.recv().await {
@@ -622,8 +745,10 @@ impl ChatService {
                     .await?
                 {
                     Some(assistant) => {
+                        let details =
+                            error_text(&event.payload).map(|text| json!({ "message": text }));
                         self.messages
-                            .mark_failed(assistant.id, error_text(&event.payload))
+                            .mark_failed_with_details(assistant.id, details)
                             .await?;
                         Ok(Some(assistant.id))
                     }

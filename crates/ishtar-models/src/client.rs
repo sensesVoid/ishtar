@@ -27,7 +27,7 @@ use serde_json::{Value, json};
 use tokio::sync::broadcast;
 
 use crate::dto;
-use crate::error::{map_status_error, map_transport_error};
+use crate::error::{map_status_error, map_status_error_with_retry_after, map_transport_error};
 use crate::events::{EVENT_TYPES, normalize, parse_frame};
 
 const DEFAULT_BASE_URL: &str = "http://127.0.0.1:4096";
@@ -212,6 +212,12 @@ impl OpenCodeGateway {
             map_transport_error(error)
         })?;
         let status = response.status();
+        // Capture Retry-After before the body is consumed (COR-07).
+        let retry_after = response
+            .headers()
+            .get(reqwest::header::RETRY_AFTER)
+            .and_then(|value| value.to_str().ok())
+            .map(ToOwned::to_owned);
         let text = response.text().await.map_err(map_transport_error)?;
         tracing::debug!(
             method = %method,
@@ -221,7 +227,11 @@ impl OpenCodeGateway {
             "gateway request"
         );
         if !status.is_success() {
-            return Err(map_status_error(status, &text));
+            return Err(map_status_error_with_retry_after(
+                status,
+                &text,
+                retry_after.as_deref(),
+            ));
         }
         if text.trim().is_empty() {
             return Ok(Value::Null);

@@ -211,8 +211,9 @@ fn parse_status(status: Option<&str>) -> Result<Option<SessionStatus>, ApiError>
 
 /// Translate a session-service error into the API error envelope.
 ///
-/// Gateway failures during provisioning are 502 in COR-02 (the failed
-/// session id travels in `details`); finer gateway mapping lands in COR-07.
+/// Gateway failures during provisioning use the stable COR-07 mapping
+/// (a generic upstream 5xx stays 502 `bad_gateway`); the failed session
+/// id travels in `details`.
 fn map_service_error(error: SessionServiceError) -> ApiError {
     match error {
         SessionServiceError::Validation(message) => ApiError::Validation(message),
@@ -225,10 +226,7 @@ fn map_service_error(error: SessionServiceError) -> ApiError {
                 details["session_id"] = json!(session_id);
                 details["status"] = json!("failed");
             }
-            ApiError::BadGateway {
-                message: error.to_string(),
-                details,
-            }
+            ApiError::from_gateway_error_with_details(error, details)
         }
     }
 }

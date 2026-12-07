@@ -219,10 +219,10 @@ fn map_service_error(error: ChatServiceError) -> ApiError {
         ChatServiceError::Validation(message) => ApiError::Validation(message),
         ChatServiceError::NotFound => ApiError::NotFound,
         ChatServiceError::Conflict(message) => ApiError::Conflict(message),
+        // COR-07 busy guard: one in-flight prompt per session.
+        ChatServiceError::SessionBusy(message) => ApiError::SessionBusy(message),
         ChatServiceError::Database(message) => ApiError::Internal(anyhow::anyhow!(message)),
-        ChatServiceError::Gateway(error) => ApiError::BadGateway {
-            message: error.to_string(),
-            details: json!({}),
-        },
+        // COR-07 stable gateway codes (incl. 429 + Retry-After).
+        ChatServiceError::Gateway(error) => ApiError::from_gateway_error(error),
     }
 }
