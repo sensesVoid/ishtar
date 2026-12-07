@@ -21,8 +21,8 @@ fn settings() -> Settings {
 
 fn state(pool: PgPool) -> AppState {
     let readiness = Arc::new(PgReadiness::new(pool.clone()));
-    let projects = Arc::new(PgProjectRepository::new(pool.clone()));
     let bus = EventBus::new();
+    let projects = Arc::new(PgProjectRepository::new(pool.clone(), bus.clone()));
     let events = Arc::new(PgEventStore::new(pool, bus.clone()));
     AppState::new(settings(), readiness, projects, events, bus)
 }

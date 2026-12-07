@@ -1,2 +1,7 @@
 packages:
   - "apps/web"
+
+# pnpm 12 reads build-script approvals from pnpm-workspace.yaml.
+allowBuilds:
+  esbuild: true
+  msw: true

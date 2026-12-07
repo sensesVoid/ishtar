@@ -36,7 +36,7 @@ async fn setup(pool: PgPool, heartbeat: Duration) -> (AppState, Arc<PgEventStore
     let bus = EventBus::new();
     let store = Arc::new(PgEventStore::new(pool.clone(), bus.clone()));
     let readiness = Arc::new(PgReadiness::new(pool.clone()));
-    let projects = Arc::new(PgProjectRepository::new(pool));
+    let projects = Arc::new(PgProjectRepository::new(pool, bus.clone()));
 
     let state = AppState::new(settings(), readiness, projects, store.clone(), bus)
         .with_sse_heartbeat(heartbeat);
@@ -56,6 +56,16 @@ fn events_request(uri: &str, headers: &[(&str, &str)]) -> Request<Body> {
         builder = builder.header(*key, *value);
     }
     builder.body(Body::empty()).unwrap()
+}
+
+fn post_project(body: &'static str) -> Request<Body> {
+    Request::builder()
+        .method("POST")
+        .uri("/api/v1/projects")
+        .header("authorization", "Bearer test-token")
+        .header("content-type", "application/json")
+        .body(Body::from(body))
+        .unwrap()
 }
 
 /// Read one complete SSE event block (terminated by a blank line) from the body.
@@ -166,6 +176,40 @@ async fn sse_delivers_live_events(pool: PgPool) {
         "frame was: {frame}"
     );
     assert!(frame.contains("Atlas"), "frame was: {frame}");
+}
+
+#[sqlx::test]
+async fn project_created_via_api_is_delivered_live(pool: PgPool) {
+    let (state, _store) = setup(pool, Duration::from_secs(15)).await;
+    let app = router(state);
+
+    // Connect the SSE client first so the repository's live publish is observed.
+    let response = app
+        .clone()
+        .oneshot(events_request(
+            "/api/v1/events?after=0&token=test-token",
+            &[],
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut body = response.into_body();
+
+    // Create a project through the API. The repository writes the row and its
+    // event atomically, then publishes the committed event on the bus.
+    let created = app
+        .clone()
+        .oneshot(post_project(r#"{"name":"LiveApi"}"#))
+        .await
+        .unwrap();
+    assert_eq!(created.status(), StatusCode::CREATED);
+
+    let frame = read_event(&mut body).await;
+    assert!(
+        frame.contains("event: project.created"),
+        "frame was: {frame}"
+    );
+    assert!(frame.contains("LiveApi"), "frame was: {frame}");
 }
 
 #[sqlx::test]
