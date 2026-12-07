@@ -3,10 +3,12 @@
 use std::sync::Arc;
 
 use anyhow::Context;
-use ishtar_api::{AppState, init_tracing, router};
+use ishtar_api::{AppState, CompositeReadiness, init_tracing, router};
 use ishtar_artifacts::{ArtifactService, FsBlobStore};
 use ishtar_core::config::{Environment, Settings};
-use ishtar_core::ports::{MemoryPort, MemoryRetrievalRepository, MemoryWritePort, ModelGateway};
+use ishtar_core::ports::{
+    MemoryPort, MemoryRetrievalRepository, MemoryWritePort, ModelGateway, Readiness,
+};
 use ishtar_core::services::MemoryAdminService;
 use ishtar_database::{
     PgArtifactRepository, PgAuditRepository, PgMemoryAdminRepository, PgMemoryRetrievalRepository,
@@ -99,7 +101,7 @@ async fn main() -> anyhow::Result<()> {
             // read-only MemoryPort above never exposes writes.
             let writes: Arc<dyn MemoryWritePort> =
                 Arc::new(MemGodsMemoryAdmin::new((*adapter).clone()));
-            Some((sidecar, memory, writes))
+            Some((sidecar, adapter, memory, writes))
         }
         Err(error) => {
             tracing::warn!(error = %error, "invalid MEM_GODS_* config; memory unwired");
@@ -109,9 +111,20 @@ async fn main() -> anyhow::Result<()> {
     let memory_retrievals: Arc<dyn MemoryRetrievalRepository> =
         Arc::new(PgMemoryRetrievalRepository::new(pool.clone()));
 
+    // MEM-06: Postgres gates /ready; the memory adapter is reported
+    // alongside it (degraded memory -> overall "degraded", never
+    // "unavailable", because chat keeps working without recall).
+    let readiness: Arc<dyn Readiness> = match &memory_sidecar {
+        Some((_, adapter, _, _)) => Arc::new(CompositeReadiness::with_memory(
+            Arc::new(PgReadiness::new(pool.clone())),
+            adapter.clone(),
+        )),
+        None => Arc::new(PgReadiness::new(pool.clone())),
+    };
+
     let mut state = AppState::new(
         settings,
-        Arc::new(PgReadiness::new(pool.clone())),
+        readiness,
         projects,
         Arc::new(PgSessionRepository::new(pool.clone(), bus.clone())),
         Arc::new(PgMessageRepository::new(pool.clone(), bus.clone())),
@@ -123,7 +136,7 @@ async fn main() -> anyhow::Result<()> {
     // GUI-04: dispatched generative actions write audit_logs rows
     // plus the openui.action event in one transaction.
     .with_audit_repository(Arc::new(PgAuditRepository::new(pool.clone(), bus.clone())));
-    if let Some((_, memory, writes)) = &memory_sidecar {
+    if let Some((_, _, memory, writes)) = &memory_sidecar {
         state = state.with_memory_context(memory.clone(), memory_retrievals);
         // MEM-05: audited writes (corrections + events + audit rows)
         // over the sidecar write port, persisted by the Postgres
@@ -147,7 +160,7 @@ async fn main() -> anyhow::Result<()> {
         .await?;
 
     // Graceful sidecar shutdown (MEM-01): `shutdown` RPC, then kill.
-    if let Some((sidecar, _, _)) = &memory_sidecar {
+    if let Some((sidecar, _, _, _)) = &memory_sidecar {
         sidecar.shutdown().await;
     }
     Ok(())

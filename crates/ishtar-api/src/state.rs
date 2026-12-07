@@ -27,7 +27,7 @@ use ishtar_core::services::{
 use ishtar_events::EventBus;
 use ishtar_openui::OpenUiContract;
 
-pub use ishtar_core::ports::Readiness;
+pub use ishtar_core::ports::{MemoryReadiness, Readiness};
 
 /// Default SSE heartbeat comment interval.
 pub const DEFAULT_SSE_HEARTBEAT: Duration = Duration::from_secs(15);
@@ -41,6 +41,45 @@ pub struct StaticReadiness;
 impl Readiness for StaticReadiness {
     async fn check(&self) -> Result<(), String> {
         Ok(())
+    }
+}
+
+/// MEM-06 composite readiness: the primary check (Postgres) gates
+/// `GET /api/v1/ready`, while the optional memory component is only
+/// *reported* via `memory_status` — degraded/unavailable memory maps to
+/// an overall `degraded` response, never to `unavailable`, because chat
+/// keeps working without recall. Without a separate memory component the
+/// primary's own `memory_status` is used (the `None` default for
+/// pre-MEM-06 primaries keeps the old `{"status":"ok"}` shape).
+#[derive(Clone)]
+pub struct CompositeReadiness {
+    primary: Arc<dyn Readiness>,
+    memory: Option<Arc<dyn Readiness>>,
+}
+
+impl CompositeReadiness {
+    /// Wrap `primary` (hard gate) plus the memory component to report.
+    pub fn new(primary: Arc<dyn Readiness>, memory: Option<Arc<dyn Readiness>>) -> Self {
+        Self { primary, memory }
+    }
+
+    /// Wrap `primary` plus a required memory component.
+    pub fn with_memory(primary: Arc<dyn Readiness>, memory: Arc<dyn Readiness>) -> Self {
+        Self::new(primary, Some(memory))
+    }
+}
+
+#[async_trait::async_trait]
+impl Readiness for CompositeReadiness {
+    async fn check(&self) -> Result<(), String> {
+        self.primary.check().await
+    }
+
+    async fn memory_status(&self) -> Option<MemoryReadiness> {
+        match &self.memory {
+            Some(memory) => memory.memory_status().await,
+            None => self.primary.memory_status().await,
+        }
     }
 }
 
