@@ -23,8 +23,9 @@ export function ProgressView({ value, max = 100, label }: ProgressProps) {
         role="progressbar"
         aria-valuemin={0}
         aria-valuemax={max}
-        aria-valuenow={Math.min(value, max)}
-        aria-label={label}
+        aria-valuenow={Math.min(Math.max(value, 0), max)}
+        aria-valuetext={`${Math.round(percent)}%`}
+        aria-label={label ?? "Progress"}
         className="h-2 w-full overflow-hidden rounded-full bg-secondary"
       >
         <div className="h-full bg-primary" style={{ width: `${percent}%` }} />

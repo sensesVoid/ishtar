@@ -2,6 +2,7 @@ import { defineComponent, type DefinedComponent } from "@openuidev/react-lang";
 import { z } from "zod/v4";
 
 import { Card as UiCard, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { cn } from "@/lib/utils";
 import { Badge } from "./Badge";
 import { Button } from "./Button";
 import { Callout } from "./Callout";
@@ -88,15 +89,27 @@ export const Stack: LayoutComponent = defineComponent({
   ),
 });
 
+const GRID_COLUMNS_CLASS: Record<number, string> = {
+  1: "sm:grid-cols-1",
+  2: "sm:grid-cols-2",
+  3: "sm:grid-cols-3",
+  4: "sm:grid-cols-4",
+  5: "sm:grid-cols-5",
+  6: "sm:grid-cols-6",
+};
+
 export const Grid: LayoutComponent = defineComponent({
   name: "Grid",
   description:
-    "Responsive grid container. children is an array of registered components; columns is 1-6; gap: none|xs|sm|md|lg|xl.",
+    "Responsive grid container. children is an array of registered components; columns is 1-6 (single column below the sm breakpoint); gap: none|xs|sm|md|lg|xl.",
   props: GridPropsSchema,
   component: ({ props, renderNode }) => (
     <div
-      className={`grid ${GAP_CLASS[props.gap ?? "md"]}`}
-      style={{ gridTemplateColumns: `repeat(${props.columns}, minmax(0, 1fr))` }}
+      className={cn(
+        "grid grid-cols-1",
+        GRID_COLUMNS_CLASS[props.columns] ?? "sm:grid-cols-2",
+        GAP_CLASS[props.gap ?? "md"],
+      )}
     >
       {renderNode(props.children)}
     </div>

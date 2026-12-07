@@ -28,7 +28,12 @@ export function MetricCard({ label, value, delta, trend }: MetricProps) {
             trend === "down" ? "text-destructive" : "text-muted-foreground",
           )}
         >
-          {trend !== undefined ? <span aria-hidden="true">{TREND_MARK[trend]} </span> : null}
+          {trend !== undefined ? (
+            <>
+              <span aria-hidden="true">{TREND_MARK[trend]} </span>
+              <span className="sr-only">{`trend ${trend}: `}</span>
+            </>
+          ) : null}
           {delta ?? ""}
         </div>
       ) : null}

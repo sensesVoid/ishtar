@@ -2,6 +2,7 @@ import { defineComponent } from "@openuidev/react-lang";
 import { z } from "zod/v4";
 
 import { Button as UiButton } from "@/components/ui/button";
+import { useGenerativeActionOutcome } from "../action-result-context";
 import { ExportTable, FilterTable, RefreshData, SubmitForm } from "../actions";
 import { triggerComponentAction, useOptionalTriggerAction } from "../use-action";
 
@@ -30,11 +31,14 @@ export type ButtonProps = z.infer<typeof ButtonPropsSchema>;
  */
 export function ButtonView({ label, action, variant = "default" }: ButtonProps) {
   const triggerAction = useOptionalTriggerAction();
+  const { pending } = useGenerativeActionOutcome();
   return (
     <UiButton
       type="button"
       variant={variant}
       size="sm"
+      disabled={pending}
+      aria-busy={pending || undefined}
       onClick={() => triggerComponentAction(triggerAction, label, undefined, action)}
     >
       {label}

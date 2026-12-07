@@ -150,7 +150,7 @@
     },
     "Chart": {
       "additionalProperties": false,
-      "description": "A data-only chart. kind: bar|line|area. x is a string array of category labels; series items are {name, values: number[]}; height is 160-480px. No formatter functions or raw chart options.",
+      "description": "A data-only ECharts chart. kind: bar|line|area. x is a string array of category labels; series items are {name, values: number[]}; height is 160-480px. No formatter functions or raw chart options.",
       "properties": {
         "height": {
           "maximum": 480,
@@ -206,7 +206,7 @@
     },
     "DataTable": {
       "additionalProperties": false,
-      "description": "A table with bounded columns and primitive-cell rows (max 500). columns items are {key, label, align?, format?}; rows are objects keyed by column key with string|number|boolean|null cells.",
+      "description": "A sortable/filterable table with bounded columns and primitive-cell rows (max 500). columns items are {key, label, align?, format?}; rows are objects keyed by column key with string|number|boolean|null cells. Sorting is local; filtering dispatches FilterTable when listed in actions, otherwise filters locally. actions may include FilterTable and ExportTable.",
       "properties": {
         "actions": {
           "items": {
@@ -358,7 +358,7 @@
     },
     "Form": {
       "additionalProperties": false,
-      "description": "A schema-driven form. fields items are {name, label, kind, required?, placeholder?, options?, defaultValue?} with kind text|textarea|number|select|multiselect|checkbox|date. No file uploads and no React children.",
+      "description": "A schema-driven form. fields items are {name, label, kind, required?, placeholder?, options?, defaultValue?, minLength?, maxLength?, min?, max?, pattern?} with kind text|textarea|number|select|multiselect|checkbox|date; validation is declarative (required, min/max, minLength/maxLength, pattern, options). No file uploads and no React children.",
       "properties": {
         "fields": {
           "items": {
@@ -386,6 +386,22 @@
               "label": {
                 "type": "string"
               },
+              "max": {
+                "type": "number"
+              },
+              "maxLength": {
+                "maximum": 10000,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "min": {
+                "type": "number"
+              },
+              "minLength": {
+                "maximum": 10000,
+                "minimum": 0,
+                "type": "integer"
+              },
               "name": {
                 "minLength": 1,
                 "type": "string"
@@ -396,6 +412,10 @@
                 },
                 "maxItems": 50,
                 "type": "array"
+              },
+              "pattern": {
+                "maxLength": 500,
+                "type": "string"
               },
               "placeholder": {
                 "type": "string"
@@ -431,7 +451,7 @@
     },
     "Grid": {
       "additionalProperties": false,
-      "description": "Responsive grid container. children is an array of registered components; columns is 1-6; gap: none|xs|sm|md|lg|xl.",
+      "description": "Responsive grid container. children is an array of registered components; columns is 1-6 (single column below the sm breakpoint); gap: none|xs|sm|md|lg|xl.",
       "properties": {
         "children": {
           "items": {
@@ -682,7 +702,7 @@
     },
     "Tabs": {
       "additionalProperties": false,
-      "description": "Tabbed sections with text panels. tabs items are {id, label, text} (1-20). Component content inside tabs belongs to GUI-05.",
+      "description": "Tabbed sections with text panels. tabs items are {id, label, text} (1-20). Selection is keyboard navigable and preserved across re-renders.",
       "properties": {
         "tabs": {
           "items": {
@@ -879,7 +899,7 @@
       "$ref": "#/$defs/Text"
     }
   },
-  "registry_hash": "sha256:4db9bd0a3f407ffaae8c1d60791d5dae2f29e9eea9349217876291ca870c7732",
+  "registry_hash": "sha256:b2384298b7710a88faa22b5dafc480dad2c1079419697b0ef0e080cd5a9b44b8",
   "required": [
     "Stack",
     "Grid",

@@ -16,13 +16,14 @@ fn between<'a>(text: &'a str, open: &str, close: &str) -> &'a str {
 fn embedded_contract_loads_and_hashes_match() {
     let contract = OpenUiContract::embedded();
     // GUI-01 registry hash, pinned so an accidental registry change fails here.
+    // GUI-05 bumped the registry to 1.1.0 (additive Form validation props).
     assert_eq!(
         contract.version.hash,
-        "sha256:4db9bd0a3f407ffaae8c1d60791d5dae2f29e9eea9349217876291ca870c7732"
+        "sha256:b2384298b7710a88faa22b5dafc480dad2c1079419697b0ef0e080cd5a9b44b8"
     );
     assert_eq!(contract.library.registry_hash(), contract.version.hash);
     assert_eq!(contract.registry_hash(), contract.version.hash);
-    assert_eq!(contract.version.registry_version, "1.0.0");
+    assert_eq!(contract.version.registry_version, "1.1.0");
     assert_eq!(contract.version.package, "@openuidev/react-lang");
 }
 

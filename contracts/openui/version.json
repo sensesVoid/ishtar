@@ -1,7 +1,7 @@
 {
-  "generated_at": "2026-12-07T06:12:34.408Z",
-  "hash": "sha256:4db9bd0a3f407ffaae8c1d60791d5dae2f29e9eea9349217876291ca870c7732",
+  "generated_at": "2026-12-07T07:11:24.208Z",
+  "hash": "sha256:b2384298b7710a88faa22b5dafc480dad2c1079419697b0ef0e080cd5a9b44b8",
   "package": "@openuidev/react-lang",
-  "registry_version": "1.0.0",
+  "registry_version": "1.1.0",
   "version": "1.2.1"
 }

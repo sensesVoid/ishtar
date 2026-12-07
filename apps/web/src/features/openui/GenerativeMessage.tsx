@@ -1,6 +1,11 @@
 import { useCallback, useRef, useState } from "react";
 import { Renderer, type LibraryActionEvent, type OpenUIError } from "@openuidev/react-lang";
 
+import {
+  GenerativeActionResultProvider,
+  summarizeActionOutcome,
+  type GenerativeActionOutcome,
+} from "./action-result-context";
 import { CalloutView } from "./components/Callout";
 import { library } from "./library";
 import { OpenUiBoundary, OpenUiSourceDisclosure } from "./OpenUiBoundary";
@@ -126,7 +131,15 @@ export function GenerativeMessage({
   // GUI-04: the default dispatcher POSTs registered backend actions
   // to the validated gateway and records failures for the inline
   // error callout below. A host-supplied onAction takes over fully.
-  const actionClient = useAction(messageId);
+  // GUI-05: successes are recorded too — components read the last
+  // outcome from GenerativeActionResultContext (a FilterTable result
+  // replaces its table's rows; a SubmitForm result confirms a form)
+  // and this host renders the success summary below.
+  const [lastOutcome, setLastOutcome] = useState<GenerativeActionOutcome | null>(null);
+  const actionClient = useAction(messageId, {
+    onResult: ({ action, result }) => setLastOutcome({ action, result }),
+    onError: () => setLastOutcome(null),
+  });
   const actionClientRef = useRef(actionClient);
   actionClientRef.current = actionClient;
 
@@ -193,13 +206,15 @@ export function GenerativeMessage({
             resetKey={throttledResponse}
             onError={reportBoundaryError}
           >
-            <Renderer
-              library={library}
-              response={throttledResponse}
-              isStreaming={isStreaming}
-              onAction={dispatchAction}
-              onError={reportErrors}
-            />
+            <GenerativeActionResultProvider outcome={lastOutcome} pending={actionClient.pending}>
+              <Renderer
+                library={library}
+                response={throttledResponse}
+                isStreaming={isStreaming}
+                onAction={dispatchAction}
+                onError={reportErrors}
+              />
+            </GenerativeActionResultProvider>
           </OpenUiBoundary>
           {actionClient.error ? (
             <div data-testid="generative-action-error">
@@ -211,6 +226,14 @@ export function GenerativeMessage({
                     ? `${actionClient.error.message} (${actionClient.error.path})`
                     : actionClient.error.message
                 }
+              />
+            </div>
+          ) : lastOutcome ? (
+            <div data-testid="generative-action-success">
+              <CalloutView
+                tone="success"
+                title="Action completed"
+                text={summarizeActionOutcome(lastOutcome)}
               />
             </div>
           ) : null}

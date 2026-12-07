@@ -27,7 +27,7 @@ const TONE_CLASS: Record<NonNullable<TextProps["tone"]>, string> = {
 
 export function TextView({ text, as = "p", tone = "default" }: TextProps) {
   const Tag = as;
-  return <Tag className={cn(AS_CLASS[as], TONE_CLASS[tone])}>{text}</Tag>;
+  return <Tag className={cn("break-words", AS_CLASS[as], TONE_CLASS[tone])}>{text}</Tag>;
 }
 
 export const Text = defineComponent({
