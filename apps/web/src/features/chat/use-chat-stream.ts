@@ -70,6 +70,17 @@ function nextOrdinal(parts: MessagePart[]): number {
   return parts.reduce((max, part) => Math.max(max, part.ordinal + 1), 0);
 }
 
+/**
+ * Part type a `message.delta` accumulates into. `openui` deltas keep
+ * their type (GUI-03) so the transcript renders them through the
+ * streaming renderer instead of as markdown text.
+ */
+function deltaPartType(data: ChatEventData): MessagePart["part_type"] {
+  return data.part_type === "reasoning" || data.part_type === "openui"
+    ? data.part_type
+    : "text";
+}
+
 function partContent(part: MessagePart): Record<string, unknown> {
   const content = part.content;
   return content != null && typeof content === "object" && !Array.isArray(content)
@@ -104,7 +115,7 @@ function applyDelta(
       id: data.part_id ?? crypto.randomUUID(),
       message_id: messageId,
       ordinal: 0,
-      part_type: data.part_type === "reasoning" ? "reasoning" : "text",
+      part_type: deltaPartType(data),
       content: { text: delta, status: "streaming" },
       created_at: occurredAt,
     };
@@ -124,7 +135,7 @@ function applyDelta(
     return [...messages, synthesized];
   }
   return mapMessage(messages, messageId, (message) => {
-    const type = data.part_type === "reasoning" ? "reasoning" : "text";
+    const type = deltaPartType(data);
     const existing = data.part_id
       ? message.parts.find((part) => part.id === data.part_id)
       : undefined;

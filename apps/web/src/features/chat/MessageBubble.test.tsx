@@ -113,6 +113,38 @@ describe("MessageBubble markdown", () => {
     expect(screen.getByText(/README\.md/)).toBeVisible();
   });
 
+  it("renders a persisted openui part through the streaming renderer (GUI-03)", () => {
+    const source = [
+      'root = Stack([title, m], "md")',
+      'title = Text("Generated dashboard", "h1", "default")',
+      'm = Metric("Projects", "3")',
+    ].join("\n");
+
+    render(
+      <MessageBubble
+        message={makeMessage({
+          parts: [
+            {
+              id: "0192f0c0-0000-7000-8000-0000000000c7",
+              message_id: MESSAGE_ID,
+              ordinal: 0,
+              part_type: "openui",
+              content: { text: source, status: "completed" },
+              created_at: "2026-12-07T10:00:00Z",
+            },
+          ],
+        })}
+      />,
+    );
+
+    expect(screen.getByTestId("openui-part")).toBeVisible();
+    expect(screen.getByText("Generated dashboard")).toBeVisible();
+    expect(screen.getByText("Projects")).toBeVisible();
+    expect(
+      screen.queryByText("Generated interface (OpenUI arrives in Phase 2)."),
+    ).toBeNull();
+  });
+
   it("shows the streaming caret and an error part with retry", async () => {
     const user = userEvent.setup();
     const onRetry = vi.fn();
