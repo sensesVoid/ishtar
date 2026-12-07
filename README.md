@@ -1,3 +1,5 @@
+![ISHTAR banner](Ishtar.png)
+
 # ISHTAR
 
 ISHTAR is a local-first control plane for AI-assisted work: a Rust API and
