@@ -6,7 +6,9 @@ use anyhow::Context;
 use ishtar_api::{AppState, init_tracing, router};
 use ishtar_core::config::{Environment, Settings};
 use ishtar_core::ports::ModelGateway;
-use ishtar_database::{PgProjectRepository, PgReadiness, PgSessionRepository, migrate};
+use ishtar_database::{
+    PgMessageRepository, PgProjectRepository, PgReadiness, PgSessionRepository, migrate,
+};
 use ishtar_events::{EventBus, PgEventStore};
 use ishtar_models::{OpenCodeGateway, OpenCodeGatewayConfig};
 use sqlx::postgres::PgPoolOptions;
@@ -58,6 +60,7 @@ async fn main() -> anyhow::Result<()> {
         Arc::new(PgReadiness::new(pool.clone())),
         Arc::new(PgProjectRepository::new(pool.clone(), bus.clone())),
         Arc::new(PgSessionRepository::new(pool.clone(), bus.clone())),
+        Arc::new(PgMessageRepository::new(pool.clone(), bus.clone())),
         gateway,
         events,
         bus,

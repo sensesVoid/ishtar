@@ -20,6 +20,15 @@ pub trait SessionRepository: Send + Sync {
     /// A duplicate `opencode_session_id` is a [`RepoError::Conflict`].
     async fn create(&self, new: NewSession) -> Result<Session, RepoError>;
     async fn get(&self, id: Uuid) -> Result<Option<Session>, RepoError>;
+    /// Find a session by its OpenCode session id (the gateway-event
+    /// routing key for COR-03). The default keeps existing fakes compiling;
+    /// the Postgres repository overrides it.
+    async fn get_by_opencode_session_id(
+        &self,
+        _opencode_session_id: &str,
+    ) -> Result<Option<Session>, RepoError> {
+        Ok(None)
+    }
     /// List sessions, newest first. `status = None` hides archived sessions;
     /// an explicit status (including `archived`) filters exactly.
     async fn list(

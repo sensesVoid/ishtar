@@ -9,7 +9,18 @@
 use ishtar_core::{GatewayEvent, GatewayEventKind};
 use serde_json::Value;
 
-/// Event types requested from `GET /api/event?types=...`.
+/// Event types requested from `GET /api/event` as repeated `types=`
+/// query parameters (one per type).
+///
+/// Live finding (OpenCode 2.4.3, probed 2026-12-07): the server rejects a
+/// comma-joined single `types=a,b,c` parameter with `400
+/// InvalidRequestError` (it validates the whole string as one enum
+/// value), and it rejects `session.usage.recorded`, which does not exist
+/// in its event enum — the usage event is `session.usage.updated`.
+/// Repeated `types=` parameters with the names below are accepted (200).
+/// The full server enum also includes e.g. `session.step.*`,
+/// `session.inbox.*`, `session.usage.updated`, `mcp.*`, and `server.*`;
+/// only the chat-relevant subset is requested here.
 pub const EVENT_TYPES: &[&str] = &[
     "session.created",
     "session.execution.started",
@@ -28,7 +39,7 @@ pub const EVENT_TYPES: &[&str] = &[
     "session.tool.failed",
     "permission.asked",
     "permission.replied",
-    "session.usage.recorded",
+    "session.usage.updated",
 ];
 
 /// Map a raw OpenCode event type to its normalized kind.
@@ -59,7 +70,9 @@ pub fn kind_for(raw_type: &str) -> GatewayEventKind {
         "session.execution.interrupted" | "session.interrupted" => {
             GatewayEventKind::ExecutionInterrupted
         }
-        "session.usage.recorded" | "session.usage" => GatewayEventKind::UsageRecorded,
+        "session.usage.updated" | "session.usage.recorded" | "session.usage" => {
+            GatewayEventKind::UsageRecorded
+        }
         other => GatewayEventKind::Unknown(other.to_owned()),
     }
 }
@@ -182,6 +195,7 @@ mod tests {
                 "session.execution.interrupted",
                 GatewayEventKind::ExecutionInterrupted,
             ),
+            ("session.usage.updated", GatewayEventKind::UsageRecorded),
             ("session.usage.recorded", GatewayEventKind::UsageRecorded),
         ];
         for (raw, expected) in cases {

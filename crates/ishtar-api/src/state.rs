@@ -10,8 +10,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ishtar_core::config::Settings;
-use ishtar_core::ports::{EventStore, ModelGateway, ProjectRepository, SessionRepository};
-use ishtar_core::services::SessionService;
+use ishtar_core::ports::{
+    EventStore, MessageRepository, ModelGateway, ProjectRepository, SessionRepository,
+};
+use ishtar_core::services::{ChatService, SessionService};
 use ishtar_events::EventBus;
 
 pub use ishtar_core::ports::Readiness;
@@ -39,6 +41,7 @@ pub struct AppState {
     readiness: Arc<dyn Readiness>,
     projects: Arc<dyn ProjectRepository>,
     sessions: Arc<dyn SessionRepository>,
+    messages: Arc<dyn MessageRepository>,
     gateway: Arc<dyn ModelGateway>,
     events: Arc<dyn EventStore>,
     bus: EventBus,
@@ -46,11 +49,15 @@ pub struct AppState {
 }
 
 impl AppState {
+    // Composition roots wire every port explicitly; the argument list is
+    // the wiring checklist.
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         settings: Settings,
         readiness: Arc<dyn Readiness>,
         projects: Arc<dyn ProjectRepository>,
         sessions: Arc<dyn SessionRepository>,
+        messages: Arc<dyn MessageRepository>,
         gateway: Arc<dyn ModelGateway>,
         events: Arc<dyn EventStore>,
         bus: EventBus,
@@ -60,6 +67,7 @@ impl AppState {
             readiness,
             projects,
             sessions,
+            messages,
             gateway,
             events,
             bus,
@@ -83,6 +91,15 @@ impl AppState {
         )
     }
 
+    /// The chat streaming use case, assembled from the ports in state.
+    pub fn chat_service(&self) -> ChatService {
+        ChatService::new(
+            Arc::clone(&self.sessions),
+            Arc::clone(&self.messages),
+            Arc::clone(&self.gateway),
+        )
+    }
+
     pub fn readiness(&self) -> Arc<dyn Readiness> {
         Arc::clone(&self.readiness)
     }
@@ -93,6 +110,10 @@ impl AppState {
 
     pub fn sessions(&self) -> Arc<dyn SessionRepository> {
         Arc::clone(&self.sessions)
+    }
+
+    pub fn messages(&self) -> Arc<dyn MessageRepository> {
+        Arc::clone(&self.messages)
     }
 
     pub fn gateway(&self) -> Arc<dyn ModelGateway> {

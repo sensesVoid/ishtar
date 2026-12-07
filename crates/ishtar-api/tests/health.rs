@@ -8,13 +8,16 @@ use ishtar_api::{AppState, Readiness, StaticReadiness, router};
 use ishtar_core::config::Settings;
 use ishtar_core::ports::{
     CreateGatewaySession, EventError, EventStore, GatewayError, GatewayEvent, GatewayHealth,
-    GatewayMessage, GatewayPrompt, GatewaySession, InstructionEntry, ModelGateway, ModelSummary,
-    NewEvent, ProjectRepository, PromptReceipt, ProviderSummary, RepoError, SessionRepository,
+    GatewayMessage, GatewayPrompt, GatewaySession, InstructionEntry, MessageRepository,
+    MirroredMessage, ModelGateway, ModelSummary, NewEvent, ProjectRepository, PromptReceipt,
+    ProviderSummary, RepoError, SessionRepository,
 };
+use ishtar_domain::message::{Message, MessagePart, MessageWithParts, NewMessage, PartType};
 use ishtar_domain::project::{NewProject, Project};
 use ishtar_domain::session::{NewSession, Session, SessionStatus};
 use ishtar_events::EventBus;
 use ishtar_protocol::EventEnvelope;
+use serde_json::Value;
 use tower::ServiceExt;
 use uuid::Uuid;
 
@@ -109,6 +112,114 @@ impl SessionRepository for NoSessions {
     }
 }
 
+/// Messages are irrelevant to health/readiness; this stub keeps `AppState`
+/// constructible without a database.
+struct NoMessages;
+
+#[async_trait::async_trait]
+impl MessageRepository for NoMessages {
+    async fn create_message(&self, _new: NewMessage) -> Result<Message, RepoError> {
+        Err(RepoError::Database("no messages in health tests".into()))
+    }
+
+    async fn get_message(&self, _id: Uuid) -> Result<Option<Message>, RepoError> {
+        Ok(None)
+    }
+
+    async fn get_message_with_parts(
+        &self,
+        _id: Uuid,
+    ) -> Result<Option<MessageWithParts>, RepoError> {
+        Ok(None)
+    }
+
+    async fn list_messages(&self, _session_id: Uuid) -> Result<Vec<MessageWithParts>, RepoError> {
+        Ok(Vec::new())
+    }
+
+    async fn get_by_opencode_message_id(
+        &self,
+        _session_id: Uuid,
+        _opencode_message_id: &str,
+    ) -> Result<Option<Message>, RepoError> {
+        Ok(None)
+    }
+
+    async fn bind_opencode_message_id(
+        &self,
+        _message_id: Uuid,
+        _opencode_message_id: &str,
+        _model_provider: Option<String>,
+        _model_id: Option<String>,
+    ) -> Result<Message, RepoError> {
+        Err(RepoError::Database("no messages in health tests".into()))
+    }
+
+    async fn latest_streaming_assistant(
+        &self,
+        _session_id: Uuid,
+    ) -> Result<Option<Message>, RepoError> {
+        Ok(None)
+    }
+
+    async fn append_delta(
+        &self,
+        _message_id: Uuid,
+        _part_type: PartType,
+        _source_ordinal: Option<i64>,
+        _delta: &str,
+    ) -> Result<MessagePart, RepoError> {
+        Err(RepoError::Database("no messages in health tests".into()))
+    }
+
+    async fn finalize_part(
+        &self,
+        _message_id: Uuid,
+        _part_type: PartType,
+        _source_ordinal: Option<i64>,
+        _final_text: Option<&str>,
+    ) -> Result<MessagePart, RepoError> {
+        Err(RepoError::Database("no messages in health tests".into()))
+    }
+
+    async fn complete_message(&self, _message_id: Uuid) -> Result<bool, RepoError> {
+        Err(RepoError::Database("no messages in health tests".into()))
+    }
+
+    async fn upsert_tool_part(
+        &self,
+        _message_id: Uuid,
+        _tool_call_id: Option<&str>,
+        _name: Option<&str>,
+        _input: Option<Value>,
+        _status: &str,
+        _output: Option<Value>,
+        _error: Option<String>,
+    ) -> Result<MessagePart, RepoError> {
+        Err(RepoError::Database("no messages in health tests".into()))
+    }
+
+    async fn mark_failed(
+        &self,
+        _message_id: Uuid,
+        _error: Option<String>,
+    ) -> Result<bool, RepoError> {
+        Err(RepoError::Database("no messages in health tests".into()))
+    }
+
+    async fn mark_interrupted(&self, _message_id: Uuid) -> Result<bool, RepoError> {
+        Err(RepoError::Database("no messages in health tests".into()))
+    }
+
+    async fn mirror_message(
+        &self,
+        _session_id: Uuid,
+        _mirrored: MirroredMessage,
+    ) -> Result<Message, RepoError> {
+        Err(RepoError::Database("no messages in health tests".into()))
+    }
+}
+
 /// The gateway is irrelevant to health/readiness; this stub keeps
 /// `AppState` constructible without OpenCode.
 struct StubGateway {
@@ -177,6 +288,7 @@ fn state(readiness: Arc<dyn Readiness>) -> AppState {
         readiness,
         Arc::new(NoProjects),
         Arc::new(NoSessions),
+        Arc::new(NoMessages),
         Arc::new(StubGateway::new()),
         Arc::new(NoEvents),
         EventBus::new(),

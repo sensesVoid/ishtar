@@ -16,7 +16,9 @@ use ishtar_core::ports::{
     GatewayPrompt, GatewaySession, InstructionEntry, ModelGateway, ModelSummary, NewEvent,
     PromptReceipt, ProviderSummary,
 };
-use ishtar_database::{MIGRATOR, PgProjectRepository, PgReadiness, PgSessionRepository};
+use ishtar_database::{
+    MIGRATOR, PgMessageRepository, PgProjectRepository, PgReadiness, PgSessionRepository,
+};
 use ishtar_events::{EventBus, PgEventStore};
 use ishtar_protocol::AggregateRef;
 use serde_json::json;
@@ -104,12 +106,14 @@ async fn setup(pool: PgPool, heartbeat: Duration) -> (AppState, Arc<PgEventStore
     let readiness = Arc::new(PgReadiness::new(pool.clone()));
     let projects = Arc::new(PgProjectRepository::new(pool.clone(), bus.clone()));
     let sessions = Arc::new(PgSessionRepository::new(pool.clone(), bus.clone()));
+    let messages = Arc::new(PgMessageRepository::new(pool.clone(), bus.clone()));
 
     let state = AppState::new(
         settings(),
         readiness,
         projects,
         sessions,
+        messages,
         Arc::new(StubGateway::new()),
         store.clone(),
         bus,
