@@ -26,6 +26,21 @@ const project: Project = {
   archived_at: null,
 };
 
+const artifact = {
+  id: "0192f0c0-0000-7000-8000-0000000000b1",
+  project_id: PROJECT_ID,
+  name: "research-notes.txt",
+  kind: "text",
+  mime: "text/plain",
+  size: 15,
+  sha256: "fe6ad633adbe0867d26cd0620978e74f605dc53d853cee4ff111b11a54ee4954",
+  current_version: 1,
+  created_by: "user",
+  created_at: "2026-12-07T09:00:00Z",
+  updated_at: "2026-12-07T09:00:00Z",
+  deleted_at: null,
+};
+
 const session: Session = {
   id: SESSION_ID,
   project_id: PROJECT_ID,
@@ -54,6 +69,9 @@ function installFake() {
     http.get(`/api/v1/projects/${PROJECT_ID}`, () => HttpResponse.json(calls.current)),
     http.get(`/api/v1/projects/${PROJECT_ID}/sessions`, () =>
       HttpResponse.json({ items: [session], next_cursor: null }),
+    ),
+    http.get(`/api/v1/projects/${PROJECT_ID}/artifacts`, () =>
+      HttpResponse.json({ items: [artifact], next_cursor: null }),
     ),
     http.patch(`/api/v1/projects/${PROJECT_ID}`, async ({ request }) => {
       const body = (await request.json()) as Record<string, unknown>;
@@ -104,12 +122,13 @@ describe("ProjectDetailPage", () => {
     expect(instructions).toHaveValue("Cite sources.");
     expect(screen.getByLabelText("Name")).toHaveValue("Q1 Research");
 
-    // Sessions and the COR-06 artifacts placeholder render.
+    // Sessions and the project's artifacts render (COR-06).
     expect(screen.getByRole("link", { name: "Research chat" })).toHaveAttribute(
       "href",
       `/chat/${SESSION_ID}`,
     );
-    expect(screen.getByText(/Artifact upload arrives in COR-06/)).toBeVisible();
+    expect(await screen.findByText("research-notes.txt")).toBeVisible();
+    expect(screen.getByLabelText("Upload artifact")).toBeInTheDocument();
 
     // A live project event shows up in recent events.
     await act(async () => {

@@ -1,8 +1,9 @@
 import { useState, type FormEvent, type KeyboardEvent } from "react";
 import { Paperclip, Send, Square } from "lucide-react";
 
-import { Button } from "@/components/ui/button";
+import { Button, buttonVariants } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
+import { cn } from "@/lib/utils";
 
 export interface ComposerProps {
   /** A turn is streaming: the textarea and Send are disabled, Stop is offered. */
@@ -13,12 +14,20 @@ export interface ComposerProps {
   stopPending?: boolean;
   onSend: (text: string) => void | Promise<void>;
   onStop: () => void | Promise<void>;
+  /**
+   * When wired (COR-06), the paperclip saves the picked file as an artifact
+   * (in the session's project when there is one). Files are not attached to
+   * the prompt itself in Phase 1.
+   */
+  onAttachFile?: (file: File) => void | Promise<void>;
+  attachPending?: boolean;
 }
 
 /**
  * Chat composer (COR-04): Enter sends, Shift+Enter inserts a newline.
  * While the model streams the textarea is disabled and Stop replaces
- * Send; the attachment button is wired up with artifacts in COR-06.
+ * Send; the paperclip uploads an artifact when `onAttachFile` is wired
+ * (COR-06).
  */
 export function Composer({
   streaming,
@@ -27,6 +36,8 @@ export function Composer({
   stopPending = false,
   onSend,
   onStop,
+  onAttachFile,
+  attachPending = false,
 }: ComposerProps) {
   const [text, setText] = useState("");
   // Disabled while streaming, and briefly while a Stop request is in
@@ -57,16 +68,42 @@ export function Composer({
   return (
     <form onSubmit={handleSubmit} className="space-y-2" noValidate>
       <div className="flex items-end gap-2">
-        <Button
-          type="button"
-          variant="ghost"
-          size="icon"
-          disabled
-          aria-label="Attach file"
-          title="Attachments arrive with artifacts (COR-06)"
-        >
-          <Paperclip className="h-4 w-4" />
-        </Button>
+        {onAttachFile ? (
+          <label
+            className={cn(
+              buttonVariants({ variant: "ghost", size: "icon" }),
+              "cursor-pointer text-muted-foreground",
+              (disabled || attachPending) && "pointer-events-none opacity-50",
+            )}
+            title="Attach a file as an artifact"
+          >
+            <Paperclip className="h-4 w-4" />
+            <input
+              type="file"
+              className="sr-only"
+              aria-label="Attach file"
+              disabled={disabled || attachPending}
+              onChange={(event) => {
+                const file = event.target.files?.[0];
+                event.target.value = "";
+                if (file) {
+                  void onAttachFile(file);
+                }
+              }}
+            />
+          </label>
+        ) : (
+          <Button
+            type="button"
+            variant="ghost"
+            size="icon"
+            disabled
+            aria-label="Attach file"
+            title="Attachments arrive with artifacts (COR-06)"
+          >
+            <Paperclip className="h-4 w-4" />
+          </Button>
+        )}
         <Textarea
           value={text}
           onChange={(event) => setText(event.target.value)}

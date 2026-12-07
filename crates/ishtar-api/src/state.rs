@@ -2,13 +2,17 @@
 //! repository ports, the model gateway port, and the durable event log the
 //! handlers depend on.
 //!
-//! Only port traits (`Arc<dyn …>`) appear here — concrete adapters
-//! (`PgSessionRepository`, `OpenCodeGateway`, …) are wired in the composition
-//! root (`apps/api`), keeping `ishtar-api` free of adapter dependencies.
+//! Port traits (`Arc<dyn …>`) appear here for repositories and the gateway —
+//! concrete adapters (`PgSessionRepository`, `OpenCodeGateway`, …) are wired
+//! in the composition root (`apps/api`). The artifact use case is held as the
+//! concrete `ishtar_artifacts::ArtifactService` (itself built over ports),
+//! matching the architecture crate map where `ishtar-artifacts` owns the
+//! metadata service.
 
 use std::sync::Arc;
 use std::time::Duration;
 
+use ishtar_artifacts::ArtifactService;
 use ishtar_core::config::Settings;
 use ishtar_core::ports::{
     EventStore, MessageRepository, ModelGateway, ProjectRepository, SessionRepository,
@@ -43,6 +47,7 @@ pub struct AppState {
     sessions: Arc<dyn SessionRepository>,
     messages: Arc<dyn MessageRepository>,
     gateway: Arc<dyn ModelGateway>,
+    artifacts: Arc<ArtifactService>,
     events: Arc<dyn EventStore>,
     bus: EventBus,
     sse_heartbeat: Duration,
@@ -59,6 +64,7 @@ impl AppState {
         sessions: Arc<dyn SessionRepository>,
         messages: Arc<dyn MessageRepository>,
         gateway: Arc<dyn ModelGateway>,
+        artifacts: Arc<ArtifactService>,
         events: Arc<dyn EventStore>,
         bus: EventBus,
     ) -> Self {
@@ -69,6 +75,7 @@ impl AppState {
             sessions,
             messages,
             gateway,
+            artifacts,
             events,
             bus,
             sse_heartbeat: DEFAULT_SSE_HEARTBEAT,
@@ -123,6 +130,11 @@ impl AppState {
 
     pub fn gateway(&self) -> Arc<dyn ModelGateway> {
         Arc::clone(&self.gateway)
+    }
+
+    /// The artifact upload/version/read use case (COR-06).
+    pub fn artifacts(&self) -> Arc<ArtifactService> {
+        Arc::clone(&self.artifacts)
     }
 
     pub fn events(&self) -> Arc<dyn EventStore> {

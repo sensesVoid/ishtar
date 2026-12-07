@@ -15,7 +15,7 @@ use ishtar_core::config::{Environment, Settings};
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::prelude::*;
 
-use crate::routes::{events, health, messages, models, projects, sessions};
+use crate::routes::{artifacts, events, health, messages, models, projects, sessions};
 
 /// Build the API router.
 ///
@@ -52,6 +52,29 @@ pub fn router(state: AppState) -> Router {
             "/api/v1/projects/{id}/sessions",
             get(sessions::list_for_project),
         )
+        .route(
+            "/api/v1/projects/{id}/artifacts",
+            get(artifacts::list_for_project),
+        )
+        .route(
+            "/api/v1/artifacts",
+            get(artifacts::list).post(artifacts::upload),
+        )
+        .route("/api/v1/artifacts/{id}", get(artifacts::get))
+        .route(
+            "/api/v1/artifacts/{id}/versions",
+            get(artifacts::versions).post(artifacts::add_version),
+        )
+        .route(
+            "/api/v1/artifacts/{id}/versions/{version}/download",
+            get(artifacts::download_version),
+        )
+        .route(
+            "/api/v1/artifacts/{id}/versions/{version}/preview",
+            get(artifacts::preview_version),
+        )
+        .route("/api/v1/artifacts/{id}/download", get(artifacts::download))
+        .route("/api/v1/artifacts/{id}/preview", get(artifacts::preview))
         .route(
             "/api/v1/sessions/{id}/messages",
             get(messages::list).post(messages::prompt),

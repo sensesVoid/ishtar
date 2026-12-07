@@ -9,6 +9,7 @@ import { Button } from "@/components/ui/button";
 import { ApiError } from "@/lib/api";
 
 import { listProjects } from "@/features/projects/api";
+import { uploadArtifact } from "@/features/artifacts/api";
 import { getSession, listModelCatalogue, listSessions } from "@/features/chat/api";
 import { Composer } from "@/features/chat/Composer";
 import { ModelPicker } from "@/features/chat/ModelPicker";
@@ -158,6 +159,22 @@ export function ChatPage() {
     }
   }
 
+  // The composer's paperclip saves the file as an artifact in the session's
+  // project (unfiled when the session has none) — Phase 1 does not attach
+  // files to the prompt itself (COR-06).
+  async function handleAttach(file: File) {
+    try {
+      const artifact = await uploadArtifact(file, session?.project_id);
+      toast.success(`Saved artifact “${artifact.name}”`);
+      void queryClient.invalidateQueries({
+        queryKey: ["project-artifacts", session?.project_id ?? ""],
+      });
+      void queryClient.invalidateQueries({ queryKey: ["artifacts"] });
+    } catch (error) {
+      toast.error(errorMessage(error, "Could not upload the file."));
+    }
+  }
+
   const providers = catalogue.data?.providers ?? [];
   const models = catalogue.data?.items ?? [];
 
@@ -260,6 +277,7 @@ export function ChatPage() {
             stopPending={chat.isStopping}
             onSend={handleSend}
             onStop={handleStop}
+            onAttachFile={sessionId != null ? handleAttach : undefined}
           />
         </div>
       </section>

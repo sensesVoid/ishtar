@@ -11,6 +11,7 @@ chrono.workspace = true
 async-stream.workspace = true
 async-trait.workspace = true
 axum.workspace = true
+ishtar-artifacts = { path = "../ishtar-artifacts" }
 ishtar-core = { path = "../ishtar-core" }
 ishtar-domain = { path = "../ishtar-domain" }
 ishtar-events = { path = "../ishtar-events" }
@@ -25,6 +26,7 @@ uuid.workspace = true
 
 [dev-dependencies]
 http-body-util = "0.1"
+ishtar-artifacts = { path = "../ishtar-artifacts" }
 ishtar-database = { path = "../ishtar-database" }
 sqlx.workspace = true
 tower = { workspace = true, features = ["util"] }

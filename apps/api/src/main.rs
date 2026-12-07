@@ -4,10 +4,12 @@ use std::sync::Arc;
 
 use anyhow::Context;
 use ishtar_api::{AppState, init_tracing, router};
+use ishtar_artifacts::{ArtifactService, FsBlobStore};
 use ishtar_core::config::{Environment, Settings};
 use ishtar_core::ports::ModelGateway;
 use ishtar_database::{
-    PgMessageRepository, PgProjectRepository, PgReadiness, PgSessionRepository, migrate,
+    PgArtifactRepository, PgMessageRepository, PgProjectRepository, PgReadiness,
+    PgSessionRepository, migrate,
 };
 use ishtar_events::{EventBus, PgEventStore};
 use ishtar_models::{OpenCodeGateway, OpenCodeGatewayConfig};
@@ -55,13 +57,23 @@ async fn main() -> anyhow::Result<()> {
         .with_context(|| "failed to create the OpenCode gateway")?;
     let gateway: Arc<dyn ModelGateway> = Arc::new(gateway);
 
+    // The artifact service (COR-06): Postgres metadata via
+    // `PgArtifactRepository`, bytes via `FsBlobStore` under `ISHTAR_DATA_DIR`.
+    let projects = Arc::new(PgProjectRepository::new(pool.clone(), bus.clone()));
+    let artifacts = Arc::new(ArtifactService::new(
+        Arc::new(PgArtifactRepository::new(pool.clone(), bus.clone())),
+        Arc::new(FsBlobStore::new(settings.data_dir.clone())),
+        projects.clone(),
+    ));
+
     let state = AppState::new(
         settings,
         Arc::new(PgReadiness::new(pool.clone())),
-        Arc::new(PgProjectRepository::new(pool.clone(), bus.clone())),
+        projects,
         Arc::new(PgSessionRepository::new(pool.clone(), bus.clone())),
         Arc::new(PgMessageRepository::new(pool.clone(), bus.clone())),
         gateway,
+        artifacts,
         events,
         bus,
     );

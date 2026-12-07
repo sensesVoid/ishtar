@@ -1,0 +1,20 @@
+[package]
+name = "ishtar-artifacts"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+ishtar-core = { path = "../ishtar-core" }
+ishtar-domain = { path = "../ishtar-domain" }
+sha2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+ishtar-core = { path = "../ishtar-core" }
+tokio.workspace = true
+uuid.workspace = true
