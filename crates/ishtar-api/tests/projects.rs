@@ -7,6 +7,7 @@ use axum::http::{Request, StatusCode};
 use ishtar_api::{AppState, router};
 use ishtar_core::config::Settings;
 use ishtar_database::{MIGRATOR, PgProjectRepository, PgReadiness};
+use ishtar_events::{EventBus, PgEventStore};
 use sqlx::PgPool;
 use tower::ServiceExt;
 
@@ -20,8 +21,10 @@ fn settings() -> Settings {
 
 fn state(pool: PgPool) -> AppState {
     let readiness = Arc::new(PgReadiness::new(pool.clone()));
-    let projects = Arc::new(PgProjectRepository::new(pool));
-    AppState::new(settings(), readiness, projects)
+    let projects = Arc::new(PgProjectRepository::new(pool.clone()));
+    let bus = EventBus::new();
+    let events = Arc::new(PgEventStore::new(pool, bus.clone()));
+    AppState::new(settings(), readiness, projects, events, bus)
 }
 
 async fn body_json(response: axum::response::Response) -> serde_json::Value {

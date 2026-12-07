@@ -6,5 +6,11 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+async-trait.workspace = true
+chrono.workspace = true
 ishtar-core = { path = "../ishtar-core" }
-ishtar-database = { path = "../ishtar-database" }
+ishtar-protocol = { path = "../ishtar-protocol" }
+serde_json.workspace = true
+sqlx.workspace = true
+tokio.workspace = true
+uuid.workspace = true

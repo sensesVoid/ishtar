@@ -6,8 +6,10 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use ishtar_api::{AppState, Readiness, StaticReadiness, router};
 use ishtar_core::config::Settings;
-use ishtar_core::ports::{ProjectRepository, RepoError};
+use ishtar_core::ports::{EventError, EventStore, NewEvent, ProjectRepository, RepoError};
 use ishtar_domain::project::{NewProject, Project};
+use ishtar_events::EventBus;
+use ishtar_protocol::EventEnvelope;
 use tower::ServiceExt;
 use uuid::Uuid;
 
@@ -38,8 +40,29 @@ impl ProjectRepository for NoProjects {
     }
 }
 
+/// Events are irrelevant to health/readiness; this stub keeps `AppState`
+/// constructible without a database.
+struct NoEvents;
+
+#[async_trait::async_trait]
+impl EventStore for NoEvents {
+    async fn append(&self, _draft: NewEvent) -> Result<EventEnvelope, EventError> {
+        Err(EventError::Database("no events in health tests".into()))
+    }
+
+    async fn after(&self, _seq: i64, _limit: usize) -> Result<Vec<EventEnvelope>, EventError> {
+        Ok(Vec::new())
+    }
+}
+
 fn state(readiness: Arc<dyn Readiness>) -> AppState {
-    AppState::new(settings(), readiness, Arc::new(NoProjects))
+    AppState::new(
+        settings(),
+        readiness,
+        Arc::new(NoProjects),
+        Arc::new(NoEvents),
+        EventBus::new(),
+    )
 }
 
 async fn body_json(response: axum::response::Response) -> serde_json::Value {

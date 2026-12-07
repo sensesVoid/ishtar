@@ -4,4 +4,6 @@
 pub mod config;
 pub mod ports;
 
-pub use ports::{ProjectRepository, Readiness, RepoError, SessionRepository};
+pub use ports::{
+    EventError, EventStore, NewEvent, ProjectRepository, Readiness, RepoError, SessionRepository,
+};

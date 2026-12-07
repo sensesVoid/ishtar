@@ -6,6 +6,7 @@ use anyhow::Context;
 use ishtar_api::{AppState, init_tracing, router};
 use ishtar_core::config::{Environment, Settings};
 use ishtar_database::{PgProjectRepository, PgReadiness, migrate};
+use ishtar_events::{EventBus, PgEventStore};
 use sqlx::postgres::PgPoolOptions;
 
 #[tokio::main]
@@ -38,10 +39,18 @@ async fn main() -> anyhow::Result<()> {
     }
 
     let bind_addr = settings.bind_addr;
+
+    // The event bus fans out live events; the store persists then publishes, so
+    // a subscriber that connects before an append sees it without a replay.
+    let bus = EventBus::new();
+    let events = Arc::new(PgEventStore::new(pool.clone(), bus.clone()));
+
     let state = AppState::new(
         settings,
         Arc::new(PgReadiness::new(pool.clone())),
         Arc::new(PgProjectRepository::new(pool)),
+        events,
+        bus,
     );
 
     let listener = tokio::net::TcpListener::bind(bind_addr)
