@@ -351,6 +351,18 @@ impl ModelGateway for OpenCodeGateway {
         })
     }
 
+    async fn reply_permission(
+        &self,
+        session_id: &str,
+        request_id: &str,
+        decision: &str,
+    ) -> Result<(), GatewayError> {
+        // Disambiguate from this adapter's inherent `reply_permission`
+        // (which accepts `once|always|reject`); the port-level API
+        // shares the verified OpenCode route + payload shape.
+        OpenCodeGateway::reply_permission(self, session_id, request_id, decision).await
+    }
+
     async fn interrupt(&self, session_id: &str) -> Result<(), GatewayError> {
         let path = format!("/api/session/{}/interrupt", encode_segment(session_id));
         self.send_empty(Method::POST, &path, Some(&json!({}))).await

@@ -265,6 +265,25 @@ pub trait ModelGateway: Send + Sync {
         request: GatewayPrompt,
     ) -> Result<PromptReceipt, GatewayError>;
     async fn interrupt(&self, session_id: &str) -> Result<(), GatewayError>;
+    /// AGT-05: reply to an OpenCode `permission.asked` request.
+    /// `decision` is `once` | `always` | `reject`; AGT-05 uses only
+    /// `once` (approve_once) and `reject`. `session_id` is the
+    /// OpenCode session id; `request_id` the permission `requestID`
+    /// (possibly nested in the original event's `payload`).
+    /// Default: explicitly unavailable (no invented routes); the
+    /// pinned OpenCode adapter implements the verified
+    /// `POST /api/session/{id}/permission/{requestID}/reply` route.
+    async fn reply_permission(
+        &self,
+        session_id: &str,
+        request_id: &str,
+        decision: &str,
+    ) -> Result<(), GatewayError> {
+        let _ = (session_id, request_id, decision);
+        Err(GatewayError::Unavailable(
+            "permission replies are not supported by this gateway".to_owned(),
+        ))
+    }
     async fn messages(&self, session_id: &str) -> Result<Vec<GatewayMessage>, GatewayError>;
     async fn set_instructions(
         &self,

@@ -18,7 +18,7 @@ use ishtar_database::{
 use ishtar_domain::task::{ExecutionStatus, Task, TaskStatus};
 use ishtar_events::EventBus;
 use ishtar_orchestrator::{
-    ClaimedStart, EventStoreEventSink, ExecutionEventSink, NoopSinks, PgExecutionEventSink,
+    ClaimedStart, EventStoreEventSink, ExecutionEventSink, PgApprovalSink, PgExecutionEventSink,
     PgTaskTransitionPort, PgToolCallSink, RunTaskRequest, RunnerDeps, interrupt_execution,
     run_claimed_task,
 };
@@ -230,7 +230,16 @@ pub async fn run_claimed_execution(shared: WorkerShared, task: Task, start: Clai
         transitions: Arc::new(transitions),
         events,
         tool_calls: Arc::new(tool_calls),
-        approvals: Arc::new(NoopSinks), // AGT-05 placeholder
+        // AGT-05: native OpenCode permission requests → exact-payload
+        // approvals; runner filters duplicate `approval.requested`;
+        // no auto-approve. Decisions come from `POST /approvals`.
+        approvals: Arc::new(
+            PgApprovalSink::new(ishtar_database::PgApprovalRepository::new(
+                shared.pool.clone(),
+                shared.bus.clone(),
+            ))
+            .with_tools(tool_repo.clone() as Arc<dyn ishtar_core::ports::ToolRepository>),
+        ),
         signer: shared.signer.clone(),
     };
 

@@ -2,6 +2,7 @@
 //! contracts; concrete adapters live in `ishtar-database`, `ishtar-events`, etc.
 
 pub mod agent_repository;
+pub mod approvals;
 pub mod artifact_creator;
 pub mod artifact_repository;
 pub mod audit_repository;
@@ -18,6 +19,11 @@ pub mod skill_repository;
 pub mod tool;
 
 pub use agent_repository::{AgentPage, AgentRepoError, AgentRepository};
+pub use approvals::{
+    Approval, ApprovalCreateResult, ApprovalDecision, ApprovalDecisionOutcome, ApprovalList,
+    ApprovalRepository, ApprovalStatus, ApprovalTaskPort, ApprovalTaskSnapshot,
+    MAX_APPROVAL_REASON_CHARS, NewApproval, PermissionRepository, safe_reason,
+};
 pub use artifact_creator::{ArtifactCreator, CreatedArtifact};
 pub use artifact_repository::ArtifactRepository;
 pub use audit_repository::{AuditRepository, NewAuditRecord};

@@ -7,16 +7,18 @@ use ishtar_agents::{AgentService, MemorySkillResolver};
 use ishtar_api::{AppState, CompositeReadiness, init_tracing, router};
 use ishtar_artifacts::{ArtifactService, FsBlobStore};
 use ishtar_core::config::{Environment, Settings};
+use ishtar_core::permission::InstancePolicy;
 use ishtar_core::ports::{
     ApprovedMemoryWriter, ArtifactCreator, MemoryPort, MemoryRetrievalRepository, MemoryWritePort,
     ModelGateway, ProjectRepository, Readiness, SkillRepository,
 };
 use ishtar_core::services::MemoryAdminService;
 use ishtar_database::{
-    PgAgentRepository, PgArtifactRepository, PgAuditRepository, PgExecutionRepository,
-    PgMemoryAdminRepository, PgMemoryRetrievalRepository, PgMemoryScopeRepository,
-    PgMessageRepository, PgProjectRepository, PgReadiness, PgSessionRepository, PgTaskRepository,
-    PgTaskStatusPort, PgToolCallRepository, PgToolRepository, migrate,
+    PgAgentRepository, PgApprovalRepository, PgApprovalTaskPort, PgArtifactRepository,
+    PgAuditRepository, PgExecutionRepository, PgMemoryAdminRepository, PgMemoryRetrievalRepository,
+    PgMemoryScopeRepository, PgMessageRepository, PgPermissionRepository, PgProjectRepository,
+    PgReadiness, PgSessionRepository, PgTaskRepository, PgTaskStatusPort, PgToolCallRepository,
+    PgToolRepository, migrate,
 };
 use ishtar_events::{EventBus, PgEventStore};
 use ishtar_memory::{
@@ -225,19 +227,93 @@ async fn main() -> anyhow::Result<()> {
     .unwrap_or_else(|| {
         ishtar_mcp::TokenSigner::new(state.settings.auth_token.clone().into_bytes())
     });
+
+    // AGT-05: permission engine + exact-payload approvals. Instance
+    // policy ceilings come from existing instance configuration
+    // (env lists; no invented policy file); agents can narrow, never
+    // broaden. `shell.exec` ships disabled. No permission changes,
+    // plugin/tool installation, external messages, unrestricted
+    // autonomy; no `approve_always`.
+    let approvals_repo = Arc::new(PgApprovalRepository::new(pool.clone(), bus.clone()));
+    let permissions_repo = Arc::new(PgPermissionRepository::new(pool.clone()));
+    let approval_tasks = Arc::new(PgApprovalTaskPort::new(
+        pool.clone(),
+        PgTaskRepository::new(pool.clone(), bus.clone()),
+    ));
+    let instance_policy = instance_policy_from_env();
     let mcp_gateway = Arc::new(
         ishtar_mcp::McpToolGateway::new(
             tool_registry,
             Arc::new(PgToolRepository::new(pool.clone())),
             mcp_signer,
         )
-        .with_agents(Arc::new(PgAgentRepository::new(pool.clone(), bus.clone()))),
+        .with_agents(Arc::new(PgAgentRepository::new(pool.clone(), bus.clone())))
+        .with_approvals(approvals_repo.clone(), approval_tasks.clone())
+        .with_permissions(permissions_repo)
+        .with_instance_policy(instance_policy.clone()),
     );
-    state = state.with_mcp_gateway(mcp_gateway);
+    state = state.with_approvals(approvals_repo.clone());
+    state = state.with_mcp_gateway(mcp_gateway.clone());
     tracing::info!(
         "{}",
         ishtar_mcp::OpenCodeMcpRegistration::from_env().instructions()
     );
+
+    // AGT-05 expired finalization, exactly once per approval:
+    // `pending → expired` (one `approval.expired` + `expired`
+    // audit under the row lock) is finalized through the atomic
+    // `request_metadata.expired_finalized` claim shared by (a) this
+    // periodic reconciliation sweep — `expire_due` plus
+    // expired-but-unclaimed rows, covering expiries preempted by
+    // `repo.get`/`list`/`decide` — and (b) the `approval.expired`
+    // bus consumer below. Only the claim winner resumes the task
+    // (`WAITING_APPROVAL → RUNNING`), answers a native permission
+    // `reject`, and wakes the MCP waiter; no `WAITING_APPROVAL` is
+    // left forever. Cancelled tasks are covered by the task-cancel
+    // hook + MCP cancellation observation.
+    {
+        let sweep_state = state.clone();
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(std::time::Duration::from_secs(30));
+            loop {
+                ticker.tick().await;
+                ishtar_api::routes::approvals::sweep_expired_approvals(&sweep_state, 50).await;
+            }
+        });
+    }
+    {
+        let consumer_state = state.clone();
+        tokio::spawn(async move {
+            let mut receiver = consumer_state.bus().subscribe();
+            loop {
+                match receiver.recv().await {
+                    Ok(envelope) if envelope.r#type == "approval.expired" => {
+                        // Aggregate id is the approval id (repo
+                        // appends `approval.expired` under it).
+                        let approval_id = envelope.aggregate.id;
+                        let Some(repo) = consumer_state.approvals() else {
+                            continue;
+                        };
+                        if let Ok(Some(approval)) = repo.get(approval_id).await {
+                            ishtar_api::routes::approvals::finalize_expired_approval(
+                                &consumer_state,
+                                &approval,
+                            )
+                            .await;
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                        tracing::warn!(
+                            skipped,
+                            "approval expiry consumer lagged; reconciliation sweep will finalize"
+                        );
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        });
+    }
 
     let listener = tokio::net::TcpListener::bind(bind_addr)
         .await
@@ -255,4 +331,38 @@ async fn main() -> anyhow::Result<()> {
         sidecar.shutdown().await;
     }
     Ok(())
+}
+
+/// Instance policy ceilings from existing instance configuration
+/// (environment lists; **no invented policy file**): `ISHTAR_DENIED_
+/// TOOLS`, `ISHTAR_APPROVAL_REQUIRED`, `ISHTAR_DENIED`, `ISHTAR_
+/// ALLOW`, `ISHTAR_EXTERNAL_MESSAGE_GRANTS`, `ISHTAR_SHELL_ENABLED`.
+/// Comma/space separated. `shell.exec` ships disabled; agents can
+/// narrow, never broaden.
+pub fn instance_policy_from_env() -> InstancePolicy {
+    fn list(name: &str) -> Vec<String> {
+        std::env::var(name)
+            .ok()
+            .map(|raw| {
+                raw.split([',', ' '])
+                    .map(str::trim)
+                    .filter(|item| !item.is_empty())
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+    let bool_env = |name: &str| {
+        std::env::var(name)
+            .ok()
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("true") || v.trim() == "1")
+    };
+    InstancePolicy {
+        shell_enabled: bool_env("ISHTAR_SHELL_ENABLED"),
+        denied_tools: list("ISHTAR_DENIED_TOOLS"),
+        approval_required: list("ISHTAR_APPROVAL_REQUIRED"),
+        denied: list("ISHTAR_DENIED"),
+        allow: list("ISHTAR_ALLOW"),
+        external_message_grants: list("ISHTAR_EXTERNAL_MESSAGE_GRANTS"),
+    }
 }

@@ -277,8 +277,17 @@ impl ToolCallSink for Recorders {
 #[async_trait]
 impl ApprovalRequestSink for Recorders {
     async fn permission_asked(&self, request: ApprovalRequestRecord) -> Option<Uuid> {
+        let approval_id = Uuid::now_v7();
         self.approvals.lock().await.push(request);
-        Some(Uuid::now_v7())
+        // AGT-05: real sinks emit `approval.requested` in their own
+        // transaction; runner filters its mapped duplicate.
+        self.events.lock().await.push(NewExecutionEvent {
+            r#type: "approval.requested".to_owned(),
+            aggregate_type: "approval".to_owned(),
+            aggregate_id: approval_id,
+            data: json!({}),
+        });
+        Some(approval_id)
     }
 }
 

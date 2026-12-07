@@ -16,7 +16,7 @@ use ishtar_agents::AgentService;
 use ishtar_artifacts::ArtifactService;
 use ishtar_core::config::Settings;
 use ishtar_core::ports::{
-    ArtifactCreator, AuditRepository, EventStore, GenerativeUi, MemoryPort,
+    ApprovalRepository, ArtifactCreator, AuditRepository, EventStore, GenerativeUi, MemoryPort,
     MemoryRetrievalRepository, MessageRepository, ModelGateway, ProjectRepository,
     SessionRepository,
 };
@@ -146,6 +146,9 @@ pub struct AppState {
     /// `PgTaskRepository` + `PgExecutionRepository` +
     /// `PgToolCallRepository`.
     tasks: Option<Arc<ishtar_orchestrator::TaskService>>,
+    /// AGT-05: exact-payload approvals + explicit permissions.
+    /// `None` makes `/approvals` return 503.
+    approvals: Option<Arc<dyn ApprovalRepository>>,
 }
 
 impl AppState {
@@ -185,6 +188,7 @@ impl AppState {
             tools: None,
             mcp_gateway: None,
             tasks: None,
+            approvals: None,
         }
     }
 
@@ -239,6 +243,12 @@ impl AppState {
     /// Wire the AGT-04 task lifecycle service.
     pub fn with_tasks(mut self, service: Arc<ishtar_orchestrator::TaskService>) -> Self {
         self.tasks = Some(service);
+        self
+    }
+
+    /// Wire the AGT-05 approval repository.
+    pub fn with_approvals(mut self, approvals: Arc<dyn ApprovalRepository>) -> Self {
+        self.approvals = Some(approvals);
         self
     }
 
@@ -376,6 +386,11 @@ impl AppState {
     /// The AGT-04 task service, when wired.
     pub fn tasks(&self) -> Option<Arc<ishtar_orchestrator::TaskService>> {
         self.tasks.clone()
+    }
+
+    /// The AGT-05 approval repository, when wired.
+    pub fn approvals(&self) -> Option<Arc<dyn ApprovalRepository>> {
+        self.approvals.clone()
     }
 
     /// The MCP tool gateway, when wired (AGT-03).

@@ -79,8 +79,14 @@ impl ToolRepository for FakeToolRepo {
     async fn list(&self, _enabled_only: bool) -> Result<Vec<ToolRecord>, RepoError> {
         Ok(vec![])
     }
-    async fn find_by_key(&self, _key: &str) -> Result<Option<ToolRecord>, RepoError> {
-        Ok(None)
+    async fn find_by_key(&self, key: &str) -> Result<Option<ToolRecord>, RepoError> {
+        Ok(Some(ToolRecord {
+            id: Uuid::now_v7(),
+            descriptor: descriptor(key, Risk::Low),
+            handler: key.to_owned(),
+            enabled: true,
+            created_at: DateTime::<Utc>::from_timestamp(0, 0).expect("epoch"),
+        }))
     }
     async fn set_enabled(&self, _key: &str, _enabled: bool) -> Result<ToolRecord, RepoError> {
         Err(RepoError::Database("unused".to_owned()))
@@ -369,7 +375,7 @@ async fn expired_token_is_rejected() {
 }
 
 #[tokio::test]
-async fn high_risk_tool_is_refused_pending_agt05_approval() {
+async fn high_risk_tool_without_approvals_is_denied() {
     let harness = harness(&[("filesystem.write", true)]).await;
     let token = harness.token(NOW, 900);
     let error = harness
@@ -377,7 +383,7 @@ async fn high_risk_tool_is_refused_pending_agt05_approval() {
         .call_tool_at("filesystem.write", harness.args(&token, "r.md"), NOW + 1)
         .await
         .unwrap_err();
-    assert_eq!(error.code, "approval_required");
+    assert_eq!(error.code, "approval_denied");
     assert!(harness.seen_args.lock().await.is_empty());
 }
 

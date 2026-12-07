@@ -2,6 +2,7 @@
 //! This crate must not depend on any adapter.
 
 pub mod config;
+pub mod permission;
 pub mod ports;
 pub mod services;
 
