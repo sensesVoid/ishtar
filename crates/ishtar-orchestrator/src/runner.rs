@@ -78,6 +78,21 @@ impl TaskPhase {
             TaskPhase::Cancelled => "CANCELLED",
         }
     }
+
+    /// Map onto the persisted [`TaskStatus`](ishtar_domain::task::TaskStatus).
+    pub fn task_status(self) -> ishtar_domain::task::TaskStatus {
+        use ishtar_domain::task::TaskStatus;
+        match self {
+            TaskPhase::Planning => TaskStatus::Planning,
+            TaskPhase::Ready => TaskStatus::Ready,
+            TaskPhase::Running => TaskStatus::Running,
+            TaskPhase::WaitingApproval => TaskStatus::WaitingApproval,
+            TaskPhase::Validating => TaskStatus::Validating,
+            TaskPhase::Completed => TaskStatus::Completed,
+            TaskPhase::Failed => TaskStatus::Failed,
+            TaskPhase::Cancelled => TaskStatus::Cancelled,
+        }
+    }
 }
 
 /// Terminal outcome status of one execution.
@@ -110,7 +125,15 @@ impl OutcomeStatus {
 /// versioning, and the `task.status_changed` event).
 #[async_trait]
 pub trait TaskTransitionPort: Send + Sync {
-    async fn transition(&self, task_id: Uuid, to: TaskPhase, detail: Value);
+    /// Apply one checked transition. `Err(InvalidTransition)` for an
+    /// already-cancelled task on the cancelled path is a no-op; other
+    /// repository errors are surfaced, never silently swallowed.
+    async fn transition(
+        &self,
+        task_id: Uuid,
+        to: TaskPhase,
+        detail: Value,
+    ) -> Result<(), ishtar_domain::task::TaskError>;
 }
 
 /// Injected ISHTAR-event sink (the durable `EventStore` adapter in
@@ -169,7 +192,14 @@ pub struct NoopSinks;
 
 #[async_trait]
 impl TaskTransitionPort for NoopSinks {
-    async fn transition(&self, _task_id: Uuid, _to: TaskPhase, _detail: Value) {}
+    async fn transition(
+        &self,
+        _task_id: Uuid,
+        _to: TaskPhase,
+        _detail: Value,
+    ) -> Result<(), ishtar_domain::task::TaskError> {
+        Ok(())
+    }
 }
 
 #[async_trait]
@@ -282,11 +312,79 @@ pub struct ExecutionOutcome {
     pub opencode_session_id: Option<String>,
 }
 
-/// Run one task execution end to end. Always returns an outcome —
-/// failures (including pre-flight skill/memory/gateway errors) are
-/// encoded in it, never panicked or swallowed, and the matching
-/// terminal transition is emitted through the transition port.
+/// Which checked starting point a claimed task enters at.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClaimedStart {
+    /// Claimed `CREATED -> PLANNING`; runner continues `PLANNING ->
+    /// READY -> RUNNING`.
+    Planning,
+    /// Claimed `READY -> RUNNING` (manual retry); runner starts
+    /// consuming at `RUNNING`.
+    Running,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RunMode {
+    Fresh,
+    ClaimedPlanning,
+    ClaimedRunning,
+}
+
+/// Run one task execution end to end (`CREATED` path). Always returns
+/// an outcome — failures (including pre-flight skill/memory/gateway
+/// errors) are encoded in it, never panicked or swallowed, and the
+/// matching terminal transition is emitted through the transition
+/// port.
 pub async fn run_task(deps: &RunnerDeps, request: RunTaskRequest) -> ExecutionOutcome {
+    run_internal(deps, request, RunMode::Fresh).await
+}
+
+/// Run one already-claimed task execution. `start` records which
+/// checked claim the worker applied (`CREATED -> PLANNING` or
+/// `READY -> RUNNING`); the runner skips transitions that are already
+/// applied and must not attempt `READY->PLANNING`, `CREATED->...`, or
+/// `READY->READY`. Preflight failures fail from the current `PLANNING`
+/// / `RUNNING` state; cancellation short-circuits further transitions.
+pub async fn run_claimed_task(
+    deps: &RunnerDeps,
+    request: RunTaskRequest,
+    start: ClaimedStart,
+) -> ExecutionOutcome {
+    let mode = match start {
+        ClaimedStart::Planning => RunMode::ClaimedPlanning,
+        ClaimedStart::Running => RunMode::ClaimedRunning,
+    };
+    run_internal(deps, request, mode).await
+}
+
+fn cancel_requested(request: &RunTaskRequest) -> bool {
+    request
+        .cancel
+        .as_ref()
+        .is_some_and(|flag| flag.load(Ordering::SeqCst))
+}
+
+async fn emit_transition(
+    deps: &RunnerDeps,
+    task_id: Uuid,
+    to: TaskPhase,
+    detail: Value,
+) -> Result<(), ishtar_domain::task::TaskError> {
+    deps.transitions.transition(task_id, to, detail).await
+}
+
+fn repository_error_value(error: &ishtar_domain::task::TaskError, code: &str) -> Value {
+    json!({
+        "code": code,
+        "message": error.to_string(),
+    })
+}
+
+async fn run_internal(
+    deps: &RunnerDeps,
+    request: RunTaskRequest,
+    mode: RunMode,
+) -> ExecutionOutcome {
     let task_id = request.task_id;
     let execution_id = request.execution_id;
     let agent = &request.agent;
@@ -302,15 +400,28 @@ pub async fn run_task(deps: &RunnerDeps, request: RunTaskRequest) -> ExecutionOu
         opencode_session_id: None,
     };
 
-    let transition = |to: TaskPhase, detail: Value| {
-        let deps_ref = &deps.transitions;
-        async move { deps_ref.transition(task_id, to, detail).await }
-    };
+    // Cancellation short-circuit: already-cancelled tasks never reach
+    // preflight or OpenCode; no further transitions are attempted
+    // beyond the (no-op) terminal `CANCELLED`.
+    if cancel_requested(&request) {
+        return cancelled(deps, &mut outcome).await;
+    }
 
-    transition(TaskPhase::Planning, json!({})).await;
+    match mode {
+        RunMode::Fresh => {
+            if let Err(error) = emit_transition(deps, task_id, TaskPhase::Planning, json!({})).await
+            {
+                return repository_failure(&mut outcome, error);
+            }
+        }
+        RunMode::ClaimedPlanning | RunMode::ClaimedRunning => {}
+    }
 
     // Agent status gate: paused/disabled agents never reach OpenCode.
     if agent.status != AgentStatus::Active {
+        if cancel_requested(&request) {
+            return cancelled(deps, &mut outcome).await;
+        }
         return fail(
             deps,
             &mut outcome,
@@ -325,6 +436,9 @@ pub async fn run_task(deps: &RunnerDeps, request: RunTaskRequest) -> ExecutionOu
     let resolved = match deps.skills.resolve(&agent.skill_ids).await {
         Ok(resolved) => resolved,
         Err(error) => {
+            if cancel_requested(&request) {
+                return cancelled(deps, &mut outcome).await;
+            }
             let code = if error.is_unavailable() {
                 "memory_unavailable"
             } else {
@@ -334,6 +448,9 @@ pub async fn run_task(deps: &RunnerDeps, request: RunTaskRequest) -> ExecutionOu
         }
     };
     if !resolved.missing.is_empty() || !resolved.retired.is_empty() {
+        if cancel_requested(&request) {
+            return cancelled(deps, &mut outcome).await;
+        }
         let mut detail = serde_json::Map::new();
         detail.insert("missing".to_owned(), json!(resolved.missing));
         detail.insert("retired".to_owned(), json!(resolved.retired));
@@ -385,7 +502,8 @@ pub async fn run_task(deps: &RunnerDeps, request: RunTaskRequest) -> ExecutionOu
                     };
                     match retrievals.create(new).await {
                         Ok(row) => {
-                            deps.events
+                            let _ = deps
+                                .events
                                 .emit(NewExecutionEvent {
                                     r#type: "memory.retrieved".to_owned(),
                                     aggregate_type: "task".to_owned(),
@@ -395,6 +513,7 @@ pub async fn run_task(deps: &RunnerDeps, request: RunTaskRequest) -> ExecutionOu
                                         "count": packet.items.len(),
                                         "tokens": packet.tokens,
                                         "degraded": packet.degraded,
+                                        "task_id": task_id,
                                     }),
                                 })
                                 .await;
@@ -411,12 +530,18 @@ pub async fn run_task(deps: &RunnerDeps, request: RunTaskRequest) -> ExecutionOu
             }
             Err(error) => {
                 tracing::warn!(task_id = %task_id, code = error.code(), "memory recall failed");
+                if cancel_requested(&request) {
+                    return cancelled(deps, &mut outcome).await;
+                }
                 if required {
                     return fail(deps, &mut outcome, error.code(), error.to_string()).await;
                 }
             }
         }
     } else if required {
+        if cancel_requested(&request) {
+            return cancelled(deps, &mut outcome).await;
+        }
         return fail(
             deps,
             &mut outcome,
@@ -454,6 +579,11 @@ pub async fn run_task(deps: &RunnerDeps, request: RunTaskRequest) -> ExecutionOu
     let compiled = compile_prompt(&prompt_input);
     let entries = instruction_entries(&prompt_input);
 
+    // Cancellation before session creation.
+    if cancel_requested(&request) {
+        return cancelled(deps, &mut outcome).await;
+    }
+
     // Dedicated OpenCode session with the agent's model.
     let model = agent_model(agent);
     let session = match deps
@@ -472,25 +602,61 @@ pub async fn run_task(deps: &RunnerDeps, request: RunTaskRequest) -> ExecutionOu
     {
         Ok(session) => session,
         Err(error) => {
+            if cancel_requested(&request) {
+                return cancelled(deps, &mut outcome).await;
+            }
             return fail_gateway(deps, &mut outcome, &error).await;
         }
     };
     let opencode_session_id = session.id.clone();
     outcome.opencode_session_id = Some(opencode_session_id.clone());
 
+    // Cancellation after session creation, before instructions.
+    if cancel_requested(&request) {
+        let _ = interrupt_execution(&*deps.gateway, &opencode_session_id).await;
+        return cancelled(deps, &mut outcome).await;
+    }
+
     if let Err(error) = deps
         .gateway
         .set_instructions(&opencode_session_id, entries)
         .await
     {
+        if cancel_requested(&request) {
+            let _ = interrupt_execution(&*deps.gateway, &opencode_session_id).await;
+            return cancelled(deps, &mut outcome).await;
+        }
         return fail_gateway(deps, &mut outcome, &error).await;
     }
 
     // Subscribe BEFORE prompting (broadcasts have no replay — COR-03).
     let mut receiver = deps.gateway.subscribe();
 
-    transition(TaskPhase::Ready, json!({})).await;
-    transition(TaskPhase::Running, json!({})).await;
+    match mode {
+        RunMode::ClaimedRunning => {}
+        RunMode::Fresh | RunMode::ClaimedPlanning => {
+            if cancel_requested(&request) {
+                let _ = interrupt_execution(&*deps.gateway, &opencode_session_id).await;
+                return cancelled(deps, &mut outcome).await;
+            }
+            if let Err(error) = emit_transition(deps, task_id, TaskPhase::Ready, json!({})).await {
+                return repository_failure(&mut outcome, error);
+            }
+            if cancel_requested(&request) {
+                let _ = interrupt_execution(&*deps.gateway, &opencode_session_id).await;
+                return cancelled(deps, &mut outcome).await;
+            }
+            if let Err(error) = emit_transition(deps, task_id, TaskPhase::Running, json!({})).await
+            {
+                return repository_failure(&mut outcome, error);
+            }
+        }
+    }
+
+    if cancel_requested(&request) {
+        let _ = interrupt_execution(&*deps.gateway, &opencode_session_id).await;
+        return cancelled(deps, &mut outcome).await;
+    }
 
     let prompt_result = deps
         .gateway
@@ -507,6 +673,10 @@ pub async fn run_task(deps: &RunnerDeps, request: RunTaskRequest) -> ExecutionOu
         )
         .await;
     if let Err(error) = prompt_result {
+        if cancel_requested(&request) {
+            let _ = interrupt_execution(&*deps.gateway, &opencode_session_id).await;
+            return cancelled(deps, &mut outcome).await;
+        }
         return fail_gateway(deps, &mut outcome, &error).await;
     }
 
@@ -529,52 +699,140 @@ pub async fn run_task(deps: &RunnerDeps, request: RunTaskRequest) -> ExecutionOu
     })
     .await;
 
+    if cancel_requested(&request) {
+        // Cancellation wins; short-circuit further transitions. The
+        // interrupt itself was already issued by the consumer.
+        return cancelled(deps, &mut outcome).await;
+    }
+
     match result {
         Terminal::Succeeded => {
-            transition(
+            if let Err(error) = emit_transition(
+                deps,
+                task_id,
                 TaskPhase::Validating,
                 json!({ "opencode_session_id": opencode_session_id }),
             )
-            .await;
+            .await
+            {
+                return repository_failure(&mut outcome, error);
+            }
             let validation = validate_execution(&ValidationInput {
                 execution_succeeded: true,
                 final_summary: &outcome.final_summary,
                 artifacts: &outcome.artifacts,
                 success_criteria: &request.success_criteria,
             });
+            let artifact_ids = outcome
+                .artifacts
+                .iter()
+                .map(|a| a.artifact_id)
+                .collect::<Vec<_>>();
             if validation.ok {
                 outcome.status = OutcomeStatus::Completed;
                 outcome.error = None;
-                transition(
-                    TaskPhase::Completed,
-                    json!({
-                        "artifacts": outcome.artifacts.iter().map(|a| a.artifact_id).collect::<Vec<_>>(),
-                        "usage": outcome.usage.clone(),
-                    }),
-                )
-                .await;
+                let detail = json!({
+                    "artifacts": artifact_ids,
+                    "artifact_ids": artifact_ids,
+                    "usage": outcome.usage.clone(),
+                });
+                if let Err(error) =
+                    emit_transition(deps, task_id, TaskPhase::Completed, detail).await
+                {
+                    return repository_failure(&mut outcome, error);
+                }
             } else {
                 outcome.status = OutcomeStatus::Failed;
                 outcome.error = Some(validation.error_value());
-                transition(
+                if let Err(error) = emit_transition(
+                    deps,
+                    task_id,
                     TaskPhase::Failed,
-                    json!({ "error": outcome.error.clone().unwrap_or(Value::Null) }),
+                    json!({
+                        "error": outcome.error.clone().unwrap_or(Value::Null),
+                        "usage": outcome.usage.clone(),
+                        "artifacts": artifact_ids,
+                    }),
                 )
-                .await;
+                .await
+                {
+                    return repository_failure(&mut outcome, error);
+                }
             }
         }
         Terminal::Failed(error) => {
             outcome.status = OutcomeStatus::Failed;
             outcome.error = Some(error.clone());
-            transition(TaskPhase::Failed, json!({ "error": error })).await;
+            if let Err(err) = emit_transition(
+                deps,
+                task_id,
+                TaskPhase::Failed,
+                json!({ "error": error, "usage": outcome.usage.clone() }),
+            )
+            .await
+            {
+                return repository_failure(&mut outcome, err);
+            }
         }
         Terminal::Cancelled => {
-            outcome.status = OutcomeStatus::Cancelled;
-            outcome.error = Some(json!({ "code": "cancelled", "message": "execution cancelled" }));
-            transition(TaskPhase::Cancelled, json!({})).await;
+            return cancelled(deps, &mut outcome).await;
         }
     }
     outcome
+}
+
+fn repository_failure(
+    outcome: &mut ExecutionOutcome,
+    error: ishtar_domain::task::TaskError,
+) -> ExecutionOutcome {
+    let persistence = repository_error_value(&error, "repository_error");
+    outcome.status = OutcomeStatus::Failed;
+    // Keep any original error, attach persistence error; never hide
+    // repository errors.
+    match outcome.error.take() {
+        Some(original) => {
+            outcome.error = Some(json!({
+                "code": "repository_error",
+                "message": persistence["message"],
+                "cause": original,
+            }));
+        }
+        None => outcome.error = Some(persistence),
+    }
+    outcome.clone()
+}
+
+async fn cancelled(deps: &RunnerDeps, outcome: &mut ExecutionOutcome) -> ExecutionOutcome {
+    outcome.status = OutcomeStatus::Cancelled;
+    outcome.error = Some(json!({ "code": "cancelled", "message": "execution cancelled" }));
+    let task_id = outcome.task_id;
+    match emit_transition(deps, task_id, TaskPhase::Cancelled, json!({})).await {
+        Ok(()) => {}
+        Err(error) if error.is_already_cancelled() => {
+            // Runner terminal `CANCELLED` on an already-cancelled
+            // task is a no-op, not an error.
+        }
+        Err(error) if error.is_invalid_transition() => {
+            // `CANCELLED` short-circuit: nothing further was applied.
+            // An invalid transition from a terminal state other than
+            // already-cancelled is surfaced, not hidden.
+            let persistence = repository_error_value(&error, "repository_error");
+            outcome.error = Some(json!({
+                "code": "cancelled",
+                "message": "execution cancelled",
+                "persistence_error": persistence,
+            }));
+        }
+        Err(error) => {
+            let persistence = repository_error_value(&error, "repository_error");
+            outcome.error = Some(json!({
+                "code": "cancelled",
+                "message": "execution cancelled",
+                "persistence_error": persistence,
+            }));
+        }
+    }
+    outcome.clone()
 }
 
 /// Interrupt a running OpenCode session (cancel path for callers that
@@ -635,13 +893,35 @@ async fn fail_value(
 ) -> ExecutionOutcome {
     outcome.status = OutcomeStatus::Failed;
     outcome.error = Some(error.clone());
-    deps.transitions
-        .transition(
-            outcome.task_id,
-            TaskPhase::Failed,
-            json!({ "error": error }),
-        )
-        .await;
+    let detail = json!({
+        "error": error,
+        "usage": outcome.usage.clone(),
+    });
+    match deps
+        .transitions
+        .transition(outcome.task_id, TaskPhase::Failed, detail)
+        .await
+    {
+        Ok(()) => {}
+        Err(err) if err.is_already_cancelled() => {
+            // `fail()` tolerates an already-cancelled task no-op: a
+            // concurrent cancel already moved the task to `CANCELLED`;
+            // it must not overwrite `CANCELLED` nor hide cancellation.
+            outcome.status = OutcomeStatus::Cancelled;
+            outcome.error = Some(json!({ "code": "cancelled", "message": "execution cancelled" }));
+        }
+        Err(err) => {
+            // Never hide repository errors; keep the original error
+            // plus the persistence error.
+            let persistence = repository_error_value(&err, "repository_error");
+            outcome.error = Some(json!({
+                "code": error.get("code").and_then(Value::as_str).unwrap_or("task_failed").to_owned(),
+                "message": error.get("message").and_then(Value::as_str).unwrap_or("task failed").to_owned(),
+                "cause": error,
+                "persistence_error": persistence,
+            }));
+        }
+    }
     outcome.clone()
 }
 
@@ -747,7 +1027,17 @@ async fn consume_until_terminal(args: ConsumeArgs<'_>) -> Terminal {
         }
 
         // Emit mapped ISHTAR events (deduping tool started/called).
-        for mapped in map_event(&event, args.ctx) {
+        let execution_succeeded = matches!(event.kind, GatewayEventKind::ExecutionSucceeded);
+        let artifact_ids = if execution_succeeded {
+            outcome
+                .artifacts
+                .iter()
+                .map(|a| a.artifact_id)
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
+        for mut mapped in map_event(&event, args.ctx) {
             let is_duplicate_tool_start = mapped.r#type == "tool_call.started"
                 && matches!(event.kind, GatewayEventKind::ToolCalled)
                 && mapped
@@ -755,6 +1045,16 @@ async fn consume_until_terminal(args: ConsumeArgs<'_>) -> Terminal {
                     .get("tool_call_id")
                     .and_then(Value::as_str)
                     .is_some_and(|id| started_tool_calls.contains(id));
+            if execution_succeeded && mapped.r#type == "execution.completed" {
+                // Artifact ids captured from tool results + final usage
+                // travel in `execution.completed` (no artifact-link
+                // table; preserve `ExecutionOutcome.artifacts`).
+                if let Some(object) = mapped.data.as_object_mut() {
+                    object.insert("artifacts".to_owned(), json!(artifact_ids));
+                    object.insert("artifact_ids".to_owned(), json!(artifact_ids));
+                    object.insert("usage".to_owned(), outcome.usage.clone());
+                }
+            }
             if !is_duplicate_tool_start {
                 deps.events
                     .emit(NewExecutionEvent {
@@ -824,27 +1124,62 @@ async fn consume_until_terminal(args: ConsumeArgs<'_>) -> Terminal {
                         opencode_session_id: args.opencode_session_id.to_owned(),
                     })
                     .await;
-                deps.transitions
-                    .transition(
-                        args.ctx.task_id,
-                        TaskPhase::WaitingApproval,
-                        json!({
-                            "request_id": info.request_id,
-                            "action": info.action,
-                            "tool_key": info.tool_key,
-                            "target": info.target,
-                            "approval_id": approval_id,
-                        }),
-                    )
-                    .await;
+                if args
+                    .request
+                    .cancel
+                    .as_ref()
+                    .is_some_and(|flag| flag.load(Ordering::SeqCst))
+                {
+                    return Terminal::Cancelled;
+                }
+                match emit_transition(
+                    deps,
+                    args.ctx.task_id,
+                    TaskPhase::WaitingApproval,
+                    json!({
+                        "request_id": info.request_id,
+                        "action": info.action,
+                        "tool_key": info.tool_key,
+                        "target": info.target,
+                        "approval_id": approval_id,
+                    }),
+                )
+                .await
+                {
+                    Ok(()) => {}
+                    Err(error) if error.is_already_cancelled() => return Terminal::Cancelled,
+                    Err(error) => {
+                        return Terminal::Failed(repository_error_value(
+                            &error,
+                            "repository_error",
+                        ));
+                    }
+                }
                 waiting_approval = true;
                 // No reply: AGT-05 decides and answers OpenCode.
             }
             GatewayEventKind::PermissionReplied => {
                 if waiting_approval {
-                    deps.transitions
-                        .transition(args.ctx.task_id, TaskPhase::Running, json!({}))
-                        .await;
+                    if args
+                        .request
+                        .cancel
+                        .as_ref()
+                        .is_some_and(|flag| flag.load(Ordering::SeqCst))
+                    {
+                        return Terminal::Cancelled;
+                    }
+                    match emit_transition(deps, args.ctx.task_id, TaskPhase::Running, json!({}))
+                        .await
+                    {
+                        Ok(()) => {}
+                        Err(error) if error.is_already_cancelled() => return Terminal::Cancelled,
+                        Err(error) => {
+                            return Terminal::Failed(repository_error_value(
+                                &error,
+                                "repository_error",
+                            ));
+                        }
+                    }
                     waiting_approval = false;
                 }
             }

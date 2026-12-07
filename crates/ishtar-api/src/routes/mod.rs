@@ -10,3 +10,4 @@ pub mod messages;
 pub mod models;
 pub mod projects;
 pub mod sessions;
+pub mod tasks;

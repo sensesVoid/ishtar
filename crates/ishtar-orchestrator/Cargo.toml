@@ -9,6 +9,7 @@ license.workspace = true
 async-trait.workspace = true
 chrono.workspace = true
 ishtar-core = { path = "../ishtar-core" }
+ishtar-database = { path = "../ishtar-database" }
 ishtar-domain = { path = "../ishtar-domain" }
 ishtar-mcp = { path = "../ishtar-mcp" }
 ishtar-protocol = { path = "../ishtar-protocol" }
@@ -21,5 +22,7 @@ uuid.workspace = true
 
 [dev-dependencies]
 ishtar-domain = { path = "../ishtar-domain" }
+ishtar-events = { path = "../ishtar-events" }
+sqlx.workspace = true
 tokio.workspace = true
 uuid.workspace = true

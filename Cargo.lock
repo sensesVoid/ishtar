@@ -1234,6 +1234,7 @@ dependencies = [
  "ishtar-events",
  "ishtar-mcp",
  "ishtar-openui",
+ "ishtar-orchestrator",
  "ishtar-protocol",
  "ishtar-tools",
  "serde",
@@ -1390,11 +1391,14 @@ dependencies = [
  "async-trait",
  "chrono",
  "ishtar-core",
+ "ishtar-database",
  "ishtar-domain",
+ "ishtar-events",
  "ishtar-mcp",
  "ishtar-protocol",
  "serde",
  "serde_json",
+ "sqlx",
  "thiserror",
  "tokio",
  "tracing",
@@ -1428,6 +1432,7 @@ dependencies = [
  "ishtar-mcp",
  "ishtar-memory",
  "ishtar-models",
+ "ishtar-orchestrator",
  "ishtar-protocol",
  "ishtar-tools",
  "sqlx",
@@ -1461,6 +1466,7 @@ name = "ishtar-worker"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "dotenvy",
  "ishtar-agents",
  "ishtar-api",
@@ -1475,10 +1481,12 @@ dependencies = [
  "ishtar-orchestrator",
  "ishtar-protocol",
  "ishtar-tools",
+ "serde_json",
  "sqlx",
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "uuid",
 ]
 
 [[package]]

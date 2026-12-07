@@ -141,6 +141,11 @@ pub struct AppState {
     /// bearer check inside `ishtar-mcp`; the API auth middleware
     /// exempts the path). `None` leaves `/mcp` unmounted.
     mcp_gateway: Option<Arc<McpToolGateway>>,
+    /// AGT-04: persistent task lifecycle + execution records. `None`
+    /// makes `/tasks` + `/executions` return 503; production wires
+    /// `PgTaskRepository` + `PgExecutionRepository` +
+    /// `PgToolCallRepository`.
+    tasks: Option<Arc<ishtar_orchestrator::TaskService>>,
 }
 
 impl AppState {
@@ -179,6 +184,7 @@ impl AppState {
             agents: None,
             tools: None,
             mcp_gateway: None,
+            tasks: None,
         }
     }
 
@@ -227,6 +233,12 @@ impl AppState {
     /// dispatch still requires assignment + policy (AGT-03/05).
     pub fn with_tools(mut self, registry: Arc<ToolRegistry>) -> Self {
         self.tools = Some(registry);
+        self
+    }
+
+    /// Wire the AGT-04 task lifecycle service.
+    pub fn with_tasks(mut self, service: Arc<ishtar_orchestrator::TaskService>) -> Self {
+        self.tasks = Some(service);
         self
     }
 
@@ -359,6 +371,11 @@ impl AppState {
     /// The tool registry, when wired (AGT-02).
     pub fn tools(&self) -> Option<Arc<ToolRegistry>> {
         self.tools.clone()
+    }
+
+    /// The AGT-04 task service, when wired.
+    pub fn tasks(&self) -> Option<Arc<ishtar_orchestrator::TaskService>> {
+        self.tasks.clone()
     }
 
     /// The MCP tool gateway, when wired (AGT-03).
