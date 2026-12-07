@@ -10,7 +10,9 @@ use ishtar_core::ports::{
     CreateGatewaySession, GatewayError, GatewayEvent, GatewayHealth, GatewayMessage, GatewayPrompt,
     GatewaySession, InstructionEntry, ModelGateway, ModelSummary, PromptReceipt, ProviderSummary,
 };
-use ishtar_database::{MIGRATOR, PgProjectRepository, PgReadiness, PgSessionRepository};
+use ishtar_database::{
+    MIGRATOR, PgMessageRepository, PgProjectRepository, PgReadiness, PgSessionRepository,
+};
 use ishtar_events::{EventBus, PgEventStore};
 use sqlx::PgPool;
 use tower::ServiceExt;
@@ -89,12 +91,14 @@ fn state(pool: PgPool) -> AppState {
     let bus = EventBus::new();
     let projects = Arc::new(PgProjectRepository::new(pool.clone(), bus.clone()));
     let sessions = Arc::new(PgSessionRepository::new(pool.clone(), bus.clone()));
+    let messages = Arc::new(PgMessageRepository::new(pool.clone(), bus.clone()));
     let events = Arc::new(PgEventStore::new(pool, bus.clone()));
     AppState::new(
         settings(),
         readiness,
         projects,
         sessions,
+        messages,
         Arc::new(StubGateway::new()),
         events,
         bus,

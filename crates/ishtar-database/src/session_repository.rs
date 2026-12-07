@@ -165,6 +165,20 @@ impl SessionRepository for PgSessionRepository {
         Ok(row.map(SessionRow::into_domain))
     }
 
+    async fn get_by_opencode_session_id(
+        &self,
+        opencode_session_id: &str,
+    ) -> Result<Option<Session>, RepoError> {
+        let row = sqlx::query_as::<_, SessionRow>(&format!(
+            "SELECT {SELECT_COLUMNS} FROM sessions WHERE opencode_session_id = $1"
+        ))
+        .bind(opencode_session_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(row.map(SessionRow::into_domain))
+    }
+
     async fn list(
         &self,
         project_id: Option<Uuid>,

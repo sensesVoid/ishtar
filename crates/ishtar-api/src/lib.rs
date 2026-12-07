@@ -10,12 +10,12 @@ pub use state::{AppState, Readiness, StaticReadiness};
 use axum::Router;
 use axum::middleware;
 use axum::response::IntoResponse;
-use axum::routing::get;
+use axum::routing::{get, post};
 use ishtar_core::config::{Environment, Settings};
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::prelude::*;
 
-use crate::routes::{events, health, projects, sessions};
+use crate::routes::{events, health, messages, projects, sessions};
 
 /// Build the API router.
 ///
@@ -45,6 +45,16 @@ pub fn router(state: AppState) -> Router {
             "/api/v1/projects/{id}/sessions",
             get(sessions::list_for_project),
         )
+        .route(
+            "/api/v1/sessions/{id}/messages",
+            get(messages::list).post(messages::prompt),
+        )
+        .route(
+            "/api/v1/sessions/{id}/messages/{message_id}",
+            get(messages::get),
+        )
+        .route("/api/v1/sessions/{id}/interrupt", post(messages::interrupt))
+        .route("/api/v1/sessions/{id}/retry", post(messages::retry))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             auth_middleware,

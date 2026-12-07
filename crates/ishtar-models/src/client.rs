@@ -140,11 +140,15 @@ impl OpenCodeGateway {
             sender,
         };
         if spawn_events {
-            let url = format!(
-                "{}/api/event?types={}",
-                gateway.base_url,
-                EVENT_TYPES.join(",")
-            );
+            // The live server (2.4.3) rejects a comma-joined `types=`
+            // parameter with 400; it accepts repeated `types=` params.
+            // See `EVENT_TYPES` in `events.rs` for the probe findings.
+            let query = EVENT_TYPES
+                .iter()
+                .map(|r#type| format!("types={type}"))
+                .collect::<Vec<_>>()
+                .join("&");
+            let url = format!("{}/api/event?{query}", gateway.base_url);
             tokio::spawn(run_event_loop(
                 gateway.event_client.clone(),
                 url,

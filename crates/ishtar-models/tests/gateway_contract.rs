@@ -389,6 +389,24 @@ async fn event_stream_normalizes_text_and_tool_events() {
             GatewayEventKind::ExecutionSucceeded,
         ]
     );
+
+    // The live server rejects a comma-joined `types=` parameter (400);
+    // the subscription must use repeated `types=` query parameters.
+    let requests = server.received_requests().await.expect("requests recorded");
+    let event_request = requests
+        .iter()
+        .find(|r| r.url.path() == "/api/event")
+        .expect("an event subscription request was sent");
+    let query = event_request.url.query().unwrap_or_default();
+    assert!(
+        query.contains("types=session.text.delta"),
+        "query was: {query}"
+    );
+    assert!(
+        query.matches("types=").count() > 1,
+        "types must repeat, not comma-join: {query}"
+    );
+    assert!(!query.contains(','), "query was: {query}");
 }
 
 #[tokio::test]
