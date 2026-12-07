@@ -264,6 +264,31 @@ async fn session_create_messages_interrupt_and_instructions() {
 }
 
 #[tokio::test]
+async fn archive_session_patches_archived_true() {
+    let server = MockServer::start().await;
+    Mock::given(method("PATCH"))
+        .and(path("/api/session/ses_archive_me"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": {"id": "ses_archive_me", "archived": true}
+        })))
+        .mount(&server)
+        .await;
+
+    gateway(&server)
+        .archive_session("ses_archive_me")
+        .await
+        .unwrap();
+
+    let requests = server.received_requests().await.expect("requests recorded");
+    let patch = requests
+        .iter()
+        .find(|r| r.method == wiremock::http::Method::PATCH)
+        .expect("a PATCH was sent");
+    let body: Value = serde_json::from_slice(&patch.body).unwrap();
+    assert_eq!(body["archived"], true);
+}
+
+#[tokio::test]
 async fn bare_array_provider_and_model_responses_are_accepted() {
     let server = MockServer::start().await;
     Mock::given(method("GET"))

@@ -986,6 +986,7 @@ dependencies = [
  "serde_json",
  "thiserror",
  "tokio",
+ "tracing",
  "uuid",
 ]
 
@@ -1068,6 +1069,7 @@ dependencies = [
  "ishtar-database",
  "ishtar-domain",
  "ishtar-events",
+ "ishtar-models",
  "ishtar-protocol",
  "sqlx",
  "tokio",

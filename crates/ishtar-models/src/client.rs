@@ -286,6 +286,15 @@ impl ModelGateway for OpenCodeGateway {
         Ok(dto::parse_session(&value))
     }
 
+    async fn archive_session(&self, session_id: &str) -> Result<(), GatewayError> {
+        // Best-effort per COR-02: the plan specifies
+        // `PATCH /api/session/{id}` with `{archived: true}`; callers treat a
+        // failure here as non-fatal (the local archive is authoritative).
+        let path = format!("/api/session/{}", encode_segment(session_id));
+        self.send_empty(Method::PATCH, &path, Some(&json!({ "archived": true })))
+            .await
+    }
+
     async fn prompt(
         &self,
         session_id: &str,

@@ -1,11 +1,17 @@
 //! Shared application state: validated settings, the readiness port, the
-//! repository ports, and the durable event log the handlers depend on.
+//! repository ports, the model gateway port, and the durable event log the
+//! handlers depend on.
+//!
+//! Only port traits (`Arc<dyn …>`) appear here — concrete adapters
+//! (`PgSessionRepository`, `OpenCodeGateway`, …) are wired in the composition
+//! root (`apps/api`), keeping `ishtar-api` free of adapter dependencies.
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use ishtar_core::config::Settings;
-use ishtar_core::ports::{EventStore, ProjectRepository};
+use ishtar_core::ports::{EventStore, ModelGateway, ProjectRepository, SessionRepository};
+use ishtar_core::services::SessionService;
 use ishtar_events::EventBus;
 
 pub use ishtar_core::ports::Readiness;
@@ -32,6 +38,8 @@ pub struct AppState {
     pub settings: Settings,
     readiness: Arc<dyn Readiness>,
     projects: Arc<dyn ProjectRepository>,
+    sessions: Arc<dyn SessionRepository>,
+    gateway: Arc<dyn ModelGateway>,
     events: Arc<dyn EventStore>,
     bus: EventBus,
     sse_heartbeat: Duration,
@@ -42,6 +50,8 @@ impl AppState {
         settings: Settings,
         readiness: Arc<dyn Readiness>,
         projects: Arc<dyn ProjectRepository>,
+        sessions: Arc<dyn SessionRepository>,
+        gateway: Arc<dyn ModelGateway>,
         events: Arc<dyn EventStore>,
         bus: EventBus,
     ) -> Self {
@@ -49,6 +59,8 @@ impl AppState {
             settings,
             readiness,
             projects,
+            sessions,
+            gateway,
             events,
             bus,
             sse_heartbeat: DEFAULT_SSE_HEARTBEAT,
@@ -61,12 +73,30 @@ impl AppState {
         self
     }
 
+    /// The session lifecycle use case, assembled from the ports in state.
+    /// Cheap to build per request: it only clones three `Arc`s.
+    pub fn session_service(&self) -> SessionService {
+        SessionService::new(
+            Arc::clone(&self.sessions),
+            Arc::clone(&self.projects),
+            Arc::clone(&self.gateway),
+        )
+    }
+
     pub fn readiness(&self) -> Arc<dyn Readiness> {
         Arc::clone(&self.readiness)
     }
 
     pub fn projects(&self) -> Arc<dyn ProjectRepository> {
         Arc::clone(&self.projects)
+    }
+
+    pub fn sessions(&self) -> Arc<dyn SessionRepository> {
+        Arc::clone(&self.sessions)
+    }
+
+    pub fn gateway(&self) -> Arc<dyn ModelGateway> {
+        Arc::clone(&self.gateway)
     }
 
     pub fn events(&self) -> Arc<dyn EventStore> {
