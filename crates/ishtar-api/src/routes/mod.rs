@@ -1,5 +1,6 @@
 //! HTTP route modules.
 
+pub mod agents;
 pub mod artifacts;
 pub mod events;
 pub mod generative;

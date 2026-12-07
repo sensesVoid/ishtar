@@ -1,6 +1,7 @@
 //! Ports (traits) that adapters implement. The core crate defines the
 //! contracts; concrete adapters live in `ishtar-database`, `ishtar-events`, etc.
 
+pub mod agent_repository;
 pub mod artifact_creator;
 pub mod artifact_repository;
 pub mod audit_repository;
@@ -13,7 +14,9 @@ pub mod model_gateway;
 pub mod project_repository;
 pub mod readiness;
 pub mod session_repository;
+pub mod skill_repository;
 
+pub use agent_repository::{AgentPage, AgentRepoError, AgentRepository};
 pub use artifact_creator::{ArtifactCreator, CreatedArtifact};
 pub use artifact_repository::ArtifactRepository;
 pub use audit_repository::{AuditRepository, NewAuditRecord};
@@ -42,6 +45,7 @@ pub use model_gateway::{
 pub use project_repository::ProjectRepository;
 pub use readiness::{MemoryReadiness, Readiness};
 pub use session_repository::SessionRepository;
+pub use skill_repository::{ResolvedSkills, SkillLookup, SkillRepoError, SkillRepository};
 
 /// Error returned by every repository. Kept free of any adapter types so the
 /// core crate never depends on SQLx; adapters map their native errors in.

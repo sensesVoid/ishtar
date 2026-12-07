@@ -4,6 +4,7 @@
 //! repositories, and a Postgres readiness probe. Runtime queries use
 //! `query_as` (never the compile-time macros) so no `.sqlx` cache is checked in.
 
+pub mod agent_repository;
 pub mod artifact_repository;
 pub mod audit_repository;
 pub mod memory_admin_repository;
@@ -16,6 +17,7 @@ pub mod readiness;
 pub mod session_repository;
 pub mod tx;
 
+pub use agent_repository::PgAgentRepository;
 pub use artifact_repository::PgArtifactRepository;
 pub use audit_repository::PgAuditRepository;
 pub use memory_admin_repository::PgMemoryAdminRepository;

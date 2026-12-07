@@ -161,10 +161,27 @@ pub async fn list_retrievals(
     Ok(Json(json!({ "items": items, "next_cursor": null })).into_response())
 }
 
-/// `GET /api/v1/skills` — the global skill catalog (summaries, no bodies).
-pub async fn list_skills(State(state): State<AppState>) -> Result<Response, ApiError> {
+#[derive(Debug, Default, Deserialize)]
+pub struct ListSkillsParams {
+    /// Explicit `false` excludes retired skills server-side. Absent or
+    /// `true` keeps the MEM-03 back-compatible shape: every skill with
+    /// its `retired` flag, and consumers filter (the MEM-04 catalog
+    /// shows/hides retired rows itself).
+    #[serde(default)]
+    pub include_retired: Option<bool>,
+}
+
+/// `GET /api/v1/skills?include_retired=` — the global skill catalog
+/// (summaries, no bodies).
+pub async fn list_skills(
+    State(state): State<AppState>,
+    Query(params): Query<ListSkillsParams>,
+) -> Result<Response, ApiError> {
     let memory = require_memory(&state)?;
-    let items = memory.list_skills().await.map_err(map_memory_error)?;
+    let mut items = memory.list_skills().await.map_err(map_memory_error)?;
+    if params.include_retired == Some(false) {
+        items.retain(|skill| !skill.retired);
+    }
     Ok(Json(json!({ "items": items })).into_response())
 }
 
