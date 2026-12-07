@@ -1,0 +1,26 @@
+name: ci
+on: [push, pull_request]
+jobs:
+  rust:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: ishtar
+          POSTGRES_PASSWORD: ishtar
+          POSTGRES_DB: ishtar
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U ishtar"
+          --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      DATABASE_URL: postgres://ishtar:ishtar@localhost:5432/ishtar
+      ISHTAR_AUTH_TOKEN: test-token
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with: { toolchain: "1.97.1", components: "rustfmt,clippy" }
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo test --workspace

@@ -1,0 +1,17 @@
+# Rust
+/target
+**/*.rs.bk
+
+# Node / pnpm
+node_modules/
+dist/
+.pnpm-store/
+
+# Local environment and data
+.env
+.dev/
+
+# Logs and OS noise
+*.log
+.DS_Store
+Thumbs.db

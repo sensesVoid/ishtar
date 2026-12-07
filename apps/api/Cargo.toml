@@ -1,0 +1,23 @@
+[package]
+name = "ishtar-server"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "ishtar-server"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+dotenvy.workspace = true
+ishtar-api = { path = "../../crates/ishtar-api" }
+ishtar-core = { path = "../../crates/ishtar-core" }
+ishtar-database = { path = "../../crates/ishtar-database" }
+ishtar-domain = { path = "../../crates/ishtar-domain" }
+ishtar-events = { path = "../../crates/ishtar-events" }
+ishtar-protocol = { path = "../../crates/ishtar-protocol" }
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

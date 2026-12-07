@@ -1,0 +1,10 @@
+{
+  "name": "ishtar",
+  "private": true,
+  "packageManager": "pnpm@12.26.0",
+  "scripts": {
+    "dev:web": "pnpm --filter web dev",
+    "test:web": "pnpm --filter web test",
+    "build:web": "pnpm --filter web build"
+  }
+}

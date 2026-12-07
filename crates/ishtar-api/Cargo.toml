@@ -1,0 +1,11 @@
+[package]
+name = "ishtar-api"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+ishtar-core = { path = "../ishtar-core" }
+ishtar-events = { path = "../ishtar-events" }
+ishtar-protocol = { path = "../ishtar-protocol" }

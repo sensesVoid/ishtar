@@ -1,0 +1,11 @@
+[package]
+name = "ishtar-database"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+ishtar-core = { path = "../ishtar-core" }
+ishtar-domain = { path = "../ishtar-domain" }
+sqlx.workspace = true
