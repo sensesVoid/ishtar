@@ -9,5 +9,6 @@ license.workspace = true
 async-trait.workspace = true
 ishtar-domain = { path = "../ishtar-domain" }
 ishtar-protocol = { path = "../ishtar-protocol" }
+serde_json.workspace = true
 thiserror.workspace = true
 uuid.workspace = true

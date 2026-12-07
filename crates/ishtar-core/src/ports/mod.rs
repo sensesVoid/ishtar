@@ -1,10 +1,12 @@
 //! Ports (traits) that adapters implement. The core crate defines the
 //! contracts; concrete adapters live in `ishtar-database`, `ishtar-events`, etc.
 
+pub mod event_store;
 pub mod project_repository;
 pub mod readiness;
 pub mod session_repository;
 
+pub use event_store::{EventError, EventStore, NewEvent};
 pub use project_repository::ProjectRepository;
 pub use readiness::Readiness;
 pub use session_repository::SessionRepository;

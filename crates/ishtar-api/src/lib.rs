@@ -15,7 +15,7 @@ use ishtar_core::config::{Environment, Settings};
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::prelude::*;
 
-use crate::routes::{health, projects};
+use crate::routes::{events, health, projects};
 
 /// Build the API router.
 ///
@@ -25,6 +25,7 @@ pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/api/v1/health", get(health::health))
         .route("/api/v1/ready", get(health::ready))
+        .route("/api/v1/events", get(events::stream))
         .route(
             "/api/v1/projects",
             get(projects::list).post(projects::create),
@@ -39,6 +40,9 @@ pub fn router(state: AppState) -> Router {
 }
 
 /// Bearer-token check with a constant-time comparison.
+///
+/// `EventSource` cannot send an `Authorization` header, so the SSE route also
+/// accepts the token as a `?token=` query parameter. The token is never logged.
 async fn auth_middleware(
     axum::extract::State(state): axum::extract::State<AppState>,
     request: axum::extract::Request,
@@ -56,11 +60,31 @@ async fn auth_middleware(
         .and_then(|value| value.to_str().ok())
         .unwrap_or_default();
 
-    if constant_time_eq(provided.as_bytes(), expected.as_bytes()) {
+    let header_ok = constant_time_eq(provided.as_bytes(), expected.as_bytes());
+
+    // Query-token fallback, restricted to the SSE route only.
+    let query_ok = path == "/api/v1/events"
+        && request
+            .uri()
+            .query()
+            .and_then(query_token)
+            .is_some_and(|token| {
+                constant_time_eq(token.as_bytes(), state.settings.auth_token.as_bytes())
+            });
+
+    if header_ok || query_ok {
         next.run(request).await
     } else {
         ApiError::Unauthorized.into_response()
     }
+}
+
+/// Extract the `token` query parameter, if any.
+fn query_token(query: &str) -> Option<String> {
+    query.split('&').find_map(|pair| {
+        let (key, value) = pair.split_once('=')?;
+        (key == "token").then(|| value.to_owned())
+    })
 }
 
 /// Length-independent comparison for the bearer token.

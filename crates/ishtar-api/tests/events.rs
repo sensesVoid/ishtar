@@ -1,0 +1,190 @@
+//! SSE event-log tests against a real Postgres (one isolated database per test).
+//!
+//! Covers the three FND-04 behaviours: replay after `Last-Event-ID`, live
+//! delivery, and the heartbeat comment.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use http_body_util::BodyExt;
+use ishtar_api::{AppState, router};
+use ishtar_core::config::Settings;
+use ishtar_core::ports::{EventStore, NewEvent};
+use ishtar_database::{MIGRATOR, PgProjectRepository, PgReadiness};
+use ishtar_events::{EventBus, PgEventStore};
+use ishtar_protocol::AggregateRef;
+use serde_json::json;
+use sqlx::PgPool;
+use tower::ServiceExt;
+use uuid::Uuid;
+
+fn settings() -> Settings {
+    Settings::from_iter([
+        ("DATABASE_URL".into(), "postgres://x".into()),
+        ("ISHTAR_AUTH_TOKEN".into(), "test-token".into()),
+    ])
+    .unwrap()
+}
+
+/// Build the router plus a handle to the concrete store so a test can append
+/// events after an SSE client has connected.
+async fn setup(pool: PgPool, heartbeat: Duration) -> (AppState, Arc<PgEventStore>) {
+    MIGRATOR.run(&pool).await.unwrap();
+
+    let bus = EventBus::new();
+    let store = Arc::new(PgEventStore::new(pool.clone(), bus.clone()));
+    let readiness = Arc::new(PgReadiness::new(pool.clone()));
+    let projects = Arc::new(PgProjectRepository::new(pool));
+
+    let state = AppState::new(settings(), readiness, projects, store.clone(), bus)
+        .with_sse_heartbeat(heartbeat);
+    (state, store)
+}
+
+fn aggregate() -> AggregateRef {
+    AggregateRef {
+        r#type: "project".into(),
+        id: Uuid::now_v7(),
+    }
+}
+
+fn events_request(uri: &str, headers: &[(&str, &str)]) -> Request<Body> {
+    let mut builder = Request::builder().uri(uri);
+    for (key, value) in headers {
+        builder = builder.header(*key, *value);
+    }
+    builder.body(Body::empty()).unwrap()
+}
+
+/// Read one complete SSE event block (terminated by a blank line) from the body.
+async fn read_event(body: &mut Body) -> String {
+    let mut buffer = String::new();
+    loop {
+        let frame = tokio::time::timeout(Duration::from_secs(2), body.frame())
+            .await
+            .expect("timed out waiting for an SSE frame")
+            .expect("SSE body error")
+            .expect("SSE stream ended unexpectedly");
+        if let Some(data) = frame.data_ref() {
+            buffer.push_str(std::str::from_utf8(data).unwrap());
+        }
+        if let Some(index) = buffer.find("\n\n") {
+            return buffer[..index].to_owned();
+        }
+    }
+}
+
+#[sqlx::test]
+async fn sse_replays_events_after_last_id(pool: PgPool) {
+    let (state, store) = setup(pool, Duration::from_secs(15)).await;
+
+    // Seed three events: seq 1, 2, 3.
+    for n in 0..3 {
+        store
+            .append(NewEvent::new(
+                "project.created",
+                aggregate(),
+                json!({ "n": n }),
+            ))
+            .await
+            .unwrap();
+    }
+
+    let app = router(state);
+
+    // `Last-Event-ID: 1` replays from seq 2 onward.
+    let response = app
+        .clone()
+        .oneshot(events_request(
+            "/api/v1/events",
+            &[
+                ("authorization", "Bearer test-token"),
+                ("last-event-id", "1"),
+            ],
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut body = response.into_body();
+    let first = read_event(&mut body).await;
+    assert!(first.contains("id: 2"), "first frame was: {first}");
+    assert!(
+        first.contains("event: project.created"),
+        "first frame was: {first}"
+    );
+
+    // The explicit `after` query is the equivalent form.
+    let response = app
+        .oneshot(events_request(
+            "/api/v1/events?after=1",
+            &[("authorization", "Bearer test-token")],
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut body = response.into_body();
+    let first = read_event(&mut body).await;
+    assert!(first.contains("id: 2"), "first frame was: {first}");
+}
+
+#[sqlx::test]
+async fn sse_delivers_live_events(pool: PgPool) {
+    let (state, store) = setup(pool, Duration::from_secs(15)).await;
+    let app = router(state);
+
+    // Connect first, using the `?token=` fallback that `EventSource` needs.
+    let response = app
+        .clone()
+        .oneshot(events_request(
+            "/api/v1/events?after=0&token=test-token",
+            &[],
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut body = response.into_body();
+
+    // Append after the subscriber is attached; the event must arrive live.
+    let appended = store
+        .append(NewEvent::new(
+            "project.created",
+            aggregate(),
+            json!({ "name": "Atlas" }),
+        ))
+        .await
+        .unwrap();
+
+    let frame = read_event(&mut body).await;
+    assert!(
+        frame.contains(&format!("id: {}", appended.seq)),
+        "frame was: {frame}"
+    );
+    assert!(
+        frame.contains("event: project.created"),
+        "frame was: {frame}"
+    );
+    assert!(frame.contains("Atlas"), "frame was: {frame}");
+}
+
+#[sqlx::test]
+async fn heartbeat_is_sent(pool: PgPool) {
+    // A short interval keeps the test fast; production uses 15 s.
+    let (state, _store) = setup(pool, Duration::from_millis(50)).await;
+    let app = router(state);
+
+    let response = app
+        .oneshot(events_request(
+            "/api/v1/events?after=0",
+            &[("authorization", "Bearer test-token")],
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let mut body = response.into_body();
+    let frame = read_event(&mut body).await;
+    assert!(frame.starts_with(':'), "heartbeat frame was: {frame}");
+    assert!(frame.contains("heartbeat"), "heartbeat frame was: {frame}");
+}

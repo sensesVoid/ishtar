@@ -7,6 +7,7 @@ license.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+async-stream.workspace = true
 async-trait.workspace = true
 axum.workspace = true
 ishtar-core = { path = "../ishtar-core" }
@@ -22,6 +23,7 @@ tracing-subscriber.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+http-body-util = "0.1"
 ishtar-database = { path = "../ishtar-database" }
 sqlx.workspace = true
 tower = { workspace = true, features = ["util"] }
