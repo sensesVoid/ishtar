@@ -4,6 +4,8 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use ishtar_core::ports::{ProjectRepository, RepoError};
 use ishtar_domain::project::{NewProject, Project, ProjectStatus};
+use ishtar_events::EventBus;
+use ishtar_protocol::{AggregateRef, EventEnvelope};
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -45,13 +47,18 @@ impl ProjectRow {
 }
 
 /// Project repository backed by a Postgres connection pool.
+///
+/// On create it writes the row and its `project.created` event in one
+/// transaction, then publishes the committed envelope on the [`EventBus`] so
+/// live SSE subscribers see it without waiting for a replay.
 pub struct PgProjectRepository {
     pool: PgPool,
+    bus: EventBus,
 }
 
 impl PgProjectRepository {
-    pub fn new(pool: PgPool) -> Self {
-        Self { pool }
+    pub fn new(pool: PgPool, bus: EventBus) -> Self {
+        Self { pool, bus }
     }
 }
 
@@ -107,20 +114,30 @@ impl ProjectRepository for PgProjectRepository {
         .await
         .map_err(db_err)?;
 
-        append_event(
-            &mut *tx,
-            &NewEventRow {
-                id: Uuid::now_v7(),
-                r#type: "project.created".to_owned(),
-                aggregate_type: "project".to_owned(),
-                aggregate_id: id,
-                payload: serde_json::json!({ "id": id, "name": name }),
-            },
-        )
-        .await
-        .map_err(db_err)?;
+        let event = NewEventRow {
+            id: Uuid::now_v7(),
+            r#type: "project.created".to_owned(),
+            aggregate_type: "project".to_owned(),
+            aggregate_id: id,
+            payload: serde_json::json!({ "id": id, "name": name }),
+        };
+        let appended = append_event(&mut *tx, &event).await.map_err(db_err)?;
 
         tx.commit().await.map_err(db_err)?;
+
+        // Persist before broadcast: only publish once the transaction is durable.
+        self.bus.publish(&EventEnvelope {
+            id: event.id,
+            seq: appended.seq,
+            r#type: event.r#type,
+            occurred_at: appended.occurred_at,
+            aggregate: AggregateRef {
+                r#type: event.aggregate_type,
+                id: event.aggregate_id,
+            },
+            data: event.payload,
+        });
+
         Ok(row.into_domain())
     }
 

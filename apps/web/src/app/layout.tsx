@@ -1,0 +1,90 @@
+import { Activity, FolderKanban, LayoutDashboard } from "lucide-react";
+import { useQuery } from "@tanstack/react-query";
+import { NavLink, Outlet } from "react-router-dom";
+
+import { useEventStreamContext } from "@/app/event-stream";
+import { Badge } from "@/components/ui/badge";
+import { apiFetch } from "@/lib/api";
+import { healthSchema } from "@/lib/schemas";
+import { cn } from "@/lib/utils";
+
+const NAV = [
+  { to: "/", label: "Overview", icon: LayoutDashboard, end: true },
+  { to: "/activity", label: "Activity", icon: Activity, end: false },
+  { to: "/projects", label: "Projects", icon: FolderKanban, end: false },
+];
+
+const STREAM_LABEL: Record<string, string> = {
+  connecting: "Connecting…",
+  open: "Live",
+  closed: "Reconnecting…",
+};
+
+/** Application shell: sidebar navigation plus a status header. */
+export function Layout() {
+  const { status } = useEventStreamContext();
+  const health = useQuery({
+    queryKey: ["health"],
+    queryFn: () => apiFetch("/health", healthSchema),
+    refetchInterval: 15_000,
+  });
+
+  const apiState = health.isPending
+    ? "checking"
+    : health.isError
+      ? "down"
+      : "up";
+
+  return (
+    <div className="flex min-h-screen">
+      <aside className="flex w-56 flex-col border-r bg-muted/30">
+        <div className="flex h-14 items-center border-b px-4 text-lg font-semibold">
+          ISHTAR
+        </div>
+        <nav className="flex flex-1 flex-col gap-1 p-2">
+          {NAV.map(({ to, label, icon: Icon, end }) => (
+            <NavLink
+              key={to}
+              to={to}
+              end={end}
+              className={({ isActive }) =>
+                cn(
+                  "flex items-center gap-2 rounded-md px-3 py-2 text-sm font-medium transition-colors",
+                  isActive
+                    ? "bg-accent text-accent-foreground"
+                    : "text-muted-foreground hover:bg-accent/60 hover:text-foreground",
+                )
+              }
+            >
+              <Icon className="h-4 w-4" />
+              {label}
+            </NavLink>
+          ))}
+        </nav>
+      </aside>
+
+      <div className="flex min-w-0 flex-1 flex-col">
+        <header className="flex h-14 items-center justify-end gap-3 border-b px-6">
+          <span className="text-sm text-muted-foreground">API</span>
+          <Badge
+            variant={apiState === "up" ? "secondary" : "destructive"}
+            data-testid="api-status"
+          >
+            {apiState}
+          </Badge>
+          <span className="text-sm text-muted-foreground">Stream</span>
+          <Badge
+            variant={status === "open" ? "secondary" : "outline"}
+            data-testid="stream-status"
+          >
+            {STREAM_LABEL[status] ?? status}
+          </Badge>
+        </header>
+
+        <main className="flex-1 overflow-auto p-6">
+          <Outlet />
+        </main>
+      </div>
+    </div>
+  );
+}

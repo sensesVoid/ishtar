@@ -837,6 +837,8 @@ dependencies = [
  "chrono",
  "ishtar-core",
  "ishtar-domain",
+ "ishtar-events",
+ "ishtar-protocol",
  "serde_json",
  "sqlx",
  "tokio",

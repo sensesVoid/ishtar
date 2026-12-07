@@ -48,7 +48,7 @@ async fn main() -> anyhow::Result<()> {
     let state = AppState::new(
         settings,
         Arc::new(PgReadiness::new(pool.clone())),
-        Arc::new(PgProjectRepository::new(pool)),
+        Arc::new(PgProjectRepository::new(pool, bus.clone())),
         events,
         bus,
     );

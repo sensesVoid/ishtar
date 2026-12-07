@@ -5,6 +5,7 @@
 //! inserts an event on the caller's connection, so the event and the state
 //! change commit or roll back together. A general outbox arrives in Phase 4.
 
+use chrono::{DateTime, Utc};
 use serde_json::Value;
 use uuid::Uuid;
 
@@ -24,23 +25,40 @@ pub(crate) struct NewEventRow {
     pub payload: Value,
 }
 
+/// The database-assigned position and timestamp of an appended event.
+///
+/// Repositories need these to build the [`EventEnvelope`] they publish on the
+/// [`EventBus`](ishtar_events::EventBus) *after* the transaction commits.
+pub(crate) struct AppendedEvent {
+    pub seq: i64,
+    pub occurred_at: DateTime<Utc>,
+}
+
 /// Append one event using the supplied executor (a transaction or the pool).
 ///
-/// Callers pass `&mut *tx` so the insert is part of their transaction.
-pub(crate) async fn append_event<'e, E>(executor: E, event: &NewEventRow) -> Result<(), sqlx::Error>
+/// Callers pass `&mut *tx` so the insert is part of their transaction. The
+/// returned [`AppendedEvent`] carries the database-assigned `seq` and
+/// `created_at` so the caller can broadcast the committed event.
+pub(crate) async fn append_event<'e, E>(
+    executor: E,
+    event: &NewEventRow,
+) -> Result<AppendedEvent, sqlx::Error>
 where
     E: sqlx::PgExecutor<'e>,
 {
-    sqlx::query(
+    let row = sqlx::query_as::<_, (i64, DateTime<Utc>)>(
         "INSERT INTO events (id, type, aggregate_type, aggregate_id, payload) \
-         VALUES ($1, $2, $3, $4, $5)",
+         VALUES ($1, $2, $3, $4, $5) RETURNING seq, created_at",
     )
     .bind(event.id)
     .bind(&event.r#type)
     .bind(&event.aggregate_type)
     .bind(event.aggregate_id)
     .bind(&event.payload)
-    .execute(executor)
+    .fetch_one(executor)
     .await?;
-    Ok(())
+    Ok(AppendedEvent {
+        seq: row.0,
+        occurred_at: row.1,
+    })
 }
