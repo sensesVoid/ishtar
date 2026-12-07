@@ -1,0 +1,11 @@
+{
+  "location": { "directory": "C:\\Users\\geral\\ishtar" },
+  "data": [
+    {
+      "id": "opencode",
+      "name": "OpenCode",
+      "activation": "enabled",
+      "package": "opencode"
+    }
+  ]
+}

@@ -1,0 +1,23 @@
+{
+  "data": [
+    {
+      "id": "msg_24e73451700113k9imo4ED6788",
+      "sessionID": "ses_db190f6a8ffeBtfzWJLOXiN6OF",
+      "time": { "created": 1796612506920 },
+      "type": "user",
+      "payload": { "text": "Implement COR-01 OpenCode adapter" }
+    },
+    {
+      "id": "msg_24e73451700113k9imo4ED6789",
+      "sessionID": "ses_db190f6a8ffeBtfzWJLOXiN6OF",
+      "time": { "created": 1796612506920, "firstToken": 1796612509956, "streamed": 1796612511661 },
+      "type": "assistant",
+      "agent": "general",
+      "model": { "id": "deepseek-v4.1-flash-free", "providerID": "opencode", "variant": "max" },
+      "content": [
+        { "type": "text", "text": "I'll implement the OpenCode gateway adapter now." }
+      ]
+    }
+  ],
+  "cursor": { "previous": null, "next": null }
+}

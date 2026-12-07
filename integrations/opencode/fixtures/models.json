@@ -1,0 +1,44 @@
+{
+  "location": { "directory": "C:\\Users\\geral\\ishtar" },
+  "data": [
+    {
+      "id": "opencode/deepseek-v4.1-flash-free",
+      "modelID": "deepseek-v4.1-flash-free",
+      "providerID": "opencode",
+      "name": "DeepSeek V4.1 Flash (free)",
+      "capabilities": { "tools": true, "input": ["text"], "output": ["text"] },
+      "variants": [],
+      "time": { "released": 1767225600000 },
+      "cost": [],
+      "status": "active",
+      "enabled": true,
+      "limit": { "context": 131072, "output": 8192 }
+    },
+    {
+      "id": "opencode/hy4-flash-free",
+      "modelID": "hy4-flash-free",
+      "providerID": "opencode",
+      "name": "Hunyuan 4 Flash (free)",
+      "capabilities": { "tools": true, "input": ["text"], "output": ["text"] },
+      "variants": [],
+      "time": { "released": 1767225600000 },
+      "cost": [],
+      "status": "active",
+      "enabled": true,
+      "limit": { "context": 32768, "output": 4096 }
+    },
+    {
+      "id": "opencode/tidepool-alpha-free",
+      "modelID": "tidepool-alpha-free",
+      "providerID": "opencode",
+      "name": "Tidepool Alpha (free)",
+      "capabilities": { "tools": true, "input": ["text"], "output": ["text"] },
+      "variants": [],
+      "time": { "released": 1767225600000 },
+      "cost": [],
+      "status": "active",
+      "enabled": true,
+      "limit": { "context": 65536, "output": 8192 }
+    }
+  ]
+}
