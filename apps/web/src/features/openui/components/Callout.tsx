@@ -18,14 +18,24 @@ const TONE_CLASS: Record<NonNullable<CalloutProps["tone"]>, string> = {
   success: "border-green-600 bg-green-50 dark:bg-green-950/30",
 };
 
+const TONE_MARK: Record<NonNullable<CalloutProps["tone"]>, string> = {
+  info: "ℹ",
+  warning: "⚠",
+  error: "⛔",
+  success: "✓",
+};
+
 export function CalloutView({ tone = "info", title, text }: CalloutProps) {
   return (
     <div
-      role={tone === "error" ? "alert" : "note"}
-      className={cn("rounded-md border-l-4 border bg-card p-4 text-sm", TONE_CLASS[tone])}
+      role={tone === "error" || tone === "warning" ? "alert" : "note"}
+      className={cn("flex gap-2 rounded-md border-l-4 border bg-card p-4 text-sm", TONE_CLASS[tone])}
     >
-      {title !== undefined ? <div className="font-semibold">{title}</div> : null}
-      <div className={title !== undefined ? "mt-1" : undefined}>{text}</div>
+      <span aria-hidden="true">{TONE_MARK[tone]}</span>
+      <div className="min-w-0">
+        {title !== undefined ? <div className="font-semibold">{title}</div> : null}
+        <div className={title !== undefined ? "mt-1" : undefined}>{text}</div>
+      </div>
     </div>
   );
 }

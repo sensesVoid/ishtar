@@ -21,7 +21,7 @@ import { assertValidRegistry } from "./registry-validation";
  * REGISTRY_VERSION whenever the registry hash changes (the export script
  * refuses to write a changed hash under the same version).
  */
-export const REGISTRY_VERSION = "1.0.0";
+export const REGISTRY_VERSION = "1.1.0";
 
 export const LIBRARY_ID = "ishtar-v1";
 
@@ -36,7 +36,7 @@ export const LIBRARY_ID = "ishtar-v1";
  * whenever `pnpm openui:export` reports a new hash.
  */
 export const REGISTRY_HASH =
-  "sha256:4db9bd0a3f407ffaae8c1d60791d5dae2f29e9eea9349217876291ca870c7732";
+  "sha256:b2384298b7710a88faa22b5dafc480dad2c1079419697b0ef0e080cd5a9b44b8";
 
 export const components = [
   Stack,
