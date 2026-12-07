@@ -1,4 +1,4 @@
-import { Activity, FolderKanban, LayoutDashboard } from "lucide-react";
+import { Activity, FolderKanban, LayoutDashboard, MessageSquare } from "lucide-react";
 import { useQuery } from "@tanstack/react-query";
 import { NavLink, Outlet } from "react-router-dom";
 
@@ -11,6 +11,7 @@ import { cn } from "@/lib/utils";
 const NAV = [
   { to: "/", label: "Overview", icon: LayoutDashboard, end: true },
   { to: "/activity", label: "Activity", icon: Activity, end: false },
+  { to: "/chat", label: "Chat", icon: MessageSquare, end: false },
   { to: "/projects", label: "Projects", icon: FolderKanban, end: false },
 ];
 

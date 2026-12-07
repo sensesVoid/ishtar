@@ -1,0 +1,164 @@
+import { describe, expect, it, vi } from "vitest";
+import { render, screen } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+
+import { MessageBubble } from "@/features/chat/MessageBubble";
+import type { ChatMessage } from "@/features/chat/types";
+
+const SESSION_ID = "0192f0c0-0000-7000-8000-0000000000aa";
+const MESSAGE_ID = "0192f0c0-0000-7000-8000-0000000000b1";
+
+function makeMessage(overrides: Partial<ChatMessage>): ChatMessage {
+  return {
+    id: MESSAGE_ID,
+    session_id: SESSION_ID,
+    opencode_message_id: "msg_asst_1",
+    role: "assistant",
+    status: "completed",
+    model_provider: "opencode",
+    model_id: "gpt-5",
+    attempt: 1,
+    content: {},
+    created_at: "2026-12-07T10:00:00Z",
+    parts: [],
+    ...overrides,
+  };
+}
+
+describe("MessageBubble markdown", () => {
+  it("renders GFM tables and syntax-highlighted code blocks", () => {
+    const text = [
+      "| Model | Context |",
+      "| --- | --- |",
+      "| GPT-5 | 400k |",
+      "",
+      "```ts",
+      "export const answer = 42;",
+      "```",
+    ].join("\n");
+
+    const { container } = render(
+      <MessageBubble
+        message={makeMessage({
+          parts: [
+            {
+              id: "0192f0c0-0000-7000-8000-0000000000c1",
+              message_id: MESSAGE_ID,
+              ordinal: 0,
+              part_type: "text",
+              content: { text, status: "completed" },
+              created_at: "2026-12-07T10:00:00Z",
+            },
+          ],
+        })}
+      />,
+    );
+
+    const table = screen.getByRole("table");
+    expect(table).toBeVisible();
+    expect(screen.getByRole("cell", { name: "GPT-5" })).toBeVisible();
+    expect(screen.getByRole("cell", { name: "400k" })).toBeVisible();
+    // rehype-highlight wraps tokens in spans (the hljs classes prove the
+    // highlighting ran); the block's text content is the code.
+    const code = container.querySelector("code.hljs");
+    expect(code).not.toBeNull();
+    expect(code?.textContent).toContain("export const answer = 42;");
+  });
+
+  it("renders reasoning and tool parts in collapsible cards", async () => {
+    const user = userEvent.setup();
+    render(
+      <MessageBubble
+        message={makeMessage({
+          parts: [
+            {
+              id: "0192f0c0-0000-7000-8000-0000000000c2",
+              message_id: MESSAGE_ID,
+              ordinal: 0,
+              part_type: "reasoning",
+              content: { text: "Checking the file first.", status: "completed" },
+              created_at: "2026-12-07T10:00:00Z",
+            },
+            {
+              id: "0192f0c0-0000-7000-8000-0000000000c3",
+              message_id: MESSAGE_ID,
+              ordinal: 1,
+              part_type: "tool",
+              content: {
+                name: "read",
+                input: { path: "README.md" },
+                output: "file contents",
+                status: "completed",
+              },
+              created_at: "2026-12-07T10:00:01Z",
+            },
+          ],
+        })}
+      />,
+    );
+
+    expect(screen.getByTestId("reasoning-card")).toBeInTheDocument();
+    expect(screen.getByText(/Reasoning/)).toBeVisible();
+    // Collapsed by default; expanding the card reveals the reasoning text.
+    await user.click(screen.getByText(/Reasoning/));
+    expect(screen.getByText("Checking the file first.")).toBeVisible();
+
+    const toolCard = screen.getByTestId("tool-call-card");
+    expect(toolCard).toBeVisible();
+    expect(screen.getByText("read")).toBeVisible();
+    // Collapsed by default: output hidden until expanded.
+    expect(screen.queryByText("file contents")).toBeNull();
+    await user.click(screen.getByRole("button", { name: /read/ }));
+    expect(screen.getByText("file contents")).toBeVisible();
+    expect(screen.getByText(/README\.md/)).toBeVisible();
+  });
+
+  it("shows the streaming caret and an error part with retry", async () => {
+    const user = userEvent.setup();
+    const onRetry = vi.fn();
+    const { rerender } = render(
+      <MessageBubble
+        message={makeMessage({
+          status: "streaming",
+          parts: [
+            {
+              id: "0192f0c0-0000-7000-8000-0000000000c4",
+              message_id: MESSAGE_ID,
+              ordinal: 0,
+              part_type: "text",
+              content: { text: "working", status: "streaming" },
+              created_at: "2026-12-07T10:00:00Z",
+            },
+          ],
+        })}
+        onRetry={onRetry}
+      />,
+    );
+    expect(screen.getByTestId("streaming-caret")).toBeVisible();
+
+    rerender(
+      <MessageBubble
+        message={makeMessage({
+          status: "failed",
+          parts: [
+            {
+              id: "0192f0c0-0000-7000-8000-0000000000c5",
+              message_id: MESSAGE_ID,
+              ordinal: 0,
+              part_type: "error",
+              content: { error: "model exploded" },
+              created_at: "2026-12-07T10:00:00Z",
+            },
+          ],
+        })}
+        onRetry={onRetry}
+      />,
+    );
+
+    expect(screen.getByTestId("error-part")).toBeVisible();
+    expect(screen.getByText("model exploded")).toBeVisible();
+    await user.click(screen.getByRole("button", { name: "Retry" }));
+    expect(onRetry).toHaveBeenCalledTimes(1);
+    expect(onRetry.mock.calls[0][0].id).toBe(MESSAGE_ID);
+  });
+});

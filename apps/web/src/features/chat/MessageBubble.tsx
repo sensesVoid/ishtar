@@ -1,0 +1,322 @@
+import type { ComponentPropsWithoutRef } from "react";
+import { Bot, Brain, RotateCcw, TriangleAlert, User } from "lucide-react";
+import ReactMarkdown from "react-markdown";
+import remarkGfm from "remark-gfm";
+import rehypeHighlight from "rehype-highlight";
+// Token colours for fenced code blocks rendered by rehype-highlight.
+import "highlight.js/styles/github.css";
+
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { cn } from "@/lib/utils";
+
+import { ToolCallCard } from "@/features/chat/ToolCallCard";
+import {
+  isStreaming,
+  messageText,
+  partStatus,
+  partText,
+  type ChatMessage,
+  type MessagePart,
+} from "@/features/chat/types";
+
+export interface MessageBubbleProps {
+  message: ChatMessage;
+  /** Retry this turn (failed/interrupted assistant messages, error parts). */
+  onRetry?: (message: ChatMessage) => void;
+  retryPending?: boolean;
+}
+
+/** Format an ISO timestamp as a short local date/time. */
+function formatTime(value: string): string {
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) {
+    return value;
+  }
+  return date.toLocaleString();
+}
+
+const MARKDOWN_COMPONENTS: ComponentPropsWithoutRef<typeof ReactMarkdown>["components"] = {
+  table: ({ children, ...props }) => (
+    <div className="my-2 overflow-x-auto">
+      <table className="w-full border-collapse text-sm" {...props}>
+        {children}
+      </table>
+    </div>
+  ),
+  th: ({ children, ...props }) => (
+    <th className="border px-2 py-1 text-left font-semibold" {...props}>
+      {children}
+    </th>
+  ),
+  td: ({ children, ...props }) => (
+    <td className="border px-2 py-1 align-top" {...props}>
+      {children}
+    </td>
+  ),
+  pre: ({ children, ...props }) => (
+    <pre
+      className="my-2 overflow-x-auto rounded-md bg-muted p-3 font-mono text-xs"
+      {...props}
+    >
+      {children}
+    </pre>
+  ),
+  code: ({ className, children, ...props }) => (
+    <code className={cn("font-mono text-[0.9em]", className)} {...props}>
+      {children}
+    </code>
+  ),
+  a: ({ children, ...props }) => (
+    <a className="underline underline-offset-2" {...props}>
+      {children}
+    </a>
+  ),
+  p: ({ children, ...props }) => (
+    <p className="my-1" {...props}>
+      {children}
+    </p>
+  ),
+};
+
+/** Markdown with GFM tables and syntax-highlighted code (COR-04). */
+export function MarkdownText({ text }: { text: string }) {
+  return (
+    <ReactMarkdown
+      remarkPlugins={[remarkGfm]}
+      rehypePlugins={[rehypeHighlight]}
+      components={MARKDOWN_COMPONENTS}
+    >
+      {text}
+    </ReactMarkdown>
+  );
+}
+
+function ReasoningCard({ part }: { part: MessagePart }) {
+  const text = partText(part);
+  return (
+    <details className="rounded-md border bg-muted/40" data-testid="reasoning-card">
+      <summary className="flex cursor-pointer items-center gap-2 px-3 py-2 text-sm font-medium">
+        <Brain className="h-4 w-4 text-muted-foreground" />
+        Reasoning
+        {partStatus(part) === "streaming" ? (
+          <Badge variant="outline">thinking…</Badge>
+        ) : null}
+      </summary>
+      <div className="border-t px-3 py-2 text-sm text-muted-foreground">
+        <MarkdownText text={text} />
+      </div>
+    </details>
+  );
+}
+
+function ErrorPart({
+  part,
+  message,
+  onRetry,
+  retryPending,
+}: {
+  part: MessagePart;
+  message: ChatMessage;
+  onRetry?: (message: ChatMessage) => void;
+  retryPending?: boolean;
+}) {
+  const content =
+    part.content != null && typeof part.content === "object" && !Array.isArray(part.content)
+      ? (part.content as Record<string, unknown>)
+      : {};
+  const error =
+    typeof content.error === "string"
+      ? content.error
+      : typeof content.reason === "string"
+        ? content.reason
+        : "This turn failed.";
+  return (
+    <div
+      className="flex items-start gap-2 rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-sm"
+      data-testid="error-part"
+    >
+      <TriangleAlert className="mt-0.5 h-4 w-4 shrink-0 text-destructive" />
+      <div className="min-w-0 flex-1">
+        <p className="text-destructive">{error}</p>
+      </div>
+      {onRetry ? (
+        <Button
+          type="button"
+          size="sm"
+          variant="outline"
+          disabled={retryPending}
+          onClick={() => onRetry(message)}
+        >
+          <RotateCcw className="h-3.5 w-3.5" />
+          Retry
+        </Button>
+      ) : null}
+    </div>
+  );
+}
+
+const STATUS_LABEL: Record<ChatMessage["status"], string> = {
+  pending: "Pending",
+  streaming: "Streaming",
+  completed: "Completed",
+  failed: "Failed",
+  interrupted: "Interrupted",
+};
+
+/**
+ * One transcript message: avatar, author, timestamp, attempt/status
+ * badges, and its ordered parts (markdown text/reasoning, collapsible
+ * tool calls, and error cards with retry).
+ */
+export function MessageBubble({ message, onRetry, retryPending = false }: MessageBubbleProps) {
+  const isUser = message.role === "user";
+  const streaming = isStreaming(message);
+  const showRetry =
+    onRetry != null &&
+    message.role === "assistant" &&
+    (message.status === "failed" || message.status === "interrupted");
+  const hasParts = message.parts.length > 0;
+  const plainText = messageText(message);
+
+  return (
+    <article
+      className={cn("flex gap-3", isUser && "flex-row-reverse")}
+      data-testid="message-bubble"
+      data-role={message.role}
+      data-status={message.status}
+    >
+      <div
+        aria-hidden
+        className={cn(
+          "flex h-8 w-8 shrink-0 items-center justify-center rounded-full",
+          isUser ? "bg-primary text-primary-foreground" : "bg-secondary text-secondary-foreground",
+        )}
+      >
+        {isUser ? <User className="h-4 w-4" /> : <Bot className="h-4 w-4" />}
+      </div>
+      <div className={cn("min-w-0 flex-1", isUser && "text-right")}>
+        <div
+          className={cn(
+            "flex flex-wrap items-center gap-2",
+            isUser && "flex-row-reverse",
+          )}
+        >
+          <span className="text-sm font-semibold">{isUser ? "You" : "Assistant"}</span>
+          <time className="text-xs text-muted-foreground" dateTime={message.created_at}>
+            {formatTime(message.created_at)}
+          </time>
+          {message.attempt > 1 ? (
+            <Badge variant="secondary">Attempt {message.attempt}</Badge>
+          ) : null}
+          <Badge
+            variant={message.status === "failed" ? "destructive" : "outline"}
+            data-testid="message-status"
+          >
+            {STATUS_LABEL[message.status]}
+          </Badge>
+          {message.role === "assistant" && message.model_id ? (
+            <span className="text-xs text-muted-foreground">
+              {message.model_provider ? `${message.model_provider}/` : ""}
+              {message.model_id}
+            </span>
+          ) : null}
+        </div>
+
+        <div className={cn("mt-1 space-y-2", !isUser && "max-w-3xl")}>
+          {hasParts ? (
+            message.parts.map((part) => {
+              switch (part.part_type) {
+                case "text":
+                  return (
+                    <div
+                      key={part.id}
+                      className={cn(
+                        "rounded-lg px-3 py-2 text-sm",
+                        isUser ? "inline-block bg-primary text-primary-foreground" : "bg-muted/60",
+                      )}
+                      data-testid="message-text"
+                    >
+                      <MarkdownText text={partText(part)} />
+                      {streaming ? (
+                        <span
+                          aria-hidden
+                          data-testid="streaming-caret"
+                          className="animate-pulse font-mono"
+                        >
+                          {" "}
+                          ▍
+                        </span>
+                      ) : null}
+                    </div>
+                  );
+                case "reasoning":
+                  return <ReasoningCard key={part.id} part={part} />;
+                case "tool":
+                  return <ToolCallCard key={part.id} part={part} />;
+                case "error":
+                  return (
+                    <ErrorPart
+                      key={part.id}
+                      part={part}
+                      message={message}
+                      onRetry={showRetry ? onRetry : undefined}
+                      retryPending={retryPending}
+                    />
+                  );
+                case "openui":
+                  return (
+                    <p
+                      key={part.id}
+                      className="rounded-md border px-3 py-2 text-sm text-muted-foreground"
+                    >
+                      Generated interface (OpenUI arrives in Phase 2).
+                    </p>
+                  );
+                default:
+                  return null;
+              }
+            })
+          ) : plainText ? (
+            <div
+              className={cn(
+                "rounded-lg px-3 py-2 text-sm",
+                isUser ? "inline-block bg-primary text-primary-foreground" : "bg-muted/60",
+              )}
+              data-testid="message-text"
+            >
+              <MarkdownText text={plainText} />
+            </div>
+          ) : streaming ? (
+            <p className="text-sm text-muted-foreground">
+              Waiting for the model…
+              <span
+                aria-hidden
+                data-testid="streaming-caret"
+                className="animate-pulse font-mono"
+              >
+                {" "}
+                ▍
+              </span>
+            </p>
+          ) : null}
+
+          {showRetry && !message.parts.some((part) => part.part_type === "error") ? (
+            <div>
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                disabled={retryPending}
+                onClick={() => onRetry(message)}
+              >
+                <RotateCcw className="h-3.5 w-3.5" />
+                Retry
+              </Button>
+            </div>
+          ) : null}
+        </div>
+      </div>
+    </article>
+  );
+}
