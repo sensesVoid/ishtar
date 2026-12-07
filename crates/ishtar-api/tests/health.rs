@@ -6,8 +6,13 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use ishtar_api::{AppState, Readiness, StaticReadiness, router};
 use ishtar_core::config::Settings;
-use ishtar_core::ports::{EventError, EventStore, NewEvent, ProjectRepository, RepoError};
+use ishtar_core::ports::{
+    CreateGatewaySession, EventError, EventStore, GatewayError, GatewayEvent, GatewayHealth,
+    GatewayMessage, GatewayPrompt, GatewaySession, InstructionEntry, ModelGateway, ModelSummary,
+    NewEvent, ProjectRepository, PromptReceipt, ProviderSummary, RepoError, SessionRepository,
+};
 use ishtar_domain::project::{NewProject, Project};
+use ishtar_domain::session::{NewSession, Session, SessionStatus};
 use ishtar_events::EventBus;
 use ishtar_protocol::EventEnvelope;
 use tower::ServiceExt;
@@ -55,11 +60,124 @@ impl EventStore for NoEvents {
     }
 }
 
+/// Sessions are irrelevant to health/readiness; this stub keeps `AppState`
+/// constructible without a database.
+struct NoSessions;
+
+#[async_trait::async_trait]
+impl SessionRepository for NoSessions {
+    async fn create(&self, _new: NewSession) -> Result<Session, RepoError> {
+        Err(RepoError::Database("no sessions in health tests".into()))
+    }
+
+    async fn get(&self, _id: Uuid) -> Result<Option<Session>, RepoError> {
+        Ok(None)
+    }
+
+    async fn list(
+        &self,
+        _project_id: Option<Uuid>,
+        _status: Option<SessionStatus>,
+    ) -> Result<Vec<Session>, RepoError> {
+        Ok(Vec::new())
+    }
+
+    async fn mark_active(
+        &self,
+        _id: Uuid,
+        _opencode_session_id: &str,
+        _model_provider: Option<String>,
+        _model_id: Option<String>,
+    ) -> Result<Session, RepoError> {
+        Err(RepoError::Database("no sessions in health tests".into()))
+    }
+
+    async fn mark_failed(&self, _id: Uuid, _last_error: &str) -> Result<Session, RepoError> {
+        Err(RepoError::Database("no sessions in health tests".into()))
+    }
+
+    async fn rename(&self, _id: Uuid, _title: &str) -> Result<Session, RepoError> {
+        Err(RepoError::Database("no sessions in health tests".into()))
+    }
+
+    async fn archive(&self, _id: Uuid) -> Result<Session, RepoError> {
+        Err(RepoError::Database("no sessions in health tests".into()))
+    }
+
+    async fn restore(&self, _id: Uuid) -> Result<Session, RepoError> {
+        Err(RepoError::Database("no sessions in health tests".into()))
+    }
+}
+
+/// The gateway is irrelevant to health/readiness; this stub keeps
+/// `AppState` constructible without OpenCode.
+struct StubGateway {
+    sender: tokio::sync::broadcast::Sender<GatewayEvent>,
+}
+
+impl StubGateway {
+    fn new() -> Self {
+        let (sender, _) = tokio::sync::broadcast::channel(16);
+        Self { sender }
+    }
+
+    fn unavailable<T>() -> Result<T, GatewayError> {
+        Err(GatewayError::Unavailable("stub gateway".to_owned()))
+    }
+}
+
+#[async_trait::async_trait]
+impl ModelGateway for StubGateway {
+    async fn health(&self) -> Result<GatewayHealth, GatewayError> {
+        Self::unavailable()
+    }
+    async fn list_providers(&self) -> Result<Vec<ProviderSummary>, GatewayError> {
+        Self::unavailable()
+    }
+    async fn list_models(&self) -> Result<Vec<ModelSummary>, GatewayError> {
+        Self::unavailable()
+    }
+    async fn create_session(
+        &self,
+        _request: CreateGatewaySession,
+    ) -> Result<GatewaySession, GatewayError> {
+        Self::unavailable()
+    }
+    async fn archive_session(&self, _session_id: &str) -> Result<(), GatewayError> {
+        Self::unavailable()
+    }
+    async fn prompt(
+        &self,
+        _session_id: &str,
+        _request: GatewayPrompt,
+    ) -> Result<PromptReceipt, GatewayError> {
+        Self::unavailable()
+    }
+    async fn interrupt(&self, _session_id: &str) -> Result<(), GatewayError> {
+        Self::unavailable()
+    }
+    async fn messages(&self, _session_id: &str) -> Result<Vec<GatewayMessage>, GatewayError> {
+        Self::unavailable()
+    }
+    async fn set_instructions(
+        &self,
+        _session_id: &str,
+        _entries: Vec<InstructionEntry>,
+    ) -> Result<(), GatewayError> {
+        Self::unavailable()
+    }
+    fn subscribe(&self) -> tokio::sync::broadcast::Receiver<GatewayEvent> {
+        self.sender.subscribe()
+    }
+}
+
 fn state(readiness: Arc<dyn Readiness>) -> AppState {
     AppState::new(
         settings(),
         readiness,
         Arc::new(NoProjects),
+        Arc::new(NoSessions),
+        Arc::new(StubGateway::new()),
         Arc::new(NoEvents),
         EventBus::new(),
     )

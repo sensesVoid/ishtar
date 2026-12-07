@@ -189,6 +189,9 @@ pub trait ModelGateway: Send + Sync {
         &self,
         request: CreateGatewaySession,
     ) -> Result<GatewaySession, GatewayError>;
+    /// Archive the OpenCode session (best-effort from callers: ISHTAR's local
+    /// archive is authoritative, so failures here are logged, not fatal).
+    async fn archive_session(&self, session_id: &str) -> Result<(), GatewayError>;
     async fn prompt(
         &self,
         session_id: &str,

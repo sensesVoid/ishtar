@@ -11,8 +11,12 @@ use axum::http::{Request, StatusCode};
 use http_body_util::BodyExt;
 use ishtar_api::{AppState, router};
 use ishtar_core::config::Settings;
-use ishtar_core::ports::{EventStore, NewEvent};
-use ishtar_database::{MIGRATOR, PgProjectRepository, PgReadiness};
+use ishtar_core::ports::{
+    CreateGatewaySession, EventStore, GatewayError, GatewayEvent, GatewayHealth, GatewayMessage,
+    GatewayPrompt, GatewaySession, InstructionEntry, ModelGateway, ModelSummary, NewEvent,
+    PromptReceipt, ProviderSummary,
+};
+use ishtar_database::{MIGRATOR, PgProjectRepository, PgReadiness, PgSessionRepository};
 use ishtar_events::{EventBus, PgEventStore};
 use ishtar_protocol::AggregateRef;
 use serde_json::json;
@@ -28,6 +32,68 @@ fn settings() -> Settings {
     .unwrap()
 }
 
+/// Sessions/gateway are irrelevant to the SSE tests; this stub keeps
+/// `AppState` constructible without a gateway.
+struct StubGateway {
+    sender: tokio::sync::broadcast::Sender<GatewayEvent>,
+}
+
+impl StubGateway {
+    fn new() -> Self {
+        let (sender, _) = tokio::sync::broadcast::channel(16);
+        Self { sender }
+    }
+
+    fn unavailable<T>() -> Result<T, GatewayError> {
+        Err(GatewayError::Unavailable("stub gateway".to_owned()))
+    }
+}
+
+#[async_trait::async_trait]
+impl ModelGateway for StubGateway {
+    async fn health(&self) -> Result<GatewayHealth, GatewayError> {
+        Self::unavailable()
+    }
+    async fn list_providers(&self) -> Result<Vec<ProviderSummary>, GatewayError> {
+        Self::unavailable()
+    }
+    async fn list_models(&self) -> Result<Vec<ModelSummary>, GatewayError> {
+        Self::unavailable()
+    }
+    async fn create_session(
+        &self,
+        _request: CreateGatewaySession,
+    ) -> Result<GatewaySession, GatewayError> {
+        Self::unavailable()
+    }
+    async fn archive_session(&self, _session_id: &str) -> Result<(), GatewayError> {
+        Self::unavailable()
+    }
+    async fn prompt(
+        &self,
+        _session_id: &str,
+        _request: GatewayPrompt,
+    ) -> Result<PromptReceipt, GatewayError> {
+        Self::unavailable()
+    }
+    async fn interrupt(&self, _session_id: &str) -> Result<(), GatewayError> {
+        Self::unavailable()
+    }
+    async fn messages(&self, _session_id: &str) -> Result<Vec<GatewayMessage>, GatewayError> {
+        Self::unavailable()
+    }
+    async fn set_instructions(
+        &self,
+        _session_id: &str,
+        _entries: Vec<InstructionEntry>,
+    ) -> Result<(), GatewayError> {
+        Self::unavailable()
+    }
+    fn subscribe(&self) -> tokio::sync::broadcast::Receiver<GatewayEvent> {
+        self.sender.subscribe()
+    }
+}
+
 /// Build the router plus a handle to the concrete store so a test can append
 /// events after an SSE client has connected.
 async fn setup(pool: PgPool, heartbeat: Duration) -> (AppState, Arc<PgEventStore>) {
@@ -36,10 +102,19 @@ async fn setup(pool: PgPool, heartbeat: Duration) -> (AppState, Arc<PgEventStore
     let bus = EventBus::new();
     let store = Arc::new(PgEventStore::new(pool.clone(), bus.clone()));
     let readiness = Arc::new(PgReadiness::new(pool.clone()));
-    let projects = Arc::new(PgProjectRepository::new(pool, bus.clone()));
+    let projects = Arc::new(PgProjectRepository::new(pool.clone(), bus.clone()));
+    let sessions = Arc::new(PgSessionRepository::new(pool.clone(), bus.clone()));
 
-    let state = AppState::new(settings(), readiness, projects, store.clone(), bus)
-        .with_sse_heartbeat(heartbeat);
+    let state = AppState::new(
+        settings(),
+        readiness,
+        projects,
+        sessions,
+        Arc::new(StubGateway::new()),
+        store.clone(),
+        bus,
+    )
+    .with_sse_heartbeat(heartbeat);
     (state, store)
 }
 

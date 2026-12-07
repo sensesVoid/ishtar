@@ -18,6 +18,7 @@ ishtar-core = { path = "../../crates/ishtar-core" }
 ishtar-database = { path = "../../crates/ishtar-database" }
 ishtar-domain = { path = "../../crates/ishtar-domain" }
 ishtar-events = { path = "../../crates/ishtar-events" }
+ishtar-models = { path = "../../crates/ishtar-models" }
 ishtar-protocol = { path = "../../crates/ishtar-protocol" }
 sqlx.workspace = true
 tokio.workspace = true

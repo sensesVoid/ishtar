@@ -29,6 +29,10 @@ pub enum ApiError {
     Conflict(String),
     #[error("service unavailable: {0}")]
     Unavailable(String),
+    /// The model gateway failed the request (502). `details` carries safe,
+    /// structured context such as the failed session id — never credentials.
+    #[error("bad gateway: {message}")]
+    BadGateway { message: String, details: Value },
     #[error(transparent)]
     Internal(#[from] anyhow::Error),
 }
@@ -41,6 +45,7 @@ impl ApiError {
             ApiError::NotFound => (StatusCode::NOT_FOUND, "not_found"),
             ApiError::Conflict(_) => (StatusCode::CONFLICT, "conflict"),
             ApiError::Unavailable(_) => (StatusCode::SERVICE_UNAVAILABLE, "service_unavailable"),
+            ApiError::BadGateway { .. } => (StatusCode::BAD_GATEWAY, "bad_gateway"),
             ApiError::Internal(_) => (StatusCode::INTERNAL_SERVER_ERROR, "internal_error"),
         }
     }
@@ -72,11 +77,16 @@ impl IntoResponse for ApiError {
             tracing::error!(error = %error, "internal server error");
         }
 
+        let details = match &self {
+            ApiError::BadGateway { details, .. } => details.clone(),
+            _ => json!({}),
+        };
+
         let body = ErrorEnvelope {
             error: ErrorBody {
                 code,
                 message,
-                details: json!({}),
+                details,
                 request_id: REQUEST_ID.try_with(|id| id.clone()).ok(),
             },
         };

@@ -6,7 +6,11 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use ishtar_api::{AppState, router};
 use ishtar_core::config::Settings;
-use ishtar_database::{MIGRATOR, PgProjectRepository, PgReadiness};
+use ishtar_core::ports::{
+    CreateGatewaySession, GatewayError, GatewayEvent, GatewayHealth, GatewayMessage, GatewayPrompt,
+    GatewaySession, InstructionEntry, ModelGateway, ModelSummary, PromptReceipt, ProviderSummary,
+};
+use ishtar_database::{MIGRATOR, PgProjectRepository, PgReadiness, PgSessionRepository};
 use ishtar_events::{EventBus, PgEventStore};
 use sqlx::PgPool;
 use tower::ServiceExt;
@@ -19,12 +23,82 @@ fn settings() -> Settings {
     .unwrap()
 }
 
+/// Projects are the subject here; the gateway is never called.
+struct StubGateway {
+    sender: tokio::sync::broadcast::Sender<GatewayEvent>,
+}
+
+impl StubGateway {
+    fn new() -> Self {
+        let (sender, _) = tokio::sync::broadcast::channel(16);
+        Self { sender }
+    }
+
+    fn unavailable<T>() -> Result<T, GatewayError> {
+        Err(GatewayError::Unavailable("stub gateway".to_owned()))
+    }
+}
+
+#[async_trait::async_trait]
+impl ModelGateway for StubGateway {
+    async fn health(&self) -> Result<GatewayHealth, GatewayError> {
+        Self::unavailable()
+    }
+    async fn list_providers(&self) -> Result<Vec<ProviderSummary>, GatewayError> {
+        Self::unavailable()
+    }
+    async fn list_models(&self) -> Result<Vec<ModelSummary>, GatewayError> {
+        Self::unavailable()
+    }
+    async fn create_session(
+        &self,
+        _request: CreateGatewaySession,
+    ) -> Result<GatewaySession, GatewayError> {
+        Self::unavailable()
+    }
+    async fn archive_session(&self, _session_id: &str) -> Result<(), GatewayError> {
+        Self::unavailable()
+    }
+    async fn prompt(
+        &self,
+        _session_id: &str,
+        _request: GatewayPrompt,
+    ) -> Result<PromptReceipt, GatewayError> {
+        Self::unavailable()
+    }
+    async fn interrupt(&self, _session_id: &str) -> Result<(), GatewayError> {
+        Self::unavailable()
+    }
+    async fn messages(&self, _session_id: &str) -> Result<Vec<GatewayMessage>, GatewayError> {
+        Self::unavailable()
+    }
+    async fn set_instructions(
+        &self,
+        _session_id: &str,
+        _entries: Vec<InstructionEntry>,
+    ) -> Result<(), GatewayError> {
+        Self::unavailable()
+    }
+    fn subscribe(&self) -> tokio::sync::broadcast::Receiver<GatewayEvent> {
+        self.sender.subscribe()
+    }
+}
+
 fn state(pool: PgPool) -> AppState {
     let readiness = Arc::new(PgReadiness::new(pool.clone()));
     let bus = EventBus::new();
     let projects = Arc::new(PgProjectRepository::new(pool.clone(), bus.clone()));
+    let sessions = Arc::new(PgSessionRepository::new(pool.clone(), bus.clone()));
     let events = Arc::new(PgEventStore::new(pool, bus.clone()));
-    AppState::new(settings(), readiness, projects, events, bus)
+    AppState::new(
+        settings(),
+        readiness,
+        projects,
+        sessions,
+        Arc::new(StubGateway::new()),
+        events,
+        bus,
+    )
 }
 
 async fn body_json(response: axum::response::Response) -> serde_json::Value {

@@ -5,8 +5,10 @@ use std::sync::Arc;
 use anyhow::Context;
 use ishtar_api::{AppState, init_tracing, router};
 use ishtar_core::config::{Environment, Settings};
-use ishtar_database::{PgProjectRepository, PgReadiness, migrate};
+use ishtar_core::ports::ModelGateway;
+use ishtar_database::{PgProjectRepository, PgReadiness, PgSessionRepository, migrate};
 use ishtar_events::{EventBus, PgEventStore};
+use ishtar_models::{OpenCodeGateway, OpenCodeGatewayConfig};
 use sqlx::postgres::PgPoolOptions;
 
 #[tokio::main]
@@ -45,10 +47,18 @@ async fn main() -> anyhow::Result<()> {
     let bus = EventBus::new();
     let events = Arc::new(PgEventStore::new(pool.clone(), bus.clone()));
 
+    // The pinned OpenCode gateway (COR-01) behind the ModelGateway port;
+    // `ishtar-api` only ever sees `Arc<dyn ModelGateway>`.
+    let gateway = OpenCodeGateway::new(OpenCodeGatewayConfig::from_env())
+        .with_context(|| "failed to create the OpenCode gateway")?;
+    let gateway: Arc<dyn ModelGateway> = Arc::new(gateway);
+
     let state = AppState::new(
         settings,
         Arc::new(PgReadiness::new(pool.clone())),
-        Arc::new(PgProjectRepository::new(pool, bus.clone())),
+        Arc::new(PgProjectRepository::new(pool.clone(), bus.clone())),
+        Arc::new(PgSessionRepository::new(pool.clone(), bus.clone())),
+        gateway,
         events,
         bus,
     );
