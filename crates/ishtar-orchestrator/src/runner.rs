@@ -1,0 +1,951 @@
+//! Execution orchestrator (AGT-03): one task attempt, end to end.
+//!
+//! Flow (plan step order): transition `PLANNING` → resolve skills
+//! (retired/missing fails before any OpenCode call) → recall memory
+//! (required-scope failure fails; otherwise degrades) → compile the
+//! prompt → create the dedicated OpenCode session → set instructions →
+//! subscribe → transition `READY`/`RUNNING` → `gateway.prompt` →
+//! consume mapped events until a terminal state → validate →
+//! `COMPLETED`/`FAILED` (or `CANCELLED` on interrupt/cancel).
+//!
+//! Ownership seams (later work packages plug in without reshaping
+//! this): task-status persistence is the injected
+//! [`TaskTransitionPort`] (AGT-04 owns `TaskStatus` and the `tasks`
+//! table — this module emits transitions, it does not write them),
+//! `permission.asked` becomes an [`ApprovalRequestSink`] record plus
+//! a `WAITING_APPROVAL` transition (AGT-05 creates/decides approvals
+//! and replies to OpenCode — this module never auto-approves), tool
+//! calls go to a [`ToolCallSink`], and artifacts captured from tool
+//! results are returned in the [`ExecutionOutcome`] (AGT-04/AUT-04
+//! persist `artifact_links`; no link table exists yet).
+
+use std::collections::HashSet;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use chrono::Utc;
+use ishtar_core::ports::{
+    CreateGatewaySession, GatewayError, GatewayEvent, GatewayEventKind, GatewayPrompt, MemoryPort,
+    MemoryRetrievalRepository, ModelGateway, ModelRef, NewMemoryRetrieval, RecallRequest,
+    SkillRepository,
+};
+use ishtar_core::services::{render_memory_block, retrieval_scope_label};
+use ishtar_domain::agent::{Agent, AgentStatus, MemoryScope};
+use ishtar_mcp::TokenSigner;
+use serde_json::{Map, Value, json};
+use tokio::sync::broadcast;
+use uuid::Uuid;
+
+use crate::events::{
+    EventContext, NewExecutionEvent, error_text, map_event, payload_delta, payload_final_text,
+    payload_tool_input, payload_tool_output, permission_request, tool_call_id, tool_key,
+};
+use crate::prompt::{PromptInput, compile_prompt, instruction_entries, skill_index};
+use crate::validation::{CapturedArtifact, ValidationInput, extract_artifacts, validate_execution};
+
+/// Default per-execution deadline when the agent sets none (1 hour);
+/// token lifetime is the lesser of 15 minutes and this deadline.
+pub const DEFAULT_MAX_DURATION: Duration = Duration::from_secs(3600);
+/// Poll interval for cancellation-flag checks while awaiting events.
+const CANCEL_POLL: Duration = Duration::from_millis(200);
+
+/// Outer task phases the orchestrator drives. AGT-04 owns the
+/// persisted `TaskStatus` enum; these strings are its wire form.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TaskPhase {
+    Planning,
+    Ready,
+    Running,
+    WaitingApproval,
+    Validating,
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+impl TaskPhase {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TaskPhase::Planning => "PLANNING",
+            TaskPhase::Ready => "READY",
+            TaskPhase::Running => "RUNNING",
+            TaskPhase::WaitingApproval => "WAITING_APPROVAL",
+            TaskPhase::Validating => "VALIDATING",
+            TaskPhase::Completed => "COMPLETED",
+            TaskPhase::Failed => "FAILED",
+            TaskPhase::Cancelled => "CANCELLED",
+        }
+    }
+}
+
+/// Terminal outcome status of one execution.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OutcomeStatus {
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+impl OutcomeStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            OutcomeStatus::Completed => "COMPLETED",
+            OutcomeStatus::Failed => "FAILED",
+            OutcomeStatus::Cancelled => "CANCELLED",
+        }
+    }
+
+    pub fn phase(self) -> TaskPhase {
+        match self {
+            OutcomeStatus::Completed => TaskPhase::Completed,
+            OutcomeStatus::Failed => TaskPhase::Failed,
+            OutcomeStatus::Cancelled => TaskPhase::Cancelled,
+        }
+    }
+}
+
+/// Injected task-lifecycle port (AGT-04 implements persistence,
+/// versioning, and the `task.status_changed` event).
+#[async_trait]
+pub trait TaskTransitionPort: Send + Sync {
+    async fn transition(&self, task_id: Uuid, to: TaskPhase, detail: Value);
+}
+
+/// Injected ISHTAR-event sink (the durable `EventStore` adapter in
+/// `events.rs` is the production implementation).
+#[async_trait]
+pub trait ExecutionEventSink: Send + Sync {
+    async fn emit(&self, event: NewExecutionEvent);
+}
+
+/// One tool call observed during execution (persisted by AGT-04's
+/// `tool_calls` table through this sink).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ToolCallRecord {
+    /// OpenCode tool-call id, when the event carried one.
+    pub tool_call_id: Option<String>,
+    pub tool_key: String,
+    pub args: Option<Value>,
+    pub result: Option<Value>,
+    /// `started` | `called` | `completed` | `failed`.
+    pub status: String,
+    pub error: Option<String>,
+}
+
+/// Injected tool-call persistence sink.
+#[async_trait]
+pub trait ToolCallSink: Send + Sync {
+    async fn record(&self, call: ToolCallRecord);
+}
+
+/// An OpenCode `permission.asked` translated into an approval request
+/// for the sink (AGT-05 owns persistence, exact-payload binding, the
+/// decision API, and replying to OpenCode; AGT-03 never replies).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ApprovalRequestRecord {
+    pub request_id: Option<String>,
+    pub action: Option<String>,
+    pub tool_key: Option<String>,
+    pub target: Option<String>,
+    /// The raw OpenCode permission payload (local audit content).
+    pub payload: Value,
+    pub opencode_session_id: String,
+}
+
+/// Injected approval sink.
+#[async_trait]
+pub trait ApprovalRequestSink: Send + Sync {
+    /// Persist (or merely record) one permission request; returns the
+    /// approval id when the sink created a row.
+    async fn permission_asked(&self, request: ApprovalRequestRecord) -> Option<Uuid>;
+}
+
+/// No-op sinks for compositions that persist nothing yet (tests, and
+/// the pre-AGT-04 worker).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NoopSinks;
+
+#[async_trait]
+impl TaskTransitionPort for NoopSinks {
+    async fn transition(&self, _task_id: Uuid, _to: TaskPhase, _detail: Value) {}
+}
+
+#[async_trait]
+impl ExecutionEventSink for NoopSinks {
+    async fn emit(&self, _event: NewExecutionEvent) {}
+}
+
+#[async_trait]
+impl ToolCallSink for NoopSinks {
+    async fn record(&self, _call: ToolCallRecord) {}
+}
+
+#[async_trait]
+impl ApprovalRequestSink for NoopSinks {
+    async fn permission_asked(&self, _request: ApprovalRequestRecord) -> Option<Uuid> {
+        None
+    }
+}
+
+/// Parsed agent/task budgets. Keys follow the AGT-01 accepted limit
+/// names (`max_tool_calls`, `max_duration_ms`/`duration_ms`/
+/// `timeout_ms`/`max_runtime_ms`, `max_tokens`/`token_budget`/
+/// `tokens`, `max_cost_usd`/`max_cost`/`cost_usd`/`budget_usd`);
+/// the task budget object overrides the agent limits key-by-key.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Budgets {
+    pub max_tool_calls: Option<u64>,
+    pub max_duration_ms: Option<u64>,
+    pub max_tokens: Option<u64>,
+    pub max_cost_usd: Option<f64>,
+}
+
+impl Budgets {
+    pub fn parse(agent_limits: &Value, task_budget: &Value) -> Self {
+        let get = |key: &str| task_budget.get(key).or_else(|| agent_limits.get(key));
+        let int = |keys: &[&str]| keys.iter().find_map(|key| get(key).and_then(Value::as_u64));
+        Self {
+            max_tool_calls: int(&["max_tool_calls", "tool_calls"]),
+            max_duration_ms: int(&[
+                "max_duration_ms",
+                "duration_ms",
+                "timeout_ms",
+                "max_runtime_ms",
+            ]),
+            max_tokens: int(&["max_tokens", "token_budget", "tokens"]),
+            max_cost_usd: ["max_cost_usd", "max_cost", "cost_usd", "budget_usd"]
+                .iter()
+                .find_map(|key| get(key).and_then(Value::as_f64)),
+        }
+    }
+
+    /// Effective deadline: the configured duration, else the default.
+    pub fn max_duration(&self) -> Duration {
+        self.max_duration_ms
+            .map(Duration::from_millis)
+            .filter(|duration| !duration.is_zero())
+            .unwrap_or(DEFAULT_MAX_DURATION)
+    }
+}
+
+/// Dependencies of [`run_task`]. All ports are injected; `memory` /
+/// `retrievals` / `signer` are optional so unit compositions can run
+/// skill-free, memory-free executions (recall then degrades in the
+/// documented way, and MCP calls stay unauthorized without a signer).
+pub struct RunnerDeps {
+    pub gateway: Arc<dyn ModelGateway>,
+    pub skills: Arc<dyn SkillRepository>,
+    pub memory: Option<Arc<dyn MemoryPort>>,
+    pub retrievals: Option<Arc<dyn MemoryRetrievalRepository>>,
+    pub transitions: Arc<dyn TaskTransitionPort>,
+    pub events: Arc<dyn ExecutionEventSink>,
+    pub tool_calls: Arc<dyn ToolCallSink>,
+    pub approvals: Arc<dyn ApprovalRequestSink>,
+    pub signer: Option<TokenSigner>,
+}
+
+/// Input to [`run_task`]: one task attempt.
+pub struct RunTaskRequest {
+    pub task_id: Uuid,
+    pub execution_id: Uuid,
+    pub agent: Agent,
+    pub project_id: Option<Uuid>,
+    /// Project instructions/context text, when the task has a project.
+    pub project_context: Option<String>,
+    pub objective: String,
+    pub success_criteria: Value,
+    /// Task budget object (overrides agent limits key-by-key).
+    pub budget: Value,
+    /// Set to interrupt the execution (checked while awaiting events,
+    /// and honoured by the gateway `ExecutionInterrupted` event).
+    pub cancel: Option<Arc<AtomicBool>>,
+}
+
+/// Terminal result of one execution.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ExecutionOutcome {
+    pub task_id: Uuid,
+    pub execution_id: Uuid,
+    pub status: OutcomeStatus,
+    /// Accumulated final assistant text (never contains the token).
+    pub final_summary: String,
+    /// Artifacts created by tool calls, for AGT-04/AUT-04 linking.
+    pub artifacts: Vec<CapturedArtifact>,
+    /// Latest accumulated usage object.
+    pub usage: Value,
+    pub tool_calls: Vec<ToolCallRecord>,
+    /// Structured error `{code, message, ...}` when not completed.
+    pub error: Option<Value>,
+    /// OpenCode session id created for this execution, when created.
+    pub opencode_session_id: Option<String>,
+}
+
+/// Run one task execution end to end. Always returns an outcome —
+/// failures (including pre-flight skill/memory/gateway errors) are
+/// encoded in it, never panicked or swallowed, and the matching
+/// terminal transition is emitted through the transition port.
+pub async fn run_task(deps: &RunnerDeps, request: RunTaskRequest) -> ExecutionOutcome {
+    let task_id = request.task_id;
+    let execution_id = request.execution_id;
+    let agent = &request.agent;
+    let mut outcome = ExecutionOutcome {
+        task_id,
+        execution_id,
+        status: OutcomeStatus::Failed,
+        final_summary: String::new(),
+        artifacts: Vec::new(),
+        usage: json!({}),
+        tool_calls: Vec::new(),
+        error: None,
+        opencode_session_id: None,
+    };
+
+    let transition = |to: TaskPhase, detail: Value| {
+        let deps_ref = &deps.transitions;
+        async move { deps_ref.transition(task_id, to, detail).await }
+    };
+
+    transition(TaskPhase::Planning, json!({})).await;
+
+    // Agent status gate: paused/disabled agents never reach OpenCode.
+    if agent.status != AgentStatus::Active {
+        return fail(
+            deps,
+            &mut outcome,
+            "agent_not_active",
+            format!("agent is {}", agent.status.as_str()),
+        )
+        .await;
+    }
+
+    // Skills: resolve summaries only; missing/retired fails the task
+    // BEFORE any OpenCode call (plan test). Bodies are never loaded.
+    let resolved = match deps.skills.resolve(&agent.skill_ids).await {
+        Ok(resolved) => resolved,
+        Err(error) => {
+            let code = if error.is_unavailable() {
+                "memory_unavailable"
+            } else {
+                error.code()
+            };
+            return fail(deps, &mut outcome, code, error.to_string()).await;
+        }
+    };
+    if !resolved.missing.is_empty() || !resolved.retired.is_empty() {
+        let mut detail = serde_json::Map::new();
+        detail.insert("missing".to_owned(), json!(resolved.missing));
+        detail.insert("retired".to_owned(), json!(resolved.retired));
+        return fail_value(
+            deps,
+            &mut outcome,
+            json!({
+                "code": "invalid_skill_refs",
+                "message": "agent references missing or retired skills",
+                "details": detail,
+            }),
+        )
+        .await;
+    }
+    let skills = resolved.found;
+
+    // Memory recall: query = objective (plan). Skill bodies are
+    // excluded (include_skills=false) — the compact index + get_skill
+    // are the only skill paths. Required scope fails the task when
+    // recall is unavailable; other scopes degrade to no memory.
+    let required = agent.memory_scope == MemoryScope::Required;
+    let mut memory_block: Option<String> = None;
+    if let Some(memory) = &deps.memory {
+        let recall = memory
+            .recall(RecallRequest {
+                project_id: request.project_id,
+                query: request.objective.clone(),
+                budget_tokens: None,
+                include_skills: false,
+            })
+            .await;
+        match recall {
+            Ok(packet) => {
+                // Provenance row first (MEM-03 rule: memory is only
+                // injected when its retrieval row exists — when a
+                // repository is wired; persistence failure degrades
+                // rather than injecting unprovenanced memory).
+                let mut inject = true;
+                if let Some(retrievals) = &deps.retrievals {
+                    let new = NewMemoryRetrieval {
+                        session_id: None,
+                        task_id: Some(task_id),
+                        project_id: request.project_id,
+                        scope: retrieval_scope_label(&packet, request.project_id),
+                        query: request.objective.clone(),
+                        items: packet.items.clone(),
+                        tokens: packet.tokens,
+                        degraded: packet.degraded,
+                    };
+                    match retrievals.create(new).await {
+                        Ok(row) => {
+                            deps.events
+                                .emit(NewExecutionEvent {
+                                    r#type: "memory.retrieved".to_owned(),
+                                    aggregate_type: "task".to_owned(),
+                                    aggregate_id: task_id,
+                                    data: json!({
+                                        "retrieval_id": row.id,
+                                        "count": packet.items.len(),
+                                        "tokens": packet.tokens,
+                                        "degraded": packet.degraded,
+                                    }),
+                                })
+                                .await;
+                        }
+                        Err(error) => {
+                            tracing::warn!(task_id = %task_id, error = %error, "failed to persist memory retrieval");
+                            inject = false;
+                        }
+                    }
+                }
+                if inject && !packet.items.is_empty() {
+                    memory_block = Some(render_memory_block(&packet));
+                }
+            }
+            Err(error) => {
+                tracing::warn!(task_id = %task_id, code = error.code(), "memory recall failed");
+                if required {
+                    return fail(deps, &mut outcome, error.code(), error.to_string()).await;
+                }
+            }
+        }
+    } else if required {
+        return fail(
+            deps,
+            &mut outcome,
+            "memory_unavailable",
+            "memory scope is required but no memory port is wired",
+        )
+        .await;
+    }
+
+    let budgets = Budgets::parse(&agent.limits, &request.budget);
+    let deadline = budgets.max_duration();
+
+    // Per-execution MCP token (prompt-only; never persisted/emitted).
+    let execution_token = deps.signer.as_ref().map(|signer| {
+        let ttl = (deadline.as_secs() as i64).clamp(1, ishtar_mcp::DEFAULT_TOKEN_TTL_SECS);
+        signer.sign_for(
+            execution_id,
+            task_id,
+            agent.id,
+            request.project_id,
+            Utc::now().timestamp(),
+            ttl,
+        )
+    });
+
+    let prompt_input = PromptInput {
+        agent: &agent.config(),
+        project_context: request.project_context.as_deref(),
+        memory_block: memory_block.as_deref(),
+        skills: &skills,
+        objective: &request.objective,
+        success_criteria: &request.success_criteria,
+        execution_token: execution_token.as_deref(),
+    };
+    let compiled = compile_prompt(&prompt_input);
+    let entries = instruction_entries(&prompt_input);
+
+    // Dedicated OpenCode session with the agent's model.
+    let model = agent_model(agent);
+    let session = match deps
+        .gateway
+        .create_session(CreateGatewaySession {
+            title: Some(format!("ishtar task {task_id} execution {execution_id}")),
+            model: model.clone(),
+            agent: None,
+            metadata: json!({
+                "ishtar_task_id": task_id,
+                "ishtar_execution_id": execution_id,
+                "ishtar_agent_id": agent.id,
+            }),
+        })
+        .await
+    {
+        Ok(session) => session,
+        Err(error) => {
+            return fail_gateway(deps, &mut outcome, &error).await;
+        }
+    };
+    let opencode_session_id = session.id.clone();
+    outcome.opencode_session_id = Some(opencode_session_id.clone());
+
+    if let Err(error) = deps
+        .gateway
+        .set_instructions(&opencode_session_id, entries)
+        .await
+    {
+        return fail_gateway(deps, &mut outcome, &error).await;
+    }
+
+    // Subscribe BEFORE prompting (broadcasts have no replay — COR-03).
+    let mut receiver = deps.gateway.subscribe();
+
+    transition(TaskPhase::Ready, json!({})).await;
+    transition(TaskPhase::Running, json!({})).await;
+
+    let prompt_result = deps
+        .gateway
+        .prompt(
+            &opencode_session_id,
+            GatewayPrompt {
+                text: compiled,
+                model,
+                agent: None,
+                skills: Vec::new(),
+                files: Vec::new(),
+                idempotency_key: Uuid::now_v7(),
+            },
+        )
+        .await;
+    if let Err(error) = prompt_result {
+        return fail_gateway(deps, &mut outcome, &error).await;
+    }
+
+    let ctx = EventContext {
+        execution_id,
+        task_id,
+        agent_id: agent.id,
+        project_id: request.project_id,
+    };
+
+    let result = consume_until_terminal(ConsumeArgs {
+        deps,
+        request: &request,
+        ctx: &ctx,
+        budgets,
+        deadline,
+        opencode_session_id: &opencode_session_id,
+        receiver: &mut receiver,
+        outcome: &mut outcome,
+    })
+    .await;
+
+    match result {
+        Terminal::Succeeded => {
+            transition(
+                TaskPhase::Validating,
+                json!({ "opencode_session_id": opencode_session_id }),
+            )
+            .await;
+            let validation = validate_execution(&ValidationInput {
+                execution_succeeded: true,
+                final_summary: &outcome.final_summary,
+                artifacts: &outcome.artifacts,
+                success_criteria: &request.success_criteria,
+            });
+            if validation.ok {
+                outcome.status = OutcomeStatus::Completed;
+                outcome.error = None;
+                transition(
+                    TaskPhase::Completed,
+                    json!({
+                        "artifacts": outcome.artifacts.iter().map(|a| a.artifact_id).collect::<Vec<_>>(),
+                        "usage": outcome.usage.clone(),
+                    }),
+                )
+                .await;
+            } else {
+                outcome.status = OutcomeStatus::Failed;
+                outcome.error = Some(validation.error_value());
+                transition(
+                    TaskPhase::Failed,
+                    json!({ "error": outcome.error.clone().unwrap_or(Value::Null) }),
+                )
+                .await;
+            }
+        }
+        Terminal::Failed(error) => {
+            outcome.status = OutcomeStatus::Failed;
+            outcome.error = Some(error.clone());
+            transition(TaskPhase::Failed, json!({ "error": error })).await;
+        }
+        Terminal::Cancelled => {
+            outcome.status = OutcomeStatus::Cancelled;
+            outcome.error = Some(json!({ "code": "cancelled", "message": "execution cancelled" }));
+            transition(TaskPhase::Cancelled, json!({})).await;
+        }
+    }
+    outcome
+}
+
+/// Interrupt a running OpenCode session (cancel path for callers that
+/// own the session id — AGT-04's cancel endpoint). Best-effort:
+/// already-idle/gone sessions are success.
+pub async fn interrupt_execution(
+    gateway: &dyn ModelGateway,
+    opencode_session_id: &str,
+) -> Result<(), GatewayError> {
+    match gateway.interrupt(opencode_session_id).await {
+        Ok(()) => Ok(()),
+        Err(GatewayError::NotFound(_) | GatewayError::Conflict(_)) => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+fn agent_model(agent: &Agent) -> Option<ModelRef> {
+    match (&agent.model_provider, &agent.model_id) {
+        (Some(provider), Some(model))
+            if !provider.trim().is_empty() && !model.trim().is_empty() =>
+        {
+            Some(ModelRef {
+                provider_id: provider.clone(),
+                model_id: model.clone(),
+                variant: None,
+            })
+        }
+        _ => None,
+    }
+}
+
+async fn fail(
+    deps: &RunnerDeps,
+    outcome: &mut ExecutionOutcome,
+    code: &str,
+    message: impl Into<String>,
+) -> ExecutionOutcome {
+    fail_value(
+        deps,
+        outcome,
+        json!({ "code": code, "message": message.into() }),
+    )
+    .await
+}
+
+async fn fail_gateway(
+    deps: &RunnerDeps,
+    outcome: &mut ExecutionOutcome,
+    error: &GatewayError,
+) -> ExecutionOutcome {
+    fail_value(deps, outcome, error.stable_details()).await
+}
+
+async fn fail_value(
+    deps: &RunnerDeps,
+    outcome: &mut ExecutionOutcome,
+    error: Value,
+) -> ExecutionOutcome {
+    outcome.status = OutcomeStatus::Failed;
+    outcome.error = Some(error.clone());
+    deps.transitions
+        .transition(
+            outcome.task_id,
+            TaskPhase::Failed,
+            json!({ "error": error }),
+        )
+        .await;
+    outcome.clone()
+}
+
+enum Terminal {
+    Succeeded,
+    Failed(Value),
+    Cancelled,
+}
+
+struct ConsumeArgs<'a> {
+    deps: &'a RunnerDeps,
+    request: &'a RunTaskRequest,
+    ctx: &'a EventContext,
+    budgets: Budgets,
+    deadline: Duration,
+    opencode_session_id: &'a str,
+    receiver: &'a mut broadcast::Receiver<GatewayEvent>,
+    outcome: &'a mut ExecutionOutcome,
+}
+
+/// Consume mapped events until a terminal gateway state, budget
+/// breach, deadline, or cancellation. Updates `outcome` accumulation
+/// (summary, artifacts, usage, tool calls) in place.
+#[allow(clippy::too_many_lines)]
+async fn consume_until_terminal(args: ConsumeArgs<'_>) -> Terminal {
+    let deps = args.deps;
+    let outcome = args.outcome;
+    let started_at = tokio::time::Instant::now();
+    let mut started_tool_calls: HashSet<String> = HashSet::new();
+    let mut counted_tool_calls: HashSet<String> = HashSet::new();
+    let mut synthetic_call_counter = 0usize;
+    let mut waiting_approval = false;
+    let mut usage_totals: Map<String, Value> = Map::new();
+
+    loop {
+        if args
+            .request
+            .cancel
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::SeqCst))
+        {
+            let _ = interrupt_execution(&*deps.gateway, args.opencode_session_id).await;
+            return Terminal::Cancelled;
+        }
+        if started_at.elapsed() >= args.deadline {
+            let _ = interrupt_execution(&*deps.gateway, args.opencode_session_id).await;
+            return Terminal::Failed(json!({
+                "code": "budget_exceeded",
+                "message": "execution duration budget exceeded",
+                "details": { "budget": "max_duration" },
+            }));
+        }
+
+        let received = tokio::time::timeout(CANCEL_POLL, args.receiver.recv()).await;
+        let event = match received {
+            Ok(Ok(event)) => event,
+            Ok(Err(broadcast::error::RecvError::Lagged(skipped))) => {
+                tracing::warn!(execution_id = %args.ctx.execution_id, skipped, "gateway event consumer lagged");
+                continue;
+            }
+            Ok(Err(broadcast::error::RecvError::Closed)) => {
+                return Terminal::Failed(json!({
+                    "code": "gateway_stream_closed",
+                    "message": "gateway event stream closed before execution completed",
+                }));
+            }
+            Err(_) => continue, // poll tick: re-check cancel/deadline
+        };
+
+        // Filter to this execution's dedicated session.
+        if event.session_id.as_deref() != Some(args.opencode_session_id) {
+            continue;
+        }
+
+        // Tool-budget accounting (unique calls; `called` must not
+        // double-count a `started` call).
+        let is_tool_event = matches!(
+            event.kind,
+            GatewayEventKind::ToolInputStarted
+                | GatewayEventKind::ToolCalled
+                | GatewayEventKind::ToolSucceeded
+                | GatewayEventKind::ToolFailed
+        );
+        if is_tool_event {
+            let call_key = tool_call_id(&event.payload).unwrap_or_else(|| {
+                synthetic_call_counter += 1;
+                format!("__call_{synthetic_call_counter}")
+            });
+            if matches!(
+                event.kind,
+                GatewayEventKind::ToolInputStarted | GatewayEventKind::ToolCalled
+            ) && counted_tool_calls.insert(call_key.clone())
+                && let Some(max) = args.budgets.max_tool_calls
+                && (counted_tool_calls.len() as u64) > max
+            {
+                let _ = interrupt_execution(&*deps.gateway, args.opencode_session_id).await;
+                return Terminal::Failed(json!({
+                    "code": "budget_exceeded",
+                    "message": "tool-call budget exceeded",
+                    "details": { "budget": "max_tool_calls", "max_tool_calls": max },
+                }));
+            }
+        }
+
+        // Emit mapped ISHTAR events (deduping tool started/called).
+        for mapped in map_event(&event, args.ctx) {
+            let is_duplicate_tool_start = mapped.r#type == "tool_call.started"
+                && matches!(event.kind, GatewayEventKind::ToolCalled)
+                && mapped
+                    .data
+                    .get("tool_call_id")
+                    .and_then(Value::as_str)
+                    .is_some_and(|id| started_tool_calls.contains(id));
+            if !is_duplicate_tool_start {
+                deps.events
+                    .emit(NewExecutionEvent {
+                        r#type: mapped.r#type.clone(),
+                        aggregate_type: if mapped.r#type == "memory.retrieved" {
+                            "task".to_owned()
+                        } else {
+                            "execution".to_owned()
+                        },
+                        aggregate_id: if mapped.r#type == "memory.retrieved" {
+                            args.ctx.task_id
+                        } else {
+                            args.ctx.execution_id
+                        },
+                        data: mapped.data.clone(),
+                    })
+                    .await;
+            }
+        }
+
+        match &event.kind {
+            GatewayEventKind::TextDelta => {
+                if let Some(delta) = payload_delta(&event.payload) {
+                    outcome.final_summary.push_str(delta);
+                }
+            }
+            GatewayEventKind::TextEnded => {
+                if outcome.final_summary.trim().is_empty()
+                    && let Some(text) = payload_final_text(&event.payload)
+                {
+                    outcome.final_summary = text.to_owned();
+                }
+            }
+            GatewayEventKind::ToolInputStarted | GatewayEventKind::ToolCalled => {
+                if let Some(id) = tool_call_id(&event.payload) {
+                    started_tool_calls.insert(id);
+                }
+                record_tool_call(deps, outcome, &event, "started").await;
+            }
+            GatewayEventKind::ToolSucceeded => {
+                if let Some(output) = payload_tool_output(&event.payload) {
+                    for artifact in extract_artifacts(&output) {
+                        if !outcome
+                            .artifacts
+                            .iter()
+                            .any(|existing| existing.artifact_id == artifact.artifact_id)
+                        {
+                            outcome.artifacts.push(artifact);
+                        }
+                    }
+                }
+                record_tool_call(deps, outcome, &event, "completed").await;
+            }
+            GatewayEventKind::ToolFailed => {
+                record_tool_call(deps, outcome, &event, "failed").await;
+            }
+            GatewayEventKind::PermissionAsked => {
+                let info = permission_request(&event.payload);
+                let approval_id = deps
+                    .approvals
+                    .permission_asked(ApprovalRequestRecord {
+                        request_id: info.request_id.clone(),
+                        action: info.action.clone(),
+                        tool_key: info.tool_key.clone(),
+                        target: info.target.clone(),
+                        payload: event.payload.clone(),
+                        opencode_session_id: args.opencode_session_id.to_owned(),
+                    })
+                    .await;
+                deps.transitions
+                    .transition(
+                        args.ctx.task_id,
+                        TaskPhase::WaitingApproval,
+                        json!({
+                            "request_id": info.request_id,
+                            "action": info.action,
+                            "tool_key": info.tool_key,
+                            "target": info.target,
+                            "approval_id": approval_id,
+                        }),
+                    )
+                    .await;
+                waiting_approval = true;
+                // No reply: AGT-05 decides and answers OpenCode.
+            }
+            GatewayEventKind::PermissionReplied => {
+                if waiting_approval {
+                    deps.transitions
+                        .transition(args.ctx.task_id, TaskPhase::Running, json!({}))
+                        .await;
+                    waiting_approval = false;
+                }
+            }
+            GatewayEventKind::UsageRecorded => {
+                merge_usage(&event.payload, &mut usage_totals);
+                outcome.usage = Value::Object(usage_totals.clone());
+                if let Some(reason) = token_budget_breach(&usage_totals, args.budgets) {
+                    let _ = interrupt_execution(&*deps.gateway, args.opencode_session_id).await;
+                    return Terminal::Failed(json!({
+                        "code": "budget_exceeded",
+                        "message": "token/cost budget exceeded",
+                        "details": { "budget": reason, "usage": outcome.usage.clone() },
+                    }));
+                }
+            }
+            GatewayEventKind::ExecutionSucceeded => return Terminal::Succeeded,
+            GatewayEventKind::ExecutionFailed => {
+                return Terminal::Failed(json!({
+                    "code": "gateway_execution_failed",
+                    "message": error_text(&event.payload)
+                        .unwrap_or_else(|| "gateway execution failed".to_owned()),
+                }));
+            }
+            GatewayEventKind::ExecutionInterrupted => return Terminal::Cancelled,
+            GatewayEventKind::Unknown(raw) => {
+                tracing::debug!(execution_id = %args.ctx.execution_id, event_type = %raw, "ignoring unknown gateway event");
+            }
+            GatewayEventKind::SessionCreated
+            | GatewayEventKind::ExecutionStarted
+            | GatewayEventKind::TextStarted
+            | GatewayEventKind::ReasoningStarted
+            | GatewayEventKind::ReasoningDelta
+            | GatewayEventKind::ReasoningEnded => {}
+        }
+    }
+}
+
+async fn record_tool_call(
+    deps: &RunnerDeps,
+    outcome: &mut ExecutionOutcome,
+    event: &GatewayEvent,
+    status: &str,
+) {
+    let record = ToolCallRecord {
+        tool_call_id: tool_call_id(&event.payload),
+        tool_key: tool_key(&event.payload).unwrap_or_default(),
+        args: payload_tool_input(&event.payload),
+        result: payload_tool_output(&event.payload),
+        status: status.to_owned(),
+        error: error_text(&event.payload),
+    };
+    outcome.tool_calls.push(record.clone());
+    deps.tool_calls.record(record).await;
+}
+
+/// Accumulate numeric usage fields (best-effort accounting: OpenCode
+/// usage can lag; keys are summed when numeric).
+fn merge_usage(payload: &Value, totals: &mut Map<String, Value>) {
+    let usage = payload.get("usage").unwrap_or(payload);
+    let Some(object) = usage.as_object() else {
+        return;
+    };
+    for (key, value) in object {
+        if let Some(number) = value.as_f64() {
+            let current = totals.get(key).and_then(Value::as_f64).unwrap_or(0.0);
+            totals.insert(key.clone(), json!(current + number));
+        }
+    }
+    if totals.is_empty() {
+        totals.insert("raw".to_owned(), usage.clone());
+    }
+}
+
+fn token_budget_breach(usage: &Map<String, Value>, budgets: Budgets) -> Option<String> {
+    let number = |keys: &[&str]| {
+        keys.iter()
+            .find_map(|key| usage.get(*key).and_then(Value::as_f64))
+    };
+    if let Some(max) = budgets.max_tokens {
+        let total = number(&["total_tokens", "totalTokens", "total"]).or_else(|| {
+            let input = number(&["input_tokens", "inputTokens", "input"]).unwrap_or(0.0);
+            let output = number(&["output_tokens", "outputTokens", "output"]).unwrap_or(0.0);
+            (input + output > 0.0).then_some(input + output)
+        });
+        if let Some(total) = total
+            && total > max as f64
+        {
+            return Some("max_tokens".to_owned());
+        }
+    }
+    if let Some(max_cost) = budgets.max_cost_usd
+        && let Some(cost) = number(&["cost_usd", "costUsd", "cost"])
+        && cost > max_cost
+    {
+        return Some("max_cost_usd".to_owned());
+    }
+    None
+}
+
+/// Re-exported for composition roots: the compact skill index line
+/// (used in worker startup diagnostics; never bodies).
+pub fn skills_line(skills: &[ishtar_core::ports::SkillSummary]) -> String {
+    skill_index(skills)
+}

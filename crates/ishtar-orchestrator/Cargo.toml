@@ -1,0 +1,25 @@
+[package]
+name = "ishtar-orchestrator"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+chrono.workspace = true
+ishtar-core = { path = "../ishtar-core" }
+ishtar-domain = { path = "../ishtar-domain" }
+ishtar-mcp = { path = "../ishtar-mcp" }
+ishtar-protocol = { path = "../ishtar-protocol" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+ishtar-domain = { path = "../ishtar-domain" }
+tokio.workspace = true
+uuid.workspace = true

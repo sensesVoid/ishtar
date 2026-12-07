@@ -12,12 +12,20 @@ path = "src/main.rs"
 [dependencies]
 anyhow.workspace = true
 dotenvy.workspace = true
+ishtar-agents = { path = "../../crates/ishtar-agents" }
 ishtar-api = { path = "../../crates/ishtar-api" }
+ishtar-artifacts = { path = "../../crates/ishtar-artifacts" }
 ishtar-core = { path = "../../crates/ishtar-core" }
 ishtar-database = { path = "../../crates/ishtar-database" }
 ishtar-domain = { path = "../../crates/ishtar-domain" }
 ishtar-events = { path = "../../crates/ishtar-events" }
+ishtar-mcp = { path = "../../crates/ishtar-mcp" }
+ishtar-memory = { path = "../../crates/ishtar-memory" }
+ishtar-models = { path = "../../crates/ishtar-models" }
+ishtar-orchestrator = { path = "../../crates/ishtar-orchestrator" }
 ishtar-protocol = { path = "../../crates/ishtar-protocol" }
+ishtar-tools = { path = "../../crates/ishtar-tools" }
+sqlx.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true

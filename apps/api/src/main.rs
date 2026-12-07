@@ -203,7 +203,32 @@ async fn main() -> anyhow::Result<()> {
         .await
         .context("failed to project the tool registry into Postgres")?;
     tracing::info!(tools = synced.len(), "registered built-in tools");
-    state = state.with_tools(tool_registry);
+    state = state.with_tools(tool_registry.clone());
+
+    // AGT-03: mount the ISHTAR MCP tool gateway at /mcp. The signer
+    // key comes from ISHTAR_MCP_TOKEN_KEY, falling back to the instance
+    // auth token; per-call assignment is enforced against Postgres
+    // agent_tools, and agent status/skill ids come from the agent row.
+    let mcp_signer = ishtar_mcp::TokenSigner::from_env_or(
+        std::env::var("ISHTAR_MCP_TOKEN_KEY").ok().as_deref(),
+        &state.settings.auth_token,
+    )
+    .unwrap_or_else(|| {
+        ishtar_mcp::TokenSigner::new(state.settings.auth_token.clone().into_bytes())
+    });
+    let mcp_gateway = Arc::new(
+        ishtar_mcp::McpToolGateway::new(
+            tool_registry,
+            Arc::new(PgToolRepository::new(pool.clone())),
+            mcp_signer,
+        )
+        .with_agents(Arc::new(PgAgentRepository::new(pool.clone(), bus.clone()))),
+    );
+    state = state.with_mcp_gateway(mcp_gateway);
+    tracing::info!(
+        "{}",
+        ishtar_mcp::OpenCodeMcpRegistration::from_env().instructions()
+    );
 
     let listener = tokio::net::TcpListener::bind(bind_addr)
         .await

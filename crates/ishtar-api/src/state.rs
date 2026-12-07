@@ -26,6 +26,7 @@ use ishtar_core::services::{
     new_action_rate_registry, new_in_flight_registry,
 };
 use ishtar_events::EventBus;
+use ishtar_mcp::McpToolGateway;
 use ishtar_openui::OpenUiContract;
 use ishtar_tools::ToolRegistry;
 
@@ -136,6 +137,10 @@ pub struct AppState {
     /// execution gate; no HTTP route dispatches tools yet.
     /// `None` in composition roots/tests that do not wire tools.
     tools: Option<Arc<ToolRegistry>>,
+    /// AGT-03: the ISHTAR MCP tool gateway served at `/mcp` (its own
+    /// bearer check inside `ishtar-mcp`; the API auth middleware
+    /// exempts the path). `None` leaves `/mcp` unmounted.
+    mcp_gateway: Option<Arc<McpToolGateway>>,
 }
 
 impl AppState {
@@ -173,6 +178,7 @@ impl AppState {
             memory_admin: None,
             agents: None,
             tools: None,
+            mcp_gateway: None,
         }
     }
 
@@ -221,6 +227,14 @@ impl AppState {
     /// dispatch still requires assignment + policy (AGT-03/05).
     pub fn with_tools(mut self, registry: Arc<ToolRegistry>) -> Self {
         self.tools = Some(registry);
+        self
+    }
+
+    /// Wire the AGT-03 MCP tool gateway: mounts `/mcp` on the router
+    /// (bearer-checked inside `ishtar-mcp`) and enforces per-execution
+    /// tokens + agent assignment on every call.
+    pub fn with_mcp_gateway(mut self, gateway: Arc<McpToolGateway>) -> Self {
+        self.mcp_gateway = Some(gateway);
         self
     }
 
@@ -345,6 +359,11 @@ impl AppState {
     /// The tool registry, when wired (AGT-02).
     pub fn tools(&self) -> Option<Arc<ToolRegistry>> {
         self.tools.clone()
+    }
+
+    /// The MCP tool gateway, when wired (AGT-03).
+    pub fn mcp_gateway(&self) -> Option<Arc<McpToolGateway>> {
+        self.mcp_gateway.clone()
     }
 
     /// The artifact upload/version/read use case (COR-06).

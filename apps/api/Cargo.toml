@@ -20,6 +20,7 @@ ishtar-core = { path = "../../crates/ishtar-core" }
 ishtar-database = { path = "../../crates/ishtar-database" }
 ishtar-domain = { path = "../../crates/ishtar-domain" }
 ishtar-events = { path = "../../crates/ishtar-events" }
+ishtar-mcp = { path = "../../crates/ishtar-mcp" }
 ishtar-memory = { path = "../../crates/ishtar-memory" }
 ishtar-models = { path = "../../crates/ishtar-models" }
 ishtar-protocol = { path = "../../crates/ishtar-protocol" }
