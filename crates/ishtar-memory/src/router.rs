@@ -16,7 +16,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use ishtar_core::ports::{MemoryScopeRepository, RepoError, ScopeRef};
+use ishtar_core::ports::{MemoryScope, MemoryScopeRepository, RepoError, ScopeRef};
 use uuid::Uuid;
 
 use crate::error::MemoryError;
@@ -95,6 +95,12 @@ impl MemoryRouter {
     /// so it cannot fabricate `db_path`s).
     pub async fn ensure_project(&self, project_id: Uuid) -> Result<PathBuf, MemoryError> {
         self.path_for(ScopeRef::Project(project_id)).await
+    }
+
+    /// Every scope mirrored in Postgres (MEM-06 readiness probing: the
+    /// adapter health-checks these scopes' files plus the global one).
+    pub async fn list_scopes(&self) -> Result<Vec<MemoryScope>, MemoryError> {
+        self.scopes.list().await.map_err(map_repo_error)
     }
 }
 

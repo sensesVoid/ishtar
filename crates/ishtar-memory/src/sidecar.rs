@@ -555,6 +555,23 @@ impl ishtar_core::Readiness for Sidecar {
             other => Err(format!("memory sidecar is {other:?}")),
         }
     }
+
+    /// MEM-06: supervisor-level memory reporting (no RPC). The scope-aware
+    /// probe lives on `MemGodsMemoryAdapter::memory_readiness`; this maps
+    /// the bare supervisor state for composition roots that wire the
+    /// sidecar directly.
+    async fn memory_status(&self) -> Option<ishtar_core::MemoryReadiness> {
+        use ishtar_core::MemoryReadiness;
+        Some(match self.status().await {
+            SidecarStatus::Healthy => MemoryReadiness::Healthy,
+            SidecarStatus::Starting => MemoryReadiness::Degraded("sidecar is starting".to_owned()),
+            SidecarStatus::Degraded(message) => MemoryReadiness::Degraded(message),
+            SidecarStatus::Unavailable(message) => MemoryReadiness::Unavailable(message),
+            SidecarStatus::ShuttingDown | SidecarStatus::Stopped => {
+                MemoryReadiness::Unavailable("sidecar is shut down".to_owned())
+            }
+        })
+    }
 }
 
 async fn drain_pending<F>(pending: &PendingMap, make_error: F)

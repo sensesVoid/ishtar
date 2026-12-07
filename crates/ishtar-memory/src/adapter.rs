@@ -21,8 +21,8 @@
 //! sidecar's `ensure_db` before reading, so a brand-new project recalls
 //! as empty rather than failing until its first write.
 
-use std::collections::HashSet;
-use std::path::Path;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
 use ishtar_core::ports::{
@@ -36,7 +36,7 @@ use crate::protocol::{
     RecallParams, SearchParams,
 };
 use crate::router::MemoryRouter;
-use crate::sidecar::Sidecar;
+use crate::sidecar::{Sidecar, SidecarStatus};
 
 /// Map a sidecar/router error into the core port's error type.
 pub(crate) fn map_error(error: SidecarError) -> ishtar_core::MemoryError {
@@ -78,6 +78,17 @@ pub(crate) fn convert_item(item: WireItem, scope: ScopeRef) -> ishtar_core::Memo
         contradicts: item.contradicts,
         superseded_by: item.superseded_by,
     }
+}
+
+/// Normalise a path for health-report matching (Windows separators and
+/// drive-letter case differ between what we send and what the sidecar
+/// echoes back).
+fn normalize_path(path: &Path) -> String {
+    normalize_path_str(&path.to_string_lossy())
+}
+
+fn normalize_path_str(path: &str) -> String {
+    path.replace('\\', "/").to_lowercase()
 }
 
 /// Merge bucket: 0 = T0 agent state, 1 = explicit skills, 2 = the rest
@@ -189,6 +200,112 @@ impl MemGodsMemoryAdapter {
             .await
             .map_err(map_error)?;
         Ok(())
+    }
+
+    /// Scope-aware memory readiness (MEM-06): the supervisor state plus a
+    /// `health` probe of every scope database that exists on disk.
+    ///
+    /// Semantics:
+    ///
+    /// - Supervisor `Unavailable`/`Stopped` → [`MemoryReadiness::Unavailable`];
+    ///   `Starting`/`Degraded` (restart in flight) → `Degraded`.
+    /// - Healthy supervisor: probe the global DB plus every project scope
+    ///   mirrored in Postgres. A scope whose file does not exist yet is
+    ///   not a failure — recall creates it lazily (MEM-02) — so only
+    ///   existing files are probed. Any failing existing scope with at
+    ///   least one answering scope (existing-and-ok, or not-yet-created)
+    ///   is `Degraded`; every existing scope failing (with nothing left
+    ///   that could be created fresh) is `Unavailable`.
+    /// - A failed health RPC (e.g. the child died between the status
+    ///   check and the call) is `Degraded`, not `Unavailable`: the next
+    ///   probe observes the supervisor's restarted/exhausted state.
+    ///
+    /// Failure detail names scope labels (`global`, `project:<uuid>`),
+    /// never filesystem paths.
+    pub async fn memory_readiness(&self) -> ishtar_core::MemoryReadiness {
+        use ishtar_core::MemoryReadiness;
+        match self.sidecar.status().await {
+            SidecarStatus::Healthy => {}
+            SidecarStatus::Starting => {
+                return MemoryReadiness::Degraded("sidecar is starting".to_owned());
+            }
+            SidecarStatus::Degraded(message) => return MemoryReadiness::Degraded(message),
+            SidecarStatus::Unavailable(message) => {
+                return MemoryReadiness::Unavailable(message);
+            }
+            SidecarStatus::ShuttingDown | SidecarStatus::Stopped => {
+                return MemoryReadiness::Unavailable("sidecar is shut down".to_owned());
+            }
+        }
+
+        let mut candidates: Vec<(ScopeRef, PathBuf)> =
+            vec![(ScopeRef::Global, self.router.global_path())];
+        match self.router.list_scopes().await {
+            Ok(scopes) => {
+                for scope in scopes {
+                    if scope.scope != ScopeRef::Global {
+                        candidates.push((scope.scope, PathBuf::from(scope.db_path)));
+                    }
+                }
+            }
+            Err(err) => {
+                return MemoryReadiness::Degraded(format!("memory scope list failed: {err}"));
+            }
+        }
+
+        let total_count = candidates.len();
+        let existing: Vec<(ScopeRef, PathBuf)> = candidates
+            .into_iter()
+            .filter(|(_, path)| path.exists())
+            .collect();
+        if existing.is_empty() {
+            return MemoryReadiness::Healthy;
+        }
+        // Scopes whose files do not exist yet can still be created fresh by
+        // recall, so they count as "would answer" for the degraded vs
+        // unavailable distinction below.
+        let missing_count = total_count - existing.len();
+        let labels: HashMap<String, String> = existing
+            .iter()
+            .map(|(scope, path)| (normalize_path(path), scope.label()))
+            .collect();
+        let paths: Vec<PathBuf> = existing.iter().map(|(_, path)| path.clone()).collect();
+        match self.sidecar.health(&paths).await {
+            Err(err) => MemoryReadiness::Degraded(format!("memory health check failed: {err}")),
+            Ok(report) => {
+                let mut failures: Vec<String> = Vec::new();
+                let mut ok_count = 0usize;
+                for db in &report.dbs {
+                    if db.ok {
+                        ok_count += 1;
+                    } else {
+                        let label = labels
+                            .get(&normalize_path_str(&db.path))
+                            .cloned()
+                            .unwrap_or_else(|| "unknown scope".to_owned());
+                        match &db.error {
+                            Some(error) => failures.push(format!("{label} ({error})")),
+                            None => failures.push(label),
+                        }
+                    }
+                }
+                if failures.is_empty() && report.ok {
+                    MemoryReadiness::Healthy
+                } else if failures.is_empty() {
+                    MemoryReadiness::Degraded("memory health check reported degraded".to_owned())
+                } else if ok_count > 0 || missing_count > 0 {
+                    MemoryReadiness::Degraded(format!(
+                        "memory scopes failing: {}",
+                        failures.join(", ")
+                    ))
+                } else {
+                    MemoryReadiness::Unavailable(format!(
+                        "all existing memory scopes failing: {}",
+                        failures.join(", ")
+                    ))
+                }
+            }
+        }
     }
 
     /// Resolve + prepare one scope's database file for reading.
@@ -394,6 +511,25 @@ impl MemoryPort for MemGodsMemoryAdapter {
             version: skill.version,
             retired: skill.retired,
         }))
+    }
+}
+
+/// Readiness for composition roots that wire the adapter directly
+/// (MEM-06): `check` stays healthy-only (back-compat with the sidecar's
+/// own `Readiness` impl), while `memory_status` carries the nuanced
+/// scope-aware probe. The `/ready` route's composite uses only
+/// `memory_status` from this impl — memory alone never gates readiness.
+#[async_trait]
+impl ishtar_core::Readiness for MemGodsMemoryAdapter {
+    async fn check(&self) -> Result<(), String> {
+        match self.memory_readiness().await {
+            ishtar_core::MemoryReadiness::Healthy => Ok(()),
+            other => Err(format!("memory is {}: {}", other.label(), other.detail())),
+        }
+    }
+
+    async fn memory_status(&self) -> Option<ishtar_core::MemoryReadiness> {
+        Some(self.memory_readiness().await)
     }
 }
 

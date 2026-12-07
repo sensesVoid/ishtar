@@ -40,7 +40,7 @@ pub use model_gateway::{
     ModelRef, ModelSummary, PromptReceipt, ProviderSummary,
 };
 pub use project_repository::ProjectRepository;
-pub use readiness::Readiness;
+pub use readiness::{MemoryReadiness, Readiness};
 pub use session_repository::SessionRepository;
 
 /// Error returned by every repository. Kept free of any adapter types so the

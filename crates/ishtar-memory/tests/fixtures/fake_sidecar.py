@@ -13,6 +13,9 @@ Scripted behaviours, keyed on the ``query`` param:
   "__multi__"     scope-aware multi-item recall for merge tests (MEM-02)
   "__fail_project__" / "__fail_global__" / "__fail_both__"
                   RPC-error recalls for degradation tests (MEM-02)
+  DB file starting with ``GARBAGE!`` (or a directory in its place)
+                  corrupted scope database: health fails that DB and
+                  DB-backed methods error (MEM-06)
 """
 
 import json
@@ -77,14 +80,40 @@ def _send(req_id, result=None, error=None) -> None:
     _write_line(json.dumps(response))
 
 
+def _corrupt_head(path) -> bool:
+    """True when `path` exists but is not a readable database file.
+
+    MEM-06 scripting: a directory in place of the DB file, or a file
+    starting with the bytes ``GARBAGE!``, simulates a corrupted scope
+    database — health reports it and every DB-backed method fails the
+    way SQLite fails on a non-database file.
+    """
+    try:
+        if not path.exists():
+            return False
+        if not path.is_file():
+            return True
+        with path.open("rb") as handle:
+            return handle.read(8) == b"GARBAGE!"
+    except OSError:
+        return False
+
+
 def _health(params):
     dbs = []
     degraded = False
     for raw in params.get("db_paths") or []:
-        ok = Path(str(raw)).exists()
-        entry = {"path": str(raw), "ok": ok}
-        if not ok:
+        path = Path(str(raw))
+        entry = {"path": str(raw), "ok": False}
+        if not path.exists():
             entry["error"] = "missing"
+        elif not path.is_file():
+            entry["error"] = "unreadable"
+        elif _corrupt_head(path):
+            entry["error"] = "file is not a database"
+        else:
+            entry["ok"] = True
+        if not entry["ok"]:
             degraded = True
         dbs.append(entry)
     return {
@@ -209,6 +238,14 @@ def _handle(request):
     if fail_queries.get(query):
         _send(req_id, error={"code": -32603, "message": f"scripted recall failure for {scope}"})
         return
+    if method not in ("health", "shutdown"):
+        raw_db = params.get("db_path")
+        if raw_db and _corrupt_head(Path(str(raw_db))):
+            _send(
+                req_id,
+                error={"code": -32603, "message": "file is not a database"},
+            )
+            return
     result = _result_for(method, params)
     if result is None:
         _send(req_id, error={"code": -32601, "message": f"unknown method {method!r}"})
