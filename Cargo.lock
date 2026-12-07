@@ -1085,6 +1085,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "ishtar-openui"
+version = "0.1.0"
+dependencies = [
+ "ishtar-core",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror",
+]
+
+[[package]]
 name = "ishtar-protocol"
 version = "0.1.0"
 dependencies = [

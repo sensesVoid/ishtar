@@ -4,6 +4,7 @@
 pub mod artifact_repository;
 pub mod blob_store;
 pub mod event_store;
+pub mod generative_ui;
 pub mod message_repository;
 pub mod model_gateway;
 pub mod project_repository;
@@ -13,6 +14,10 @@ pub mod session_repository;
 pub use artifact_repository::ArtifactRepository;
 pub use blob_store::{BlobError, BlobRef, BlobStore, MAX_BLOB_BYTES, PutBlobRequest};
 pub use event_store::{EventError, EventStore, NewEvent};
+pub use generative_ui::{
+    ActionError, GenerativeUi, ResponseValidationError, UiContext, ValidatedAction,
+    ValidatedResponse,
+};
 pub use message_repository::{MessageRepository, MirroredMessage, MirroredPart};
 pub use model_gateway::{
     CreateGatewaySession, GatewayError, GatewayEvent, GatewayEventKind, GatewayHealth,

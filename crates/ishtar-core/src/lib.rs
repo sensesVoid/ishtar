@@ -6,12 +6,13 @@ pub mod ports;
 pub mod services;
 
 pub use ports::{
-    ArtifactRepository, BlobError, BlobRef, BlobStore, CreateGatewaySession, EventError,
-    EventStore, GatewayError, GatewayEvent, GatewayEventKind, GatewayHealth, GatewayMessage,
-    GatewayPrompt, GatewaySession, GatewaySkillRef, InstructionEntry, MAX_BLOB_BYTES,
-    MessageRepository, MirroredMessage, MirroredPart, ModelGateway, ModelRef, ModelSummary,
-    NewEvent, ProjectRepository, PromptReceipt, ProviderSummary, PutBlobRequest, Readiness,
-    RepoError, SessionRepository,
+    ActionError, ArtifactRepository, BlobError, BlobRef, BlobStore, CreateGatewaySession,
+    EventError, EventStore, GatewayError, GatewayEvent, GatewayEventKind, GatewayHealth,
+    GatewayMessage, GatewayPrompt, GatewaySession, GatewaySkillRef, GenerativeUi, InstructionEntry,
+    MAX_BLOB_BYTES, MessageRepository, MirroredMessage, MirroredPart, ModelGateway, ModelRef,
+    ModelSummary, NewEvent, ProjectRepository, PromptReceipt, ProviderSummary, PutBlobRequest,
+    Readiness, RepoError, ResponseValidationError, SessionRepository, UiContext, ValidatedAction,
+    ValidatedResponse,
 };
 pub use services::{
     ChatService, ChatServiceError, CreateSession, InFlightRegistry, ProjectService,
