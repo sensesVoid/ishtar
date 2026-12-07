@@ -1,1 +1,94 @@
 //! ISHTAR Axum router, handlers, auth extractor, error mapping, and SSE.
+
+pub mod error;
+pub mod routes;
+pub mod state;
+
+pub use error::{ApiError, request_id_middleware};
+pub use state::{AppState, Readiness, StaticReadiness};
+
+use axum::Router;
+use axum::middleware;
+use axum::response::IntoResponse;
+use axum::routing::get;
+use ishtar_core::config::{Environment, Settings};
+use tracing_subscriber::EnvFilter;
+use tracing_subscriber::prelude::*;
+
+use crate::routes::health;
+
+/// Build the API router.
+///
+/// Every `/api/v1` route requires a bearer token except `/api/v1/health` and
+/// `/api/v1/ready`; the exemption lives in the auth middleware itself.
+pub fn router(state: AppState) -> Router {
+    Router::new()
+        .route("/api/v1/health", get(health::health))
+        .route("/api/v1/ready", get(health::ready))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            auth_middleware,
+        ))
+        .layer(middleware::from_fn(request_id_middleware))
+        .with_state(state)
+}
+
+/// Bearer-token check with a constant-time comparison.
+async fn auth_middleware(
+    axum::extract::State(state): axum::extract::State<AppState>,
+    request: axum::extract::Request,
+    next: middleware::Next,
+) -> axum::response::Response {
+    let path = request.uri().path();
+    if path == "/api/v1/health" || path == "/api/v1/ready" {
+        return next.run(request).await;
+    }
+
+    let expected = format!("Bearer {}", state.settings.auth_token);
+    let provided = request
+        .headers()
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default();
+
+    if constant_time_eq(provided.as_bytes(), expected.as_bytes()) {
+        next.run(request).await
+    } else {
+        ApiError::Unauthorized.into_response()
+    }
+}
+
+/// Length-independent comparison for the bearer token.
+fn constant_time_eq(provided: &[u8], expected: &[u8]) -> bool {
+    if provided.len() != expected.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (a, b) in provided.iter().zip(expected) {
+        diff |= a ^ b;
+    }
+    diff == 0
+}
+
+/// Install the tracing subscriber: JSON in `prod`, pretty elsewhere.
+/// `RUST_LOG` overrides the default filter.
+pub fn init_tracing(settings: &Settings) {
+    let filter =
+        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info,ishtar=debug"));
+
+    let result = if settings.env == Environment::Prod {
+        tracing_subscriber::registry()
+            .with(filter)
+            .with(tracing_subscriber::fmt::layer().json())
+            .try_init()
+    } else {
+        tracing_subscriber::registry()
+            .with(filter)
+            .with(tracing_subscriber::fmt::layer().pretty())
+            .try_init()
+    };
+
+    if let Err(error) = result {
+        eprintln!("tracing subscriber already installed: {error}");
+    }
+}
