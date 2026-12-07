@@ -24,7 +24,13 @@ use crate::routes::{
 /// Every `/api/v1` route requires a bearer token except `/api/v1/health` and
 /// `/api/v1/ready`; the exemption lives in the auth middleware itself.
 pub fn router(state: AppState) -> Router {
-    Router::new()
+    // AGT-03: the ISHTAR MCP gateway at /mcp merges in after the API
+    // routes take state (below): its bearer check lives inside
+    // ishtar-mcp and per-execution tokens gate each call, so the API
+    // auth middleware neither wraps nor double-checks it.
+    let mcp_gateway = state.mcp_gateway();
+    let mcp_bearer = state.settings.auth_token.clone();
+    let api_router = Router::new()
         .route("/api/v1/health", get(health::health))
         .route("/api/v1/ready", get(health::ready))
         .route("/api/v1/events", get(events::stream))
@@ -117,7 +123,11 @@ pub fn router(state: AppState) -> Router {
             auth_middleware,
         ))
         .layer(middleware::from_fn(request_id_middleware))
-        .with_state(state)
+        .with_state(state);
+    match mcp_gateway {
+        Some(gateway) => api_router.merge(ishtar_mcp::mcp_router(gateway, mcp_bearer)),
+        None => api_router,
+    }
 }
 
 /// Bearer-token check with a constant-time comparison.
@@ -131,6 +141,11 @@ async fn auth_middleware(
 ) -> axum::response::Response {
     let path = request.uri().path();
     if path == "/api/v1/health" || path == "/api/v1/ready" {
+        return next.run(request).await;
+    }
+    // AGT-03: /mcp carries its own bearer check inside ishtar-mcp
+    // (plus per-execution _execution_token on every tool call).
+    if path == "/mcp" || path.starts_with("/mcp/") {
         return next.run(request).await;
     }
 
