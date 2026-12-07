@@ -13,6 +13,10 @@ import { cn } from "@/lib/utils";
 
 import { ToolCallCard } from "@/features/chat/ToolCallCard";
 import {
+  GenerativeMessage,
+  openUiResponseFromContent,
+} from "@/features/openui/GenerativeMessage";
+import {
   isStreaming,
   messageText,
   partStatus,
@@ -282,13 +286,16 @@ export function MessageBubble({ message, onRetry, retryPending = false }: Messag
                     />
                   );
                 case "openui":
+                  // GUI-03: streamed and persisted OpenUI parts render
+                  // through the streaming renderer (history included).
                   return (
-                    <p
-                      key={part.id}
-                      className="rounded-md border px-3 py-2 text-sm text-muted-foreground"
-                    >
-                      Generated interface (OpenUI arrives in Phase 2).
-                    </p>
+                    <div key={part.id} data-testid="openui-part">
+                      <GenerativeMessage
+                        messageId={message.id}
+                        response={openUiResponseFromContent(part.content)}
+                        isStreaming={streaming || partStatus(part) === "streaming"}
+                      />
+                    </div>
                   );
                 default:
                   return null;

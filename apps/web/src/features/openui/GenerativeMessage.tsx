@@ -1,0 +1,200 @@
+import { useCallback, useRef, useState } from "react";
+import { Renderer, type LibraryActionEvent, type OpenUIError } from "@openuidev/react-lang";
+
+import { CalloutView } from "./components/Callout";
+import { library } from "./library";
+import { OpenUiBoundary, OpenUiSourceDisclosure } from "./OpenUiBoundary";
+import { useOpenUiStream } from "./use-openui-stream";
+
+/** Action event delivered by the renderer for the ISHTAR library (GUI-04 seam). */
+export type GenerativeActionEvent = LibraryActionEvent<typeof library>;
+
+/**
+ * Structured report for a final (non-streaming) parse/render failure.
+ * Streaming errors are held inside the renderer and only reported here
+ * once the stream has ended (GUI-03).
+ */
+export interface GenerativeMessageErrorReport {
+  messageId?: string;
+  errors: OpenUIError[];
+  /** Exact OpenUI Lang source that failed. */
+  source: string;
+}
+
+export type GenerativeMessageErrorHandler = (report: GenerativeMessageErrorReport) => void;
+
+/** GUI-04 replaces the stub dispatcher wired below with the action gateway. */
+export type GenerativeMessageActionHandler = (
+  messageId: string | undefined,
+  event: GenerativeActionEvent,
+) => void;
+
+export interface GenerativeMessageProps {
+  /** Accumulated OpenUI Lang source (streaming deltas already folded in). */
+  response: string;
+  /** True while the model is still streaming this response. */
+  isStreaming?: boolean;
+  /** Owning chat message id; threaded into action/error reports. */
+  messageId?: string;
+  /**
+   * Action sink. Defaults to the GUI-03 stub dispatcher (logging only);
+   * GUI-04 supplies the validated backend dispatcher here.
+   */
+  onAction?: GenerativeMessageActionHandler;
+  /** Receives structured final parse/render error reports. */
+  onError?: GenerativeMessageErrorHandler;
+  /** Streaming throttle window in ms (default 50; 0 disables). */
+  throttleMs?: number;
+}
+
+const SOURCE_CONTENT_KEYS = ["text", "response", "source", "raw", "openui"] as const;
+
+/**
+ * Extract the OpenUI Lang source from an `openui` message part's content.
+ * Streaming parts accumulate into `content.text` (the same shape text
+ * parts use); persisted parts (GUI-06) may carry the source under
+ * `response`/`source`/`raw`. Unknown shapes yield "" rather than throwing.
+ */
+export function openUiResponseFromContent(content: unknown): string {
+  if (typeof content === "string") {
+    return content;
+  }
+  if (content == null || typeof content !== "object" || Array.isArray(content)) {
+    return "";
+  }
+  const record = content as Record<string, unknown>;
+  for (const key of SOURCE_CONTENT_KEYS) {
+    const value = record[key];
+    if (typeof value === "string") {
+      return value;
+    }
+  }
+  return "";
+}
+
+function errorsSignature(errors: OpenUIError[]): string {
+  return errors
+    .map(
+      (error) =>
+        `${error.source}:${error.code}:${error.component ?? ""}:${error.path ?? ""}:${error.message}`,
+    )
+    .join("\n");
+}
+
+/**
+ * One generated-interface message (GUI-03 streaming renderer).
+ *
+ * Renders accumulated OpenUI Lang through the GUI-01 library. While
+ * streaming, partial components render progressively (throttled via
+ * `useOpenUiStream`) and parse errors are held; a final parse error
+ * replaces the partial UI with a Callout plus the source disclosure.
+ * Renderer exceptions are caught by `OpenUiBoundary` so a bad generated
+ * interface never takes down the transcript. The raw source is always
+ * available behind the disclosure, and no HTML is ever injected.
+ */
+export function GenerativeMessage({
+  response,
+  isStreaming = false,
+  messageId,
+  onAction,
+  onError,
+  throttleMs,
+}: GenerativeMessageProps) {
+  const [errors, setErrors] = useState<OpenUIError[]>([]);
+  const throttledResponse = useOpenUiStream(response, { isStreaming, throttleMs });
+
+  // Latest props for stable renderer callbacks (assigned during render so
+  // they are current before the renderer's own effects fire).
+  const actionHandlerRef = useRef(onAction);
+  actionHandlerRef.current = onAction;
+  const errorHandlerRef = useRef(onError);
+  errorHandlerRef.current = onError;
+  const messageIdRef = useRef(messageId);
+  messageIdRef.current = messageId;
+  const isStreamingRef = useRef(isStreaming);
+  isStreamingRef.current = isStreaming;
+  const responseRef = useRef(response);
+  responseRef.current = response;
+
+  // GUI-04 seam: dispatch to the validated action gateway once it exists.
+  // Until then the default is a logging stub — actions are never executed.
+  const dispatchAction = useCallback((event: GenerativeActionEvent) => {
+    const handler = actionHandlerRef.current;
+    if (handler) {
+      handler(messageIdRef.current, event);
+    } else {
+      console.debug("[ishtar-openui] action received (GUI-04 dispatcher pending)", {
+        messageId: messageIdRef.current,
+        event,
+      });
+    }
+  }, []);
+
+  const reportErrors = useCallback((nextErrors: OpenUIError[]) => {
+    setErrors((prev) =>
+      errorsSignature(prev) === errorsSignature(nextErrors) ? prev : nextErrors,
+    );
+    // Held until the stream ends: the renderer suppresses streaming
+    // parse errors itself, and this guard keeps late callbacks honest.
+    if (nextErrors.length > 0 && !isStreamingRef.current) {
+      errorHandlerRef.current?.({
+        messageId: messageIdRef.current,
+        errors: nextErrors,
+        source: responseRef.current,
+      });
+    }
+  }, []);
+
+  const reportBoundaryError = useCallback(
+    (report: { message: string }) => {
+      errorHandlerRef.current?.({
+        messageId: messageIdRef.current,
+        errors: [{ source: "runtime", code: "render-error", message: report.message }],
+        source: responseRef.current,
+      });
+    },
+    [],
+  );
+
+  // Warnings still render (e.g. the parser's no-root fallback); only real
+  // errors replace the UI, and only once streaming has finished.
+  const fatalErrors = errors.filter((error) => error.severity !== "warning");
+  const showErrorFallback =
+    !isStreaming && fatalErrors.length > 0 && response.trim() !== "";
+
+  return (
+    <div
+      data-testid="generative-message"
+      data-message-id={messageId}
+      data-streaming={isStreaming}
+    >
+      {showErrorFallback ? (
+        <div data-testid="openui-error-fallback">
+          <CalloutView
+            tone="error"
+            title="This generated interface could not be displayed"
+            text={fatalErrors[0]?.message ?? "The generated interface could not be parsed."}
+          />
+          <OpenUiSourceDisclosure source={response} />
+        </div>
+      ) : (
+        <>
+          <OpenUiBoundary
+            messageId={messageId}
+            resetKey={throttledResponse}
+            onError={reportBoundaryError}
+          >
+            <Renderer
+              library={library}
+              response={throttledResponse}
+              isStreaming={isStreaming}
+              onAction={dispatchAction}
+              onError={reportErrors}
+            />
+          </OpenUiBoundary>
+          <OpenUiSourceDisclosure source={response} />
+        </>
+      )}
+    </div>
+  );
+}
