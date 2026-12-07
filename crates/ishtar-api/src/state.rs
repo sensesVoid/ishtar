@@ -15,13 +15,14 @@ use std::time::Duration;
 use ishtar_artifacts::ArtifactService;
 use ishtar_core::config::Settings;
 use ishtar_core::ports::{
-    ArtifactCreator, AuditRepository, EventStore, GenerativeUi, MessageRepository, ModelGateway,
-    ProjectRepository, SessionRepository,
+    ArtifactCreator, AuditRepository, EventStore, GenerativeUi, MemoryPort,
+    MemoryRetrievalRepository, MessageRepository, ModelGateway, ProjectRepository,
+    SessionRepository,
 };
 use ishtar_core::services::{
     ActionRateRegistry, ChatService, EventOnlyAuditRepository, GenerativeActionService,
-    InFlightRegistry, ProjectService, SessionService, new_action_rate_registry,
-    new_in_flight_registry,
+    InFlightRegistry, MemoryContextService, ProjectService, SessionService,
+    new_action_rate_registry, new_in_flight_registry,
 };
 use ishtar_events::EventBus;
 use ishtar_openui::OpenUiContract;
@@ -72,6 +73,13 @@ pub struct AppState {
     /// per-request `GenerativeActionService` (same rationale as
     /// `chat_in_flight`).
     action_rate: ActionRateRegistry,
+    /// MEM-03: Mem_Gods memory port for chat injection and the memory
+    /// read routes. `None` (composition roots without a sidecar) makes
+    /// chat send plain prompts and memory routes return 503.
+    memory: Option<Arc<dyn MemoryPort>>,
+    /// MEM-03: retrieval provenance persistence, wired together with
+    /// `memory` by [`AppState::with_memory_context`].
+    memory_retrievals: Option<Arc<dyn MemoryRetrievalRepository>>,
 }
 
 impl AppState {
@@ -104,6 +112,8 @@ impl AppState {
             generative_ui: Arc::new(OpenUiContract::embedded().clone()),
             audit: None,
             action_rate: new_action_rate_registry(),
+            memory: None,
+            memory_retrievals: None,
         }
     }
 
@@ -111,6 +121,20 @@ impl AppState {
     /// the embedded contract from `contracts/openui/`.
     pub fn with_generative_ui(mut self, ui: Arc<dyn GenerativeUi>) -> Self {
         self.generative_ui = ui;
+        self
+    }
+
+    /// Wire Mem_Gods memory (MEM-03): the read port plus the retrieval
+    /// provenance repository the chat service stamps on each user turn.
+    /// An unavailable sidecar behind the port is fine — recall degrades
+    /// to `metadata.memory = "unavailable"` instead of failing chat.
+    pub fn with_memory_context(
+        mut self,
+        memory: Arc<dyn MemoryPort>,
+        retrievals: Arc<dyn MemoryRetrievalRepository>,
+    ) -> Self {
+        self.memory = Some(memory);
+        self.memory_retrievals = Some(retrievals);
         self
     }
 
@@ -173,13 +197,23 @@ impl AppState {
 
     /// The chat streaming use case, assembled from the ports in state.
     pub fn chat_service(&self) -> ChatService {
-        ChatService::with_in_flight_registry(
+        let mut service = ChatService::with_in_flight_registry(
             Arc::clone(&self.sessions),
             Arc::clone(&self.messages),
             Arc::clone(&self.gateway),
             Arc::clone(&self.chat_in_flight),
         )
-        .with_generative_ui(Arc::clone(&self.generative_ui))
+        .with_generative_ui(Arc::clone(&self.generative_ui));
+        // MEM-03: wire recall + provenance when the composition root
+        // provided memory; without it chat behaves exactly as pre-MEM-03.
+        if let Some(memory) = &self.memory {
+            service = service.with_memory_context(MemoryContextService::new(
+                Arc::clone(memory),
+                self.memory_retrievals.clone(),
+                Some(Arc::clone(&self.events)),
+            ));
+        }
+        service
     }
 
     pub fn readiness(&self) -> Arc<dyn Readiness> {
@@ -200,6 +234,16 @@ impl AppState {
 
     pub fn gateway(&self) -> Arc<dyn ModelGateway> {
         Arc::clone(&self.gateway)
+    }
+
+    /// The Mem_Gods memory port, when wired (MEM-03).
+    pub fn memory(&self) -> Option<Arc<dyn MemoryPort>> {
+        self.memory.clone()
+    }
+
+    /// The retrieval provenance repository, when wired (MEM-03).
+    pub fn memory_retrievals(&self) -> Option<Arc<dyn MemoryRetrievalRepository>> {
+        self.memory_retrievals.clone()
     }
 
     /// The artifact upload/version/read use case (COR-06).

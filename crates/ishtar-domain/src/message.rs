@@ -212,6 +212,12 @@ pub struct Message {
     /// Whether this turn was requested as text or generated UI (GUI-06).
     pub output_mode: OutputMode,
     pub content: Value,
+    /// Free-form message metadata (MEM-03, migration 0007): for user turns
+    /// the memory provenance (`memory_retrieval_id`, `memory_count`,
+    /// `memory_tokens`, `memory_degraded`, or `memory: "unavailable"`).
+    /// Defaults to `{}` for rows created before MEM-03.
+    #[serde(default)]
+    pub metadata: Value,
     pub created_at: DateTime<Utc>,
 }
 

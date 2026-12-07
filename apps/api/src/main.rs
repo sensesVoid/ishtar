@@ -6,12 +6,13 @@ use anyhow::Context;
 use ishtar_api::{AppState, init_tracing, router};
 use ishtar_artifacts::{ArtifactService, FsBlobStore};
 use ishtar_core::config::{Environment, Settings};
-use ishtar_core::ports::ModelGateway;
+use ishtar_core::ports::{MemoryPort, MemoryRetrievalRepository, ModelGateway};
 use ishtar_database::{
-    PgArtifactRepository, PgAuditRepository, PgMessageRepository, PgProjectRepository, PgReadiness,
-    PgSessionRepository, migrate,
+    PgArtifactRepository, PgAuditRepository, PgMemoryRetrievalRepository, PgMemoryScopeRepository,
+    PgMessageRepository, PgProjectRepository, PgReadiness, PgSessionRepository, migrate,
 };
 use ishtar_events::{EventBus, PgEventStore};
+use ishtar_memory::{MemGodsMemoryAdapter, MemoryRouter, Sidecar, SidecarConfig};
 use ishtar_models::{OpenCodeGateway, OpenCodeGatewayConfig};
 use sqlx::postgres::PgPoolOptions;
 
@@ -66,7 +67,40 @@ async fn main() -> anyhow::Result<()> {
         projects.clone(),
     ));
 
-    let state = AppState::new(
+    // MEM-03: the supervised Mem_Gods sidecar behind the MemoryPort.
+    // A sidecar that never comes up is not fatal (MEM-01): the adapter
+    // is still wired and recall degrades to "memory unavailable" per
+    // turn, while chat keeps working. Invalid MEM_GODS_* config is
+    // logged and memory simply stays unwired.
+    let memory_sidecar = match SidecarConfig::from_env() {
+        Ok(config) => {
+            let sidecar = Sidecar::start(config.clone()).await;
+            match sidecar.status().await {
+                ishtar_memory::SidecarStatus::Healthy => {
+                    tracing::info!(db_root = %config.db_root.display(), "Mem_Gods sidecar healthy");
+                }
+                other => {
+                    tracing::warn!(
+                        status = ?other,
+                        "Mem_Gods sidecar unavailable; memory will degrade per turn"
+                    );
+                }
+            }
+            let scopes = Arc::new(PgMemoryScopeRepository::new(pool.clone()));
+            let router = MemoryRouter::new(config.db_root.clone(), scopes);
+            let adapter: Arc<dyn MemoryPort> =
+                Arc::new(MemGodsMemoryAdapter::new(sidecar.clone(), router));
+            Some((sidecar, adapter))
+        }
+        Err(error) => {
+            tracing::warn!(error = %error, "invalid MEM_GODS_* config; memory unwired");
+            None
+        }
+    };
+    let memory_retrievals: Arc<dyn MemoryRetrievalRepository> =
+        Arc::new(PgMemoryRetrievalRepository::new(pool.clone()));
+
+    let mut state = AppState::new(
         settings,
         Arc::new(PgReadiness::new(pool.clone())),
         projects,
@@ -80,12 +114,24 @@ async fn main() -> anyhow::Result<()> {
     // GUI-04: dispatched generative actions write audit_logs rows
     // plus the openui.action event in one transaction.
     .with_audit_repository(Arc::new(PgAuditRepository::new(pool.clone(), bus)));
+    if let Some((_, memory)) = &memory_sidecar {
+        state = state.with_memory_context(memory.clone(), memory_retrievals);
+    }
 
     let listener = tokio::net::TcpListener::bind(bind_addr)
         .await
         .with_context(|| format!("failed to bind {bind_addr}"))?;
     tracing::info!(bind_addr = %bind_addr, "ishtar-server listening");
 
-    axum::serve(listener, router(state)).await?;
+    axum::serve(listener, router(state))
+        .with_graceful_shutdown(async {
+            let _ = tokio::signal::ctrl_c().await;
+        })
+        .await?;
+
+    // Graceful sidecar shutdown (MEM-01): `shutdown` RPC, then kill.
+    if let Some((sidecar, _)) = &memory_sidecar {
+        sidecar.shutdown().await;
+    }
     Ok(())
 }
