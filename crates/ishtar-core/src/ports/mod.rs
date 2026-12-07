@@ -15,6 +15,7 @@ pub mod project_repository;
 pub mod readiness;
 pub mod session_repository;
 pub mod skill_repository;
+pub mod tool;
 
 pub use agent_repository::{AgentPage, AgentRepoError, AgentRepository};
 pub use artifact_creator::{ArtifactCreator, CreatedArtifact};
@@ -46,6 +47,11 @@ pub use project_repository::ProjectRepository;
 pub use readiness::{MemoryReadiness, Readiness};
 pub use session_repository::SessionRepository;
 pub use skill_repository::{ResolvedSkills, SkillLookup, SkillRepoError, SkillRepository};
+pub use tool::{
+    AgentToolAssignment, ApprovedMemoryWriter, FetchResponse, NewToolRecord, Risk, TaskStatusPort,
+    TaskStatusSnapshot, ToolContext, ToolDescriptor, ToolError, ToolExecutor, ToolOutput,
+    ToolRecord, ToolRepository, WebFetcher, WebSearchProvider, WebSearchResult,
+};
 
 /// Error returned by every repository. Kept free of any adapter types so the
 /// core crate never depends on SQLx; adapters map their native errors in.

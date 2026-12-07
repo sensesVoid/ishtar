@@ -15,6 +15,7 @@ pub mod migrate;
 pub mod project_repository;
 pub mod readiness;
 pub mod session_repository;
+pub mod tool_repository;
 pub mod tx;
 
 pub use agent_repository::PgAgentRepository;
@@ -28,3 +29,4 @@ pub use migrate::{MIGRATOR, ensure_current, run};
 pub use project_repository::PgProjectRepository;
 pub use readiness::PgReadiness;
 pub use session_repository::PgSessionRepository;
+pub use tool_repository::PgToolRepository;

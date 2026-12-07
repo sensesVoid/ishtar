@@ -32,4 +32,19 @@ pub trait ArtifactCreator: Send + Sync {
 
     /// List artifacts for the `artifacts.list` read-only query.
     async fn list_artifacts(&self, project_id: Option<Uuid>) -> Result<Vec<Artifact>, RepoError>;
+
+    /// AGT-02 (`artifact.create` tool): store `data` as a new draft
+    /// artifact (version 1) with the given MIME type and optional
+    /// kind override, in the given project (`None` = unfiled). Goes
+    /// through the same upload path as [`Self::create_csv_artifact`]
+    /// (blob first, artifact+version+`artifact.created` in one
+    /// transaction); size enforcement is the service's ceiling.
+    async fn create_artifact(
+        &self,
+        project_id: Option<Uuid>,
+        filename: &str,
+        mime: &str,
+        kind: Option<&str>,
+        data: Vec<u8>,
+    ) -> Result<CreatedArtifact, RepoError>;
 }

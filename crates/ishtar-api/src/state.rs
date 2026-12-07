@@ -27,6 +27,7 @@ use ishtar_core::services::{
 };
 use ishtar_events::EventBus;
 use ishtar_openui::OpenUiContract;
+use ishtar_tools::ToolRegistry;
 
 pub use ishtar_core::ports::{MemoryReadiness, Readiness};
 
@@ -130,6 +131,11 @@ pub struct AppState {
     /// agent routes return 503; skill-free agent writes still work when
     /// the resolver has no memory behind it.
     agents: Option<Arc<AgentService>>,
+    /// AGT-02: the in-code tool registry (built-ins wired from code
+    /// at startup and projected into Postgres). Held for the AGT-03
+    /// execution gate; no HTTP route dispatches tools yet.
+    /// `None` in composition roots/tests that do not wire tools.
+    tools: Option<Arc<ToolRegistry>>,
 }
 
 impl AppState {
@@ -166,6 +172,7 @@ impl AppState {
             memory_retrievals: None,
             memory_admin: None,
             agents: None,
+            tools: None,
         }
     }
 
@@ -206,6 +213,14 @@ impl AppState {
     /// skill-free writes still succeed).
     pub fn with_agents(mut self, service: Arc<AgentService>) -> Self {
         self.agents = Some(service);
+        self
+    }
+
+    /// Wire the tool registry (AGT-02). The composition root builds
+    /// it from the built-in tools and syncs the Postgres projection;
+    /// dispatch still requires assignment + policy (AGT-03/05).
+    pub fn with_tools(mut self, registry: Arc<ToolRegistry>) -> Self {
+        self.tools = Some(registry);
         self
     }
 
@@ -325,6 +340,11 @@ impl AppState {
     /// The agent use case (AGT-01), when wired.
     pub fn agents(&self) -> Option<Arc<AgentService>> {
         self.agents.clone()
+    }
+
+    /// The tool registry, when wired (AGT-02).
+    pub fn tools(&self) -> Option<Arc<ToolRegistry>> {
+        self.tools.clone()
     }
 
     /// The artifact upload/version/read use case (COR-06).
