@@ -82,7 +82,11 @@ async fn put_stores_bytes_and_returns_sha256_under_generated_path() {
 
 #[tokio::test]
 async fn put_without_project_uses_unfiled_and_neutralizes_filename() {
-    let root = temp_root();
+    // Sandbox the store root two levels deep so the traversal path below
+    // resolves inside the sandbox (`sandbox/etc/passwd`), not the host's
+    // real `/etc/passwd` — which exists on Linux and proves nothing.
+    let sandbox = temp_root();
+    let root = sandbox.join("nested").join("root");
     let store = FsBlobStore::new(root.clone());
     let artifact_id = Uuid::now_v7();
     let mut request = put_request("x", "../../etc/passwd", b"secret-ish", 100);
@@ -98,9 +102,17 @@ async fn put_without_project_uses_unfiled_and_neutralizes_filename() {
     assert!(!blob_ref.storage_path.contains(".."));
     // Nothing was written outside the generated directories.
     assert!(!root.join("passwd").exists());
-    assert!(!root.join("../../etc/passwd").exists());
+    assert!(
+        root.join(format!("artifacts/unfiled/{artifact_id}/v1/passwd"))
+            .exists()
+    );
+    let escape_target = root.join("../../etc/passwd");
+    assert!(
+        !escape_target.exists(),
+        "traversal escaped the store root: {escape_target:?}"
+    );
 
-    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(&sandbox);
 }
 
 #[tokio::test]
