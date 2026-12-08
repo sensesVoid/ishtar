@@ -1,9 +1,13 @@
-//! ISHTAR worker composition root (AGT-04): Postgres, OpenCode
-//! gateway, Mem_Gods memory, tool registry, persistent task claiming
-//! (`CREATED` + `READY` retry; `FOR UPDATE SKIP LOCKED`; one execution
-//! per claim; `ISHTAR_WORKER_CONCURRENCY`, default 1), execution +
-//! tool-call persistence, event log, cancellation watching, retry,
-//! and worker-restart recovery. Approvals remain AGT-05; no scheduler.
+//! ISHTAR worker composition root (AGT-04 + AUT-02): Postgres,
+//! OpenCode gateway, Mem_Gods memory, tool registry, persistent task
+//! claiming (`CREATED` + `READY` retry; `FOR UPDATE SKIP LOCKED`; one
+//! execution per claim; `ISHTAR_WORKER_CONCURRENCY`, default 2),
+//! execution + tool-call persistence, event log, cancellation
+//! watching, retry, worker-restart recovery, the 5 s scheduler loop
+//! claiming due scheduled jobs and failed-run retries, 10 s worker
+//! heartbeats, and graceful shutdown on SIGINT/SIGTERM (Unix SIGTERM;
+//! SIGINT on Windows): stop claiming, drain up to 30 s, then
+//! interrupt and fail any remainder with `worker_shutdown`.
 
 mod runtime;
 
@@ -184,12 +188,34 @@ async fn main() -> anyhow::Result<()> {
         "ishtar-worker ready; claiming tasks"
     );
 
-    let _ = tokio::signal::ctrl_c().await;
+    // Graceful shutdown (AUT-02): signal the loops to stop claiming,
+    // then let `run_worker` drain in-flight executions (up to 30 s),
+    // force-interrupt any remainder, and mark its heartbeat
+    // `stopping` before returning — never abort the worker task.
+    wait_for_shutdown_signal().await?;
     shutdown.store(true, std::sync::atomic::Ordering::SeqCst);
-    worker_task.abort();
+    let _ = worker_task.await;
 
     if let Some((sidecar, _, _, _)) = &memory_sidecar {
         sidecar.shutdown().await;
+    }
+    Ok(())
+}
+
+/// Wait for SIGINT (Ctrl-C) on every platform, plus SIGTERM on Unix.
+async fn wait_for_shutdown_signal() -> anyhow::Result<()> {
+    #[cfg(unix)]
+    {
+        let mut terminate =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = terminate.recv() => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
     }
     Ok(())
 }

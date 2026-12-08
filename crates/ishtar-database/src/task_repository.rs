@@ -33,6 +33,17 @@ pub const TASK_FAILED: &str = "task.failed";
 
 pub const WORKER_RESTARTED_CODE: &str = "worker_restarted";
 
+/// Error code for executions forcibly interrupted by graceful worker
+/// shutdown (AUT-02: tasks `-> FAILED`, executions `-> INTERRUPTED`).
+pub const WORKER_SHUTDOWN_CODE: &str = "worker_shutdown";
+
+fn worker_shutdown_error() -> Value {
+    json!({
+        "code": WORKER_SHUTDOWN_CODE,
+        "message": "worker shutdown interrupted execution; marking task failed for retry",
+    })
+}
+
 /// Error code for tasks failed by api-restart approval recovery
 /// (`WAITING_APPROVAL → FAILED`); matches the MCP tool-result code
 /// for expired approvals. Retryable (`FAILED → READY`).
@@ -622,6 +633,57 @@ impl PgTaskRepository {
              error = $1 WHERE task_id = $2 AND status = 'RUNNING'",
         )
         .bind(&error)
+        .bind(task_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        tx.commit().await.map_err(db_err)?;
+        self.publish_all(applied.events);
+        Ok(true)
+    }
+
+    /// Forced failure on graceful worker shutdown (AUT-02): while the
+    /// task is in a state that may go `-> FAILED` under the row lock,
+    /// mark it `FAILED` (`worker_shutdown`, events in the same
+    /// transaction) and its `RUNNING` execution `INTERRUPTED` with the
+    /// same error. Terminal (`COMPLETED`/`CANCELLED`) and otherwise
+    /// non-failable states are a race-safe no-op (`Ok(false)`) and are
+    /// never clobbered.
+    pub async fn fail_worker_shutdown(
+        &self,
+        task_id: Uuid,
+        execution_id: Uuid,
+    ) -> Result<bool, TaskError> {
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        let current_row = sqlx::query_as::<_, TaskRow>(&format!(
+            "SELECT {SELECT_COLUMNS} FROM tasks WHERE id = $1 FOR UPDATE"
+        ))
+        .bind(task_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        let Some(row) = current_row else {
+            return Err(TaskError::NotFound);
+        };
+        let current = row.into_domain()?;
+        if !TaskStateMachine::can_transition(current.status, TaskStatus::Failed) {
+            tx.rollback().await.map_err(db_err)?;
+            return Ok(false);
+        }
+        let error = worker_shutdown_error();
+        let applied = apply_transition(
+            &mut tx,
+            current,
+            TaskStatus::Failed,
+            json!({ "error": error.clone() }),
+        )
+        .await?;
+        sqlx::query(
+            "UPDATE executions SET status = 'INTERRUPTED', ended_at = now(), \
+             error = $1 WHERE id = $2 AND task_id = $3 AND status = 'RUNNING'",
+        )
+        .bind(&error)
+        .bind(execution_id)
         .bind(task_id)
         .execute(&mut *tx)
         .await

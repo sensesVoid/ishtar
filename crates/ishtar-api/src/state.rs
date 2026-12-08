@@ -30,7 +30,7 @@ use ishtar_mcp::McpToolGateway;
 use ishtar_openui::OpenUiContract;
 use ishtar_tools::ToolRegistry;
 
-pub use ishtar_core::ports::{MemoryReadiness, Readiness};
+pub use ishtar_core::ports::{MemoryReadiness, Readiness, WorkerReadiness};
 
 /// Default SSE heartbeat comment interval.
 pub const DEFAULT_SSE_HEARTBEAT: Duration = Duration::from_secs(15);
@@ -83,6 +83,12 @@ impl Readiness for CompositeReadiness {
             Some(memory) => memory.memory_status().await,
             None => self.primary.memory_status().await,
         }
+    }
+
+    async fn worker_status(&self) -> Option<WorkerReadiness> {
+        // Worker freshness is a property of the primary (Postgres)
+        // check, never of the memory component.
+        self.primary.worker_status().await
     }
 }
 

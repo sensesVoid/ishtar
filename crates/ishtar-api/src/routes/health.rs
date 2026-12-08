@@ -8,7 +8,7 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use serde_json::{Value, json};
 
-use crate::state::{AppState, MemoryReadiness};
+use crate::state::{AppState, MemoryReadiness, WorkerReadiness};
 
 /// Readiness must answer quickly; a slow dependency is a failed check.
 const READINESS_TIMEOUT: Duration = Duration::from_secs(2);
@@ -24,12 +24,17 @@ pub async fn health() -> Json<Value> {
 /// without recall, so partial memory failure is not `unavailable`), and
 /// 503 `unavailable` when the primary check fails or times out. The
 /// memory fields are omitted exactly as before MEM-06 when no memory
-/// component is wired.
+/// component is wired. AUT-02 adds a `worker` field (`"ok"` when any
+/// worker heartbeat is fresh, else `"degraded"`) when a worker
+/// component is wired; it never changes the existing `status`/memory
+/// mapping. The `worker` field is omitted when no worker component
+/// is wired, exactly as before AUT-02.
 pub async fn ready(State(state): State<AppState>) -> Response {
     let readiness = state.readiness();
-    let (outcome, memory_outcome) = tokio::join!(
+    let (outcome, memory_outcome, worker_outcome) = tokio::join!(
         tokio::time::timeout(READINESS_TIMEOUT, readiness.check()),
         tokio::time::timeout(READINESS_TIMEOUT, readiness.memory_status()),
+        tokio::time::timeout(READINESS_TIMEOUT, readiness.worker_status()),
     );
     let memory = match memory_outcome {
         Ok(status) => status,
@@ -38,6 +43,13 @@ pub async fn ready(State(state): State<AppState>) -> Response {
             Some(MemoryReadiness::Degraded(
                 "memory readiness check timed out".to_owned(),
             ))
+        }
+    };
+    let worker = match worker_outcome {
+        Ok(status) => status,
+        Err(_) => {
+            tracing::warn!("worker readiness check timed out");
+            Some(WorkerReadiness::Degraded)
         }
     };
 
@@ -49,20 +61,24 @@ pub async fn ready(State(state): State<AppState>) -> Response {
                 }
                 _ => "ok",
             };
-            (StatusCode::OK, Json(ready_body(status, &memory))).into_response()
+            (StatusCode::OK, Json(ready_body(status, &memory, &worker))).into_response()
         }
         Ok(Err(reason)) => {
             tracing::warn!(reason = %reason, "readiness check failed");
-            unavailable(&memory)
+            unavailable(&memory, &worker)
         }
         Err(_) => {
             tracing::warn!("readiness check timed out");
-            unavailable(&memory)
+            unavailable(&memory, &worker)
         }
     }
 }
 
-fn ready_body(status: &str, memory: &Option<MemoryReadiness>) -> Value {
+fn ready_body(
+    status: &str,
+    memory: &Option<MemoryReadiness>,
+    worker: &Option<WorkerReadiness>,
+) -> Value {
     let mut body = json!({ "status": status });
     if let Some(memory) = memory {
         body["memory"] = json!(memory.label());
@@ -70,13 +86,16 @@ fn ready_body(status: &str, memory: &Option<MemoryReadiness>) -> Value {
             body["memory_detail"] = json!(memory.detail());
         }
     }
+    if let Some(worker) = worker {
+        body["worker"] = json!(worker.label());
+    }
     body
 }
 
-fn unavailable(memory: &Option<MemoryReadiness>) -> Response {
+fn unavailable(memory: &Option<MemoryReadiness>, worker: &Option<WorkerReadiness>) -> Response {
     (
         StatusCode::SERVICE_UNAVAILABLE,
-        Json(ready_body("unavailable", memory)),
+        Json(ready_body("unavailable", memory, worker)),
     )
         .into_response()
 }

@@ -50,7 +50,7 @@ pub use model_gateway::{
     ModelRef, ModelSummary, PromptReceipt, ProviderSummary,
 };
 pub use project_repository::ProjectRepository;
-pub use readiness::{MemoryReadiness, Readiness};
+pub use readiness::{MemoryReadiness, Readiness, WorkerReadiness};
 pub use session_repository::SessionRepository;
 pub use skill_repository::{ResolvedSkills, SkillLookup, SkillRepoError, SkillRepository};
 pub use tool::{

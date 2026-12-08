@@ -552,6 +552,52 @@ async fn ready_omits_memory_when_none_wired(pool: PgPool) {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["status"], "ok");
     assert!(body.get("memory").is_none(), "body: {body}");
+    assert_eq!(body["worker"], "degraded", "no heartbeat rows: {body}");
+}
+
+#[sqlx::test]
+async fn ready_reports_worker_ok_when_heartbeat_fresh_degraded_when_stale_or_stopping(
+    pool: PgPool,
+) {
+    MIGRATOR.run(&pool).await.unwrap();
+    let app = router(build(
+        pool.clone(),
+        composite(&pool, MemoryReadiness::Healthy),
+        FakeGateway::new(),
+    ));
+
+    // No heartbeats yet: worker degraded, existing status/memory intact.
+    let (status, body) = get_ready(&app).await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    assert_eq!(body["status"], "ok");
+    assert_eq!(body["memory"], "healthy");
+    assert_eq!(body["worker"], "degraded");
+
+    sqlx::query(
+        "INSERT INTO worker_heartbeats (worker_id, status, started_at, last_seen) \
+         VALUES ('w1', 'ok', now(), now())",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let (status, body) = get_ready(&app).await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    assert_eq!(body["worker"], "ok", "fresh heartbeat: {body}");
+    assert_eq!(body["status"], "ok");
+
+    sqlx::query("UPDATE worker_heartbeats SET last_seen = now() - interval '31 seconds'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let (_status, body) = get_ready(&app).await;
+    assert_eq!(body["worker"], "degraded", "stale heartbeat: {body}");
+
+    sqlx::query("UPDATE worker_heartbeats SET last_seen = now(), status = 'stopping'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let (_status, body) = get_ready(&app).await;
+    assert_eq!(body["worker"], "degraded", "stopping heartbeat: {body}");
 }
 
 // -- chat degradation + recovery ------------------------------------------------

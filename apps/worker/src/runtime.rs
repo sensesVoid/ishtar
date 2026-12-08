@@ -1,19 +1,24 @@
 //! AGT-04 claiming loop + execution persistence + cancellation
-//! watcher + worker-restart recovery. One execution per claim;
+//! watcher + worker-restart recovery, plus AUT-02: a scheduler loop
+//! (every 5 s) claiming due scheduled jobs and failed-run retries
+//! into `CREATED`/`READY` tasks, `job_runs` outcome tracking, worker
+//! heartbeats (every 10 s), and graceful shutdown (stop claiming,
+//! drain in-flight executions up to 30 s, then interrupt and fail
+//! the remainder with `worker_shutdown`). One execution per claim;
 //! `FOR UPDATE SKIP LOCKED` claiming in `PgTaskRepository`; claimed
-//! tasks run `run_claimed_task`. No subagents, no approvals (AGT-05),
-//! no scheduler.
+//! tasks run `run_claimed_task`.
 
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use chrono::{DateTime, Utc};
 use ishtar_core::ports::ProjectRepository;
 use ishtar_core::ports::{MemoryPort, MemoryRetrievalRepository, ModelGateway, SkillRepository};
 use ishtar_database::{
     PgExecutionRepository, PgProjectRepository, PgTaskRepository, PgToolCallRepository,
-    PgToolRepository,
+    PgToolRepository, PgWorkerHeartbeatRepository,
 };
 use ishtar_domain::task::{ExecutionStatus, Task, TaskStatus};
 use ishtar_events::EventBus;
@@ -22,29 +27,69 @@ use ishtar_orchestrator::{
     PgTaskTransitionPort, PgToolCallSink, RunTaskRequest, RunnerDeps, interrupt_execution,
     run_claimed_task,
 };
+use ishtar_scheduler::PgScheduleRepository;
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
 /// Concurrent task executions per worker (`ISHTAR_WORKER_CONCURRENCY`;
-/// default 1; local single-user safe).
+/// default 2; invalid values fall back to the default; capped at 64).
 pub fn worker_concurrency() -> usize {
-    match std::env::var("ISHTAR_WORKER_CONCURRENCY") {
-        Ok(raw) => raw
+    worker_concurrency_from(std::env::var("ISHTAR_WORKER_CONCURRENCY").ok().as_deref())
+}
+
+pub fn worker_concurrency_from(raw: Option<&str>) -> usize {
+    match raw {
+        Some(raw) => raw
             .trim()
             .parse::<usize>()
             .ok()
             .filter(|n| *n >= 1)
-            .unwrap_or(1)
+            .unwrap_or(2)
             .min(64),
-        Err(_) => 1,
+        None => 2,
     }
+}
+
+/// Unique id for this worker process: hostname + PID + random suffix
+/// (hostname only from the standard env vars; no secrets involved).
+pub fn generate_worker_id() -> String {
+    let host = std::env::var("COMPUTERNAME")
+        .or_else(|_| std::env::var("HOSTNAME"))
+        .unwrap_or_else(|_| "unknown-host".to_owned());
+    let sanitized: String = host
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let host = if sanitized.trim_matches('-').is_empty() {
+        "unknown-host".to_owned()
+    } else {
+        sanitized
+    };
+    // Random (v4) suffix: a v7 prefix is a timestamp and would not
+    // distinguish workers started in the same millisecond.
+    let suffix = Uuid::new_v4().simple().to_string();
+    let suffix = &suffix[..8.min(suffix.len())];
+    format!("{host}-{}-{suffix}", std::process::id())
 }
 
 /// Poll interval for per-execution cancellation watchers (bounded).
 const CANCEL_WATCH_INTERVAL: Duration = Duration::from_millis(500);
 /// Idle poll interval when no tasks are claimable.
 const CLAIM_POLL_INTERVAL: Duration = Duration::from_millis(500);
+/// Scheduler claiming cadence (due scheduled jobs + retries).
+const SCHEDULER_INTERVAL: Duration = Duration::from_secs(5);
+/// Worker heartbeat cadence.
+const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(10);
+/// Graceful-shutdown drain budget before remaining executions are
+/// interrupted and failed with `worker_shutdown`.
+const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// In-memory per-execution registry. The cancel API lives in a
 /// separate process; DB `CANCELLED` status is authoritative; this
@@ -79,6 +124,16 @@ impl ExecutionRegistry {
     pub async fn remove(&self, execution_id: Uuid) {
         self.inner.lock().await.remove(&execution_id);
     }
+
+    /// Snapshot of in-flight executions (for graceful shutdown).
+    pub async fn snapshot(&self) -> Vec<(Uuid, RegistryEntry)> {
+        self.inner
+            .lock()
+            .await
+            .iter()
+            .map(|(id, entry)| (*id, entry.clone()))
+            .collect()
+    }
 }
 
 /// Everything shared across claimed executions.
@@ -96,13 +151,23 @@ pub struct WorkerShared {
     pub registry: ExecutionRegistry,
 }
 
-pub async fn run_worker(shared: WorkerShared, shutdown: Arc<AtomicBool>) {
+/// Run the worker until `shutdown` is set: task loops (concurrency
+/// from `ISHTAR_WORKER_CONCURRENCY`), the 5 s scheduler loop, and the
+/// 10 s heartbeat loop. On shutdown, claiming stops, in-flight
+/// executions drain for up to 30 s, any remainder is interrupted and
+/// failed `worker_shutdown` (never aborting tasks first), the
+/// heartbeat is marked `stopping`, and the worker id is returned.
+pub async fn run_worker(shared: WorkerShared, shutdown: Arc<AtomicBool>) -> String {
     let concurrency = worker_concurrency();
-    tracing::info!(concurrency, "ishtar-worker claiming loop starting");
+    let worker_id = generate_worker_id();
+    let started_at = Utc::now();
+    tracing::info!(concurrency, worker_id = %worker_id, "ishtar-worker claiming loop starting");
 
     // Worker-restart recovery: stale RUNNING + orphan executions are
     // marked FAILED `worker_restarted`; never reset to CREATED; no
-    // processes are killed.
+    // processes are killed. `WAITING_APPROVAL` tasks are left to the
+    // API's F1 recovery. Linked scheduled runs are then synced so a
+    // recovered `worker_restarted` failure schedules its retry.
     let tasks_repo = PgTaskRepository::new(shared.pool.clone(), shared.bus.clone());
     match tasks_repo.recover_worker_restarted().await {
         Ok(recovered) if recovered > 0 => {
@@ -116,18 +181,204 @@ pub async fn run_worker(shared: WorkerShared, shutdown: Arc<AtomicBool>) {
             tracing::error!(error = %error, "worker restart recovery failed");
         }
     }
+    let schedules = PgScheduleRepository::new(shared.pool.clone(), shared.bus.clone());
+    match schedules.sync_terminal_job_runs(Utc::now(), 100).await {
+        Ok(synced) if synced > 0 => {
+            tracing::warn!(synced, "synced scheduled runs for recovered tasks");
+        }
+        Ok(_) => {}
+        Err(error) => {
+            tracing::error!(error = %error, "terminal job-run sweep failed");
+        }
+    }
 
-    let mut handles = Vec::new();
+    let mut loops = tokio::task::JoinSet::new();
+    {
+        let pool = shared.pool.clone();
+        let shutdown = shutdown.clone();
+        let heartbeat_id = worker_id.clone();
+        loops.spawn(async move {
+            heartbeat_loop(pool, heartbeat_id, started_at, shutdown).await;
+        });
+    }
+    {
+        let shared = shared.clone();
+        let shutdown = shutdown.clone();
+        loops.spawn(async move {
+            scheduler_loop(shared, shutdown).await;
+        });
+    }
     for worker_index in 0..concurrency {
         let shared = shared.clone();
         let shutdown = shutdown.clone();
-        handles.push(tokio::spawn(async move {
+        loops.spawn(async move {
             worker_loop(worker_index, shared, shutdown).await;
-        }));
+        });
     }
-    for handle in handles {
-        let _ = handle.await;
+
+    let mut shutdown_at: Option<tokio::time::Instant> = None;
+    let mut forced = false;
+    while !loops.is_empty() {
+        if shutdown.load(Ordering::SeqCst) && shutdown_at.is_none() {
+            shutdown_at = Some(tokio::time::Instant::now());
+            tracing::info!("shutdown signalled; draining in-flight executions (30s budget)");
+        }
+        if !forced && shutdown_at.is_some_and(|at| at.elapsed() >= SHUTDOWN_DRAIN_TIMEOUT) {
+            forced = true;
+            tracing::warn!("graceful drain timed out; interrupting remaining executions");
+            let _ = interrupt_remaining_executions(&shared).await;
+            loops.abort_all();
+        }
+        match tokio::time::timeout(Duration::from_millis(100), loops.join_next()).await {
+            Ok(Some(_)) => continue,
+            Ok(None) => break,
+            Err(_) => continue,
+        }
     }
+
+    let heartbeats = PgWorkerHeartbeatRepository::new(shared.pool.clone());
+    if let Err(error) = heartbeats.stop(&worker_id, Utc::now()).await {
+        tracing::warn!(error = %error, "failed to mark worker heartbeat stopping");
+    }
+    worker_id
+}
+
+/// Sleep for `duration`, returning early once `shutdown` is set.
+async fn sleep_or_shutdown(duration: Duration, shutdown: &AtomicBool) {
+    let deadline = tokio::time::Instant::now() + duration;
+    loop {
+        if shutdown.load(Ordering::SeqCst) {
+            return;
+        }
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return;
+        }
+        tokio::time::sleep((deadline - now).min(Duration::from_millis(100))).await;
+    }
+}
+
+async fn heartbeat_loop(
+    pool: sqlx::PgPool,
+    worker_id: String,
+    started_at: DateTime<Utc>,
+    shutdown: Arc<AtomicBool>,
+) {
+    let heartbeats = PgWorkerHeartbeatRepository::new(pool);
+    if let Err(error) = heartbeats
+        .heartbeat(&worker_id, started_at, Utc::now())
+        .await
+    {
+        tracing::warn!(error = %error, "worker heartbeat failed");
+    }
+    while !shutdown.load(Ordering::SeqCst) {
+        sleep_or_shutdown(HEARTBEAT_INTERVAL, &shutdown).await;
+        if shutdown.load(Ordering::SeqCst) {
+            break;
+        }
+        if let Err(error) = heartbeats
+            .heartbeat(&worker_id, started_at, Utc::now())
+            .await
+        {
+            tracing::warn!(error = %error, "worker heartbeat failed");
+        }
+    }
+}
+
+async fn scheduler_loop(shared: WorkerShared, shutdown: Arc<AtomicBool>) {
+    let schedules = PgScheduleRepository::new(shared.pool.clone(), shared.bus.clone());
+    while !shutdown.load(Ordering::SeqCst) {
+        let now = Utc::now();
+        match schedules.claim_due_scheduled(now, 10).await {
+            Ok(claimed) if !claimed.is_empty() => {
+                tracing::info!(claimed = claimed.len(), "claimed due scheduled jobs");
+            }
+            Ok(_) => {}
+            Err(error) => {
+                tracing::error!(error = %error, "scheduled claiming failed");
+            }
+        }
+        match schedules.claim_due_retries(now, 10).await {
+            Ok(claimed) if !claimed.is_empty() => {
+                tracing::info!(claimed = claimed.len(), "claimed due job retries");
+            }
+            Ok(_) => {}
+            Err(error) => {
+                tracing::error!(error = %error, "retry claiming failed");
+            }
+        }
+        match schedules.sync_terminal_job_runs(now, 100).await {
+            Ok(synced) if synced > 0 => {
+                tracing::info!(synced, "synced terminal job runs");
+            }
+            Ok(_) => {}
+            Err(error) => {
+                tracing::warn!(error = %error, "terminal job-run sweep failed");
+            }
+        }
+        sleep_or_shutdown(SCHEDULER_INTERVAL, &shutdown).await;
+    }
+}
+
+/// Best-effort `pending -> running` marking for a scheduled task
+/// whose execution just started.
+async fn mark_job_run_started(shared: &WorkerShared, task_id: Uuid) {
+    let schedules = PgScheduleRepository::new(shared.pool.clone(), shared.bus.clone());
+    if let Err(error) = schedules.mark_job_run_started(task_id, Utc::now()).await {
+        tracing::warn!(task_id = %task_id, error = %error, "failed to mark job run started");
+    }
+}
+
+/// Best-effort `job_runs` outcome sync for a finished/failed task.
+async fn sync_job_run(shared: &WorkerShared, task_id: Uuid) {
+    let schedules = PgScheduleRepository::new(shared.pool.clone(), shared.bus.clone());
+    if let Err(error) = schedules.sync_job_run_outcome(task_id, Utc::now()).await {
+        tracing::warn!(task_id = %task_id, error = %error, "failed to sync job run outcome");
+    }
+}
+
+/// Interrupt every remaining in-flight execution for graceful
+/// shutdown: set its cancel flag, interrupt its OpenCode session,
+/// then race-safely mark the task `FAILED` (`worker_shutdown`) and
+/// the execution `INTERRUPTED` under row locks (terminal tasks are
+/// never clobbered), and sync any linked scheduled run (so
+/// `worker_shutdown` schedules its retry when attempts remain).
+/// Returns how many executions were forced.
+pub async fn interrupt_remaining_executions(shared: &WorkerShared) -> usize {
+    let tasks = PgTaskRepository::new(shared.pool.clone(), shared.bus.clone());
+    let mut forced = 0usize;
+    for (execution_id, entry) in shared.registry.snapshot().await {
+        entry.cancel.store(true, Ordering::SeqCst);
+        let task_id = entry.task_id;
+        if matches!(
+            task_status(&shared.pool, task_id).await,
+            Some(TaskStatus::Completed | TaskStatus::Cancelled)
+        ) {
+            continue;
+        }
+        let session_id = match entry.opencode_session_id.lock().await.clone() {
+            Some(session_id) => Some(session_id),
+            None => db_opencode_session_id(&shared.pool, execution_id).await,
+        };
+        if let Some(session_id) = session_id
+            && let Err(error) = interrupt_execution(&*shared.gateway, &session_id).await
+        {
+            tracing::warn!(task_id = %task_id, execution_id = %execution_id, error = %error, "failed to interrupt session on shutdown");
+        }
+        match tasks.fail_worker_shutdown(task_id, execution_id).await {
+            Ok(true) => {
+                forced += 1;
+                sync_job_run(shared, task_id).await;
+            }
+            Ok(false) => {
+                tracing::info!(task_id = %task_id, execution_id = %execution_id, "shutdown forcing skipped; task already terminal or not failable");
+            }
+            Err(error) => {
+                tracing::warn!(task_id = %task_id, execution_id = %execution_id, error = %error, "failed to force worker-shutdown failure");
+            }
+        }
+    }
+    forced
 }
 
 async fn worker_loop(worker_index: usize, shared: WorkerShared, shutdown: Arc<AtomicBool>) {
@@ -182,10 +433,12 @@ pub async fn run_claimed_execution(shared: WorkerShared, task: Task, start: Clai
                     json!({"error": {"code":"execution_create_failed","message": error.to_string()}}),
                 )
                 .await;
+            sync_job_run(&shared, task_id).await;
             return;
         }
     };
     let execution_id = execution.id;
+    mark_job_run_started(&shared, task_id).await;
 
     // Registry entry + cancel flag.
     let entry = shared.registry.register(execution_id, task_id).await;
@@ -263,6 +516,7 @@ pub async fn run_claimed_execution(shared: WorkerShared, task: Task, start: Clai
                     Some(json!({"code":"agent_not_found","message":"agent not found"})),
                 )
                 .await;
+            sync_job_run(&shared, task_id).await;
             watcher.abort();
             shared.registry.remove(execution_id).await;
             return;
@@ -284,6 +538,7 @@ pub async fn run_claimed_execution(shared: WorkerShared, task: Task, start: Clai
                     Some(json!({"code":"agent_lookup_failed","message": error.to_string()})),
                 )
                 .await;
+            sync_job_run(&shared, task_id).await;
             watcher.abort();
             shared.registry.remove(execution_id).await;
             return;
@@ -340,6 +595,7 @@ pub async fn run_claimed_execution(shared: WorkerShared, task: Task, start: Clai
         }
     }
 
+    sync_job_run(&shared, task_id).await;
     watcher.abort();
     shared.registry.remove(execution_id).await;
 }

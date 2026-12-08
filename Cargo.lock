@@ -1451,6 +1451,7 @@ dependencies = [
  "sqlx",
  "thiserror",
  "tokio",
+ "tracing",
  "uuid",
 ]
 
@@ -1507,6 +1508,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "chrono",
  "dotenvy",
  "ishtar-agents",
  "ishtar-api",
@@ -1520,6 +1522,7 @@ dependencies = [
  "ishtar-models",
  "ishtar-orchestrator",
  "ishtar-protocol",
+ "ishtar-scheduler",
  "ishtar-tools",
  "serde_json",
  "sqlx",
