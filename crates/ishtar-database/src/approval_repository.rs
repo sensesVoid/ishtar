@@ -606,32 +606,38 @@ impl ApprovalRepository for PgApprovalRepository {
     }
 
     async fn expire(&self, id: Uuid) -> Result<Option<ApprovalDecisionOutcome>, RepoError> {
-        let mut tx = self.pool.begin().await.map_err(db_err)?;
-        let current = load_locked(&mut tx, id).await?;
-        let Some(current) = current else {
-            return Ok(None);
-        };
-        if current.status != ApprovalStatus::Pending {
-            tx.rollback().await.map_err(db_err)?;
-            return Ok(Some(ApprovalDecisionOutcome {
-                approval: current,
-                changed: false,
-            }));
+        self.expire_inner(id, false).await
+    }
+
+    async fn expire_restart(&self, id: Uuid) -> Result<Option<ApprovalDecisionOutcome>, RepoError> {
+        // Restart recovery: force-expire regardless of `expires_at`;
+        // the waiter being recovered does not exist anymore.
+        self.expire_inner(id, true).await
+    }
+
+    async fn list_for_task(
+        &self,
+        task_id: Uuid,
+        status: Option<ApprovalStatus>,
+        limit: i64,
+    ) -> Result<Vec<Approval>, RepoError> {
+        let limit = limit.clamp(1, 500);
+        let mut query = sqlx::QueryBuilder::new(format!(
+            "SELECT {SELECT_COLUMNS} FROM approvals a JOIN tasks t ON t.id = a.task_id WHERE a.task_id = "
+        ));
+        query.push_bind(task_id);
+        if let Some(status) = status {
+            query.push(" AND a.status = ").push_bind(status.as_str());
         }
-        if current.expires_at > Utc::now() {
-            tx.rollback().await.map_err(db_err)?;
-            return Ok(Some(ApprovalDecisionOutcome {
-                approval: current,
-                changed: false,
-            }));
-        }
-        let (updated, event) = expire_locked(&mut tx, current).await?;
-        tx.commit().await.map_err(db_err)?;
-        self.publish(event.0, event.1);
-        Ok(Some(ApprovalDecisionOutcome {
-            approval: updated,
-            changed: true,
-        }))
+        query
+            .push(" ORDER BY a.requested_at ASC, a.id ASC LIMIT ")
+            .push_bind(limit);
+        let rows: Vec<ApprovalRow> = query
+            .build_query_as()
+            .fetch_all(&self.pool)
+            .await
+            .map_err(db_err)?;
+        rows.into_iter().map(ApprovalRow::into_domain).collect()
     }
 
     async fn expire_due(&self, limit: i64) -> Result<Vec<Approval>, RepoError> {
@@ -799,6 +805,42 @@ impl ApprovalRepository for PgApprovalRepository {
 }
 
 impl PgApprovalRepository {
+    /// Shared expire core: `force` skips the `expires_at` due check
+    /// (restart recovery); otherwise only due pendings expire.
+    /// Exactly-once via the `FOR UPDATE` load + status re-check.
+    async fn expire_inner(
+        &self,
+        id: Uuid,
+        force: bool,
+    ) -> Result<Option<ApprovalDecisionOutcome>, RepoError> {
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        let current = load_locked(&mut tx, id).await?;
+        let Some(current) = current else {
+            return Ok(None);
+        };
+        if current.status != ApprovalStatus::Pending {
+            tx.rollback().await.map_err(db_err)?;
+            return Ok(Some(ApprovalDecisionOutcome {
+                approval: current,
+                changed: false,
+            }));
+        }
+        if !force && current.expires_at > Utc::now() {
+            tx.rollback().await.map_err(db_err)?;
+            return Ok(Some(ApprovalDecisionOutcome {
+                approval: current,
+                changed: false,
+            }));
+        }
+        let (updated, event) = expire_locked(&mut tx, current).await?;
+        tx.commit().await.map_err(db_err)?;
+        self.publish(event.0, event.1);
+        Ok(Some(ApprovalDecisionOutcome {
+            approval: updated,
+            changed: true,
+        }))
+    }
+
     async fn get_unexpired(&self, id: Uuid) -> Result<Option<Approval>, RepoError> {
         let row = sqlx::query_as::<_, ApprovalRow>(&format!(
             "SELECT {SELECT_COLUMNS} FROM approvals a JOIN tasks t ON t.id = a.task_id WHERE a.id = $1"

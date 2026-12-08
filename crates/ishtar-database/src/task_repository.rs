@@ -33,6 +33,11 @@ pub const TASK_FAILED: &str = "task.failed";
 
 pub const WORKER_RESTARTED_CODE: &str = "worker_restarted";
 
+/// Error code for tasks failed by api-restart approval recovery
+/// (`WAITING_APPROVAL → FAILED`); matches the MCP tool-result code
+/// for expired approvals. Retryable (`FAILED → READY`).
+pub const APPROVAL_EXPIRED_CODE: &str = "approval_expired";
+
 fn worker_restarted_error() -> Value {
     json!({
         "code": WORKER_RESTARTED_CODE,
@@ -566,6 +571,64 @@ impl PgTaskRepository {
             tx.rollback().await.map_err(db_err)?;
             Ok(false)
         }
+    }
+
+    /// `WAITING_APPROVAL → FAILED` for api-restart approval recovery
+    /// (F1): lenient — applies only while the task is still
+    /// `WAITING_APPROVAL` under the row lock, otherwise a no-op
+    /// (`Ok(false)`); never touches cancelled/terminal/other states.
+    /// Also marks the task's `RUNNING` executions `FAILED` with the
+    /// same error in the same transaction (mirrors
+    /// [`Self::recover_worker_restarted`]) so no execution is stranded.
+    /// The caller supplies `detail.error` (code `approval_expired`).
+    pub async fn fail_waiting_approval(
+        &self,
+        task_id: Uuid,
+        detail: Value,
+    ) -> Result<bool, TaskError> {
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        let current_row = sqlx::query_as::<_, TaskRow>(&format!(
+            "SELECT {SELECT_COLUMNS} FROM tasks WHERE id = $1 FOR UPDATE"
+        ))
+        .bind(task_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        let Some(row) = current_row else {
+            return Err(TaskError::NotFound);
+        };
+        let current = row.into_domain()?;
+        if current.status != TaskStatus::WaitingApproval {
+            tx.rollback().await.map_err(db_err)?;
+            return Ok(false);
+        }
+        let error = detail.get("error").cloned().unwrap_or_else(|| {
+            json!({
+                "code": APPROVAL_EXPIRED_CODE,
+                "message": "waiting approval did not survive restart; task marked failed for retry",
+            })
+        });
+        // Normalize: the transition's error fallback must agree with
+        // the execution error written below.
+        let mut detail = detail;
+        if detail.get("error").is_none()
+            && let Some(object) = detail.as_object_mut()
+        {
+            object.insert("error".to_owned(), error.clone());
+        }
+        let applied = apply_transition(&mut tx, current, TaskStatus::Failed, detail).await?;
+        sqlx::query(
+            "UPDATE executions SET status = 'FAILED', ended_at = now(), \
+             error = $1 WHERE task_id = $2 AND status = 'RUNNING'",
+        )
+        .bind(&error)
+        .bind(task_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        tx.commit().await.map_err(db_err)?;
+        self.publish_all(applied.events);
+        Ok(true)
     }
 
     /// Checked transition (explicit table; no other `UPDATE status`).

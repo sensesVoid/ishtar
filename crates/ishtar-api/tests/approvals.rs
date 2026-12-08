@@ -11,7 +11,9 @@ use std::sync::Arc;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use ishtar_api::routes::approvals::{finalize_expired_approval, sweep_expired_approvals};
+use ishtar_api::routes::approvals::{
+    finalize_expired_approval, recover_waiting_approvals_on_restart, sweep_expired_approvals,
+};
 use ishtar_api::{AppState, router};
 use ishtar_artifacts::{ArtifactService, FsBlobStore};
 use ishtar_core::config::Settings;
@@ -1274,4 +1276,222 @@ async fn mcp_waiter_wakes_expired_after_get_preemption(pool: PgPool) {
     assert!(h.gateway.replies.lock().await.is_empty());
     assert_eq!(sweep_expired_approvals(&state, 50).await, 0);
     assert_eq!(expired_event_count(&pool, approval_id).await, 1);
+}
+
+// ---------- restart recovery (F1) ----------
+
+async fn task_failed_event_count(pool: &PgPool, task_id: Uuid) -> i64 {
+    sqlx::query_scalar(
+        "SELECT count(*) FROM events WHERE aggregate_type = 'task' AND aggregate_id = $1 AND type = 'task.failed'",
+    )
+    .bind(task_id)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+async fn task_row(pool: &PgPool, task_id: Uuid) -> (String, Value, bool) {
+    sqlx::query_as("SELECT status, error, ended_at IS NOT NULL FROM tasks WHERE id = $1")
+        .bind(task_id)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+async fn execution_status(pool: &PgPool, execution_id: Uuid) -> String {
+    sqlx::query_scalar("SELECT status FROM executions WHERE id = $1")
+        .bind(execution_id)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+#[sqlx::test]
+async fn restart_recovery_expires_mcp_pending_and_fails_waiting_task(pool: PgPool) {
+    let h = harness(pool).await;
+    let agent_id = insert_agent(&h.pool).await;
+    let task_id = insert_task(&h.pool, agent_id, "WAITING_APPROVAL").await;
+    let execution_id = insert_execution(&h.pool, task_id).await;
+    let id = create_pending(&h, task_id, agent_id, execution_id).await;
+    assert_eq!(task_status_of(&h.pool, task_id).await, "WAITING_APPROVAL");
+
+    // Simulate API restart recovery: the MCP waiter died with the old
+    // process, so the pending approval must expire and the task fail
+    // cleanly (retryable) instead of staying decidable/listening.
+    assert_eq!(recover_waiting_approvals_on_restart(&h.state, 50).await, 1);
+
+    let approval = h.approvals.get(id).await.unwrap().unwrap();
+    assert_eq!(approval.status.as_str(), "expired");
+    assert_eq!(expired_event_count(&h.pool, id).await, 1);
+    assert_eq!(expired_audit_count(&h.pool, id).await, 1);
+
+    let (status, error, ended) = task_row(&h.pool, task_id).await;
+    assert_eq!(status, "FAILED");
+    assert_eq!(error["code"], "approval_expired");
+    assert!(ended, "ended_at set");
+    assert_eq!(task_failed_event_count(&h.pool, task_id).await, 1);
+    assert_eq!(execution_status(&h.pool, execution_id).await, "FAILED");
+    assert!(h.gateway.replies.lock().await.is_empty());
+
+    // Decisions after recovery are replay-safe: current (expired)
+    // status, no execution, no reply_permission, task untouched.
+    for decision in ["approve_once", "reject"] {
+        let (status, body) = call(
+            h.state.clone(),
+            req(
+                "POST",
+                &format!("/api/v1/approvals/{id}/decision"),
+                Some(&format!(r#"{{"decision":"{decision}"}}"#)),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["status"], "expired");
+    }
+    assert!(h.gateway.replies.lock().await.is_empty());
+    assert_eq!(task_row(&h.pool, task_id).await.0, "FAILED");
+    assert_eq!(task_failed_event_count(&h.pool, task_id).await, 1);
+
+    // Retry from FAILED works.
+    let retried = h.state.tasks().unwrap().retry(task_id, None).await.unwrap();
+    assert_eq!(retried.status.as_str(), "READY");
+
+    // Replay of recovery is a no-op: no duplicate events.
+    assert_eq!(recover_waiting_approvals_on_restart(&h.state, 50).await, 0);
+    assert_eq!(expired_event_count(&h.pool, id).await, 1);
+    assert_eq!(expired_audit_count(&h.pool, id).await, 1);
+    assert_eq!(task_failed_event_count(&h.pool, task_id).await, 1);
+}
+
+#[sqlx::test]
+async fn restart_recovery_concurrent_native_orphans_and_unaffected(pool: PgPool) {
+    let h = harness(pool).await;
+    let agent_id = insert_agent(&h.pool).await;
+
+    // Concurrent duplicate recovery: exactly one winner per task.
+    let task_c = insert_task(&h.pool, agent_id, "WAITING_APPROVAL").await;
+    let exec_c = insert_execution(&h.pool, task_c).await;
+    let id_c = create_pending(&h, task_c, agent_id, exec_c).await;
+    let (a, b) = tokio::join!(
+        recover_waiting_approvals_on_restart(&h.state, 50),
+        recover_waiting_approvals_on_restart(&h.state, 50),
+    );
+    assert_eq!(a + b, 1, "exactly one recovery fails the task: {a} + {b}");
+    assert_eq!(expired_event_count(&h.pool, id_c).await, 1);
+    assert_eq!(task_failed_event_count(&h.pool, task_c).await, 1);
+    assert_eq!(task_row(&h.pool, task_c).await.0, "FAILED");
+
+    // Native pending: expired + failed, but NEVER reply_permission on
+    // the dead waiter.
+    let task_n = insert_task(&h.pool, agent_id, "WAITING_APPROVAL").await;
+    let exec_n = insert_execution(&h.pool, task_n).await;
+    let id_n = create_native(
+        &h,
+        task_n,
+        agent_id,
+        exec_n,
+        Some("per_restart"),
+        Some("ses_restart"),
+    )
+    .await;
+    assert_eq!(recover_waiting_approvals_on_restart(&h.state, 50).await, 1);
+    assert_eq!(
+        h.approvals
+            .get(id_n)
+            .await
+            .unwrap()
+            .unwrap()
+            .status
+            .as_str(),
+        "expired"
+    );
+    assert_eq!(task_row(&h.pool, task_n).await.0, "FAILED");
+    assert_eq!(
+        task_row(&h.pool, task_n).await.1["code"],
+        "approval_expired"
+    );
+    assert!(
+        h.gateway.replies.lock().await.is_empty(),
+        "no dead-waiter reply"
+    );
+
+    // Approved-but-unexecuted orphan: approval stays approved (never
+    // re-executed/replied), task still fails cleanly for retry.
+    let task_o = insert_task(&h.pool, agent_id, "WAITING_APPROVAL").await;
+    let exec_o = insert_execution(&h.pool, task_o).await;
+    let id_o = create_native(
+        &h,
+        task_o,
+        agent_id,
+        exec_o,
+        Some("per_orphan"),
+        Some("ses_orphan"),
+    )
+    .await;
+    let decided = h
+        .approvals
+        .decide(id_o, ApprovalDecision::ApproveOnce, None, "user".to_owned())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(decided.changed);
+    assert_eq!(task_status_of(&h.pool, task_o).await, "WAITING_APPROVAL");
+    assert_eq!(recover_waiting_approvals_on_restart(&h.state, 50).await, 1);
+    assert_eq!(
+        h.approvals
+            .get(id_o)
+            .await
+            .unwrap()
+            .unwrap()
+            .status
+            .as_str(),
+        "approved"
+    );
+    assert_eq!(task_row(&h.pool, task_o).await.0, "FAILED");
+    assert!(h.gateway.replies.lock().await.is_empty());
+
+    // Already-expired orphan (expired pre-restart, never finalized):
+    // no second approval.expired, task fails.
+    let task_e = insert_task(&h.pool, agent_id, "WAITING_APPROVAL").await;
+    let exec_e = insert_execution(&h.pool, task_e).await;
+    let id_e = create_pending(&h, task_e, agent_id, exec_e).await;
+    expire_now(&h.pool, id_e).await;
+    let fetched = h.approvals.get(id_e).await.unwrap().unwrap();
+    assert_eq!(fetched.status.as_str(), "expired");
+    assert_eq!(expired_event_count(&h.pool, id_e).await, 1);
+    assert_eq!(recover_waiting_approvals_on_restart(&h.state, 50).await, 1);
+    assert_eq!(expired_event_count(&h.pool, id_e).await, 1);
+    assert_eq!(expired_audit_count(&h.pool, id_e).await, 1);
+    assert_eq!(task_row(&h.pool, task_e).await.0, "FAILED");
+
+    // Unaffected: non-WAITING tasks and their pending approvals.
+    let task_x = insert_task(&h.pool, agent_id, "CANCELLED").await;
+    let exec_x = insert_execution(&h.pool, task_x).await;
+    let id_x = create_pending(&h, task_x, agent_id, exec_x).await;
+    let task_r = insert_task(&h.pool, agent_id, "RUNNING").await;
+    let exec_r = insert_execution(&h.pool, task_r).await;
+    let id_r = create_pending(&h, task_r, agent_id, exec_r).await;
+    let task_done = insert_task(&h.pool, agent_id, "COMPLETED").await;
+    let exec_done = insert_execution(&h.pool, task_done).await;
+    let id_done = create_pending(&h, task_done, agent_id, exec_done).await;
+
+    assert_eq!(recover_waiting_approvals_on_restart(&h.state, 50).await, 0);
+    for (task, approval, want_task) in [
+        (task_x, id_x, "CANCELLED"),
+        (task_r, id_r, "RUNNING"),
+        (task_done, id_done, "COMPLETED"),
+    ] {
+        assert_eq!(task_status_of(&h.pool, task).await, want_task);
+        let raw: String = sqlx::query_scalar("SELECT status FROM approvals WHERE id = $1")
+            .bind(approval)
+            .fetch_one(&h.pool)
+            .await
+            .unwrap();
+        assert_eq!(raw, "pending", "non-WAITING approval untouched");
+    }
+
+    // Claim-gated: recovery claimed the expiries, so the periodic
+    // sweep afterwards finalizes nothing and still never replies.
+    assert_eq!(sweep_expired_approvals(&h.state, 50).await, 0);
+    assert!(h.gateway.replies.lock().await.is_empty());
 }
