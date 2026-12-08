@@ -286,13 +286,31 @@ pub async fn validate_public_url(raw: &str) -> Result<Url, ToolError> {
     // IP literals resolve to themselves locally; hostnames go
     // through the system resolver. Either way every address is
     // checked — one bad address blocks the host.
-    let addresses: Vec<SocketAddr> = match tokio::net::lookup_host((host.as_str(), port)).await {
-        Ok(iter) => iter.collect(),
-        Err(_) => {
-            return Err(ToolError::coded(
-                "web_fetch_dns_failed",
-                "could not resolve the URL host",
-            ));
+    //
+    // The URL parser has already canonicalised the host, so a
+    // successful `IpAddr` parse here is exactly the `Host::Ipv4` /
+    // `Host::Ipv6` case: construct the `SocketAddr` directly
+    // instead of asking the resolver to DNS-resolve a literal
+    // (which fails for IPv6 literals on some platforms and
+    // misclassifies e.g. `[::1]` as a DNS failure rather than
+    // an SSRF block). Only `Host::Domain` goes through DNS.
+    // `host_str` is a slice of the serialised URL, so IPv6
+    // literals keep their brackets (`[::1]`); strip them first.
+    let literal = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host.as_str());
+    let addresses: Vec<SocketAddr> = if let Ok(ip) = literal.parse::<IpAddr>() {
+        vec![SocketAddr::new(ip, port)]
+    } else {
+        match tokio::net::lookup_host((host.as_str(), port)).await {
+            Ok(iter) => iter.collect(),
+            Err(_) => {
+                return Err(ToolError::coded(
+                    "web_fetch_dns_failed",
+                    "could not resolve the URL host",
+                ));
+            }
         }
     };
     if addresses.is_empty() {

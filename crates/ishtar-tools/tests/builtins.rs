@@ -587,7 +587,20 @@ async fn web_fetch_happy_redirect_and_ssrf_denials() {
     h.fetcher.redirect_to(&format!("{base}/jump"), "/hello");
     h.fetcher
         .redirect_to(&format!("{base}/evil"), "http://127.0.0.1/admin");
+    h.fetcher
+        .redirect_to(&format!("{base}/evil6"), "http://[::1]/admin");
     h.fetcher.redirect_to(&format!("{base}/loop"), "/loop");
+    // Public IPv6 literal: classification is local (no DNS), and the
+    // fake fetcher answers without any network.
+    h.fetcher.respond(
+        "http://[2606:4700:4700::1111]/hello",
+        FetchResponse {
+            status: 200,
+            headers: vec![("content-type".to_owned(), "text/plain".to_owned())],
+            body: b"hello ipv6".to_vec(),
+            truncated: false,
+        },
+    );
 
     let registry = h.registry();
     let out = registry
@@ -619,14 +632,49 @@ async fn web_fetch_happy_redirect_and_ssrf_denials() {
     assert_eq!(calls.len(), before + 1);
     assert!(!calls.iter().any(|u| u.contains("127.0.0.1")));
 
+    // Redirect into an IPv6 loopback literal is re-checked (and
+    // classified locally, not via DNS) and blocked; the loopback
+    // URL itself must never reach the fetcher.
+    let before = h.fetcher.calls.lock().unwrap().len();
+    let error = registry
+        .execute(
+            "web.fetch",
+            h.ctx(),
+            json!({"url": format!("{base}/evil6")}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), "ssrf_blocked");
+    let calls = h.fetcher.calls.lock().unwrap().clone();
+    assert_eq!(calls.len(), before + 1);
+    assert!(!calls.iter().any(|u| u.contains("[::1]")));
+
+    // Public IPv6 literal fetches normally.
+    let out = registry
+        .execute(
+            "web.fetch",
+            h.ctx(),
+            json!({"url": "http://[2606:4700:4700::1111]/hello"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(out.value["body"], "hello ipv6");
+
+    let before = h.fetcher.calls.lock().unwrap().len();
     for (url, code) in [
         ("http://127.0.0.1/secret", "ssrf_blocked"),
         ("http://169.254.169.254/latest/meta-data", "ssrf_blocked"),
         ("http://[::1]/secret", "ssrf_blocked"),
+        ("http://[::ffff:127.0.0.1]/secret", "ssrf_blocked"),
+        ("http://[fe80::1]/secret", "ssrf_blocked"),
+        ("http://[fd00::1]/secret", "ssrf_blocked"),
+        ("http://[fc00::1]/secret", "ssrf_blocked"),
         ("http://localhost/secret", "ssrf_blocked"),
+        ("http://app.localhost/secret", "ssrf_blocked"),
         ("file:///etc/passwd", "invalid_args"),
         ("ftp://example.com/x", "invalid_args"),
         ("https://user:pass@93.184.216.34/x", "invalid_args"),
+        ("http://nonexistent.invalid/secret", "web_fetch_dns_failed"),
     ] {
         let error = registry
             .execute("web.fetch", h.ctx(), json!({"url": url}))
@@ -634,6 +682,8 @@ async fn web_fetch_happy_redirect_and_ssrf_denials() {
             .unwrap_err();
         assert_eq!(error.code(), code, "url={url}");
     }
+    // None of the denied URLs above may reach the fetcher.
+    assert_eq!(h.fetcher.calls.lock().unwrap().len(), before);
 
     // Redirect loop is bounded.
     let error = registry
