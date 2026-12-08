@@ -421,6 +421,38 @@ async fn unknown_tool_key_rejected_without_partial_assignment(pool: PgPool) {
 }
 
 #[sqlx::test]
+async fn disabled_tool_key_rejected_without_partial_assignment(pool: PgPool) {
+    MIGRATOR.run(&pool).await.unwrap();
+    seed_tools(&pool).await;
+    let app = router(state(pool, true));
+    let agent_id = create_agent(&app).await;
+
+    // `shell.exec` is seeded instance-disabled: assignment must 422
+    // like an unknown key, before any mutation.
+    let (status, value) = send(
+        &app,
+        "PUT",
+        &format!("/api/v1/agents/{agent_id}/tools"),
+        Some(r#"{"tool_keys":["web.search","shell.exec"]}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "body: {value}");
+    assert_eq!(value["error"]["code"], json!("disabled_tools"));
+    assert_eq!(value["error"]["details"]["disabled"], json!(["shell.exec"]));
+
+    // No partial apply: the valid key was not assigned either.
+    let (status, value) = send(
+        &app,
+        "GET",
+        &format!("/api/v1/agents/{agent_id}/tools"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(tool_keys(&value), Vec::<String>::new());
+}
+
+#[sqlx::test]
 async fn unknown_agent_tools_routes_404(pool: PgPool) {
     MIGRATOR.run(&pool).await.unwrap();
     seed_tools(&pool).await;

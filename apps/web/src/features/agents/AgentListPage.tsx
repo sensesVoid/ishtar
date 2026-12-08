@@ -76,12 +76,28 @@ export function AgentListPage() {
   const create = useMutation({
     mutationFn: async (values: AgentFormValues) => {
       const created = await createAgent(toCreateAgentInput(values));
-      await replaceAgentTools(created.id, values.toolKeys);
-      return created;
+      // The agent now exists server-side. A tools-sync failure must
+      // not strand the form (a retry would create a duplicate):
+      // surface the created entity and let the detail page fix its
+      // assignments, where they are editable.
+      let toolsError: string | null = null;
+      try {
+        await replaceAgentTools(created.id, values.toolKeys);
+      } catch (error) {
+        toolsError = errorMessage(error, "tool assignments failed");
+      }
+      return { created, toolsError };
     },
-    onSuccess: (created) => {
+    onSuccess: ({ created, toolsError }) => {
+      queryClient.setQueryData(["agent", created.id], created);
       void queryClient.invalidateQueries({ queryKey: ["agent-list"] });
-      toast.success(`Created “${created.name}”`);
+      if (toolsError) {
+        toast.error(
+          `Agent “${created.name}” was created, but tool assignments failed (${toolsError}). Open the agent to fix its tools.`,
+        );
+      } else {
+        toast.success(`Created “${created.name}”`);
+      }
       navigate(`/agents/${created.id}`);
     },
     onError: (error: unknown) => {

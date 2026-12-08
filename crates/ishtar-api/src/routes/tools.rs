@@ -10,8 +10,9 @@
 //! - `GET /api/v1/agents/{id}/tools` — one agent's assignments.
 //! - `PUT /api/v1/agents/{id}/tools` `{tool_keys}` — full-replace
 //!   sync: omitted keys are unassigned, new keys assigned enabled.
-//!   Unknown keys fail `422 unknown_tools` before any mutation, so a
-//!   bad replace never partially applies. Assignment alone still
+//!   Unknown keys fail `422 unknown_tools` and instance-disabled keys
+//!   `422 disabled_tools`, both before any mutation, so a bad replace
+//!   never partially applies. Assignment alone still
 //!   grants nothing by itself at call time beyond the AGT-03/AGT-05
 //!   gates (registration + assignment + policy all must allow).
 
@@ -104,6 +105,23 @@ pub async fn replace_agent_tools(
             "unknown_tools",
             "unknown tool keys are not registered",
             json!({ "unknown": unknown }),
+        ));
+    }
+    // Instance-disabled projection rows (e.g. `shell.exec` in shipped
+    // v1) can never run; assigning one would put a dead tool into the
+    // authoritative assignment record other surfaces trust. Reject
+    // like unknown keys, before any mutation.
+    let disabled: Vec<&str> = wanted
+        .iter()
+        .map(String::as_str)
+        .filter(|key| !by_key[key].enabled)
+        .collect();
+    if !disabled.is_empty() {
+        return Err(ApiError::coded(
+            422,
+            "disabled_tools",
+            "tool keys are disabled instance-wide and cannot be assigned",
+            json!({ "disabled": disabled }),
         ));
     }
 

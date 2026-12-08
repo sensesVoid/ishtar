@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { screen, waitFor, within } from "@testing-library/react";
+import { act, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { delay, http, HttpResponse } from "msw";
 import { Route, Routes, useLocation } from "react-router-dom";
@@ -10,6 +10,7 @@ import { AgentListPage } from "@/features/agents/AgentListPage";
 import { SkillPicker } from "@/features/agents/SkillPicker";
 import { ToolPicker } from "@/features/agents/ToolPicker";
 import type { SkillSummary } from "@/features/memory/types";
+import { emitTestEvent, MockEventSource } from "@/test/mock-event-source";
 import { renderWithProviders } from "@/test/render";
 import { server } from "@/test/server";
 
@@ -178,12 +179,16 @@ interface AgentHarness {
   cancels: unknown[];
   retries: unknown[];
   bumpServerAgent: (overrides: Record<string, unknown>) => void;
+  setToolPutFailure: (failed: boolean) => void;
+  setApprovalOmitted: (omitted: boolean) => void;
 }
 
 function installHandlers(
   opts: {
     agents?: ReturnType<typeof makeAgent>[];
     initialTools?: Record<string, string[]>;
+    failToolPuts?: boolean;
+    approvalOmitted?: boolean;
   } = {},
 ): AgentHarness {
   const state = {
@@ -200,6 +205,8 @@ function installHandlers(
     toolPuts: [] as Array<{ agentId: string; toolKeys: string[] }>,
     tasks: [] as Array<Record<string, unknown>>,
     task: makeTask(),
+    failToolPuts: opts.failToolPuts ?? false,
+    approvalOmitted: opts.approvalOmitted ?? false,
     approval: makeApproval(),
     approvalStatus: "pending" as string,
     decisions: [] as unknown[],
@@ -312,6 +319,12 @@ function installHandlers(
       const body = (await request.json()) as { tool_keys?: string[] };
       const toolKeys = body.tool_keys ?? [];
       state.toolPuts.push({ agentId: params.id as string, toolKeys });
+      if (state.failToolPuts) {
+        return HttpResponse.json(
+          { error: { code: "boom", message: "tools exploded" } },
+          { status: 500 },
+        );
+      }
       state.toolMap.set(params.id as string, toolKeys);
       return HttpResponse.json(assignments(params.id as string));
     }),
@@ -403,6 +416,9 @@ function installHandlers(
       }),
     ),
     http.get("/api/v1/approvals", ({ request }) => {
+      if (state.approvalOmitted) {
+        return HttpResponse.json({ items: [], next_cursor: null });
+      }
       const url = new URL(request.url);
       const status = url.searchParams.get("status");
       const approval = { ...state.approval, status: state.approvalStatus };
@@ -454,6 +470,12 @@ function installHandlers(
       state.agents = state.agents.map((a) =>
         a.id === AGENT_ID ? { ...a, ...overrides } : a,
       );
+    },
+    setToolPutFailure: (failed) => {
+      state.failToolPuts = failed;
+    },
+    setApprovalOmitted: (omitted) => {
+      state.approvalOmitted = omitted;
     },
   };
 }
@@ -696,6 +718,32 @@ describe("Agent create form", () => {
     expect(await screen.findByText(`Path: /agents/${NEW_AGENT_ID}`)).toBeVisible();
   });
 
+  it("surfaces the created agent when tool assignment fails (no duplicate on retry)", async () => {
+    const user = userEvent.setup();
+    const h = installHandlers({ failToolPuts: true });
+    renderWithProviders(
+      <Routes>
+        <Route path="/agents" element={<AgentListPage />} />
+        <Route path="/agents/:agentId" element={<AgentDetailPage />} />
+      </Routes>,
+      { route: "/agents" },
+    );
+
+    await user.type(await screen.findByLabelText(/^name$/i), "Partial Analyst");
+    await user.type(screen.getByLabelText(/instructions/i), "Analyse things.");
+    await user.click(await screen.findByLabelText(/web\.search/));
+    await user.click(screen.getByRole("button", { name: /create agent/i }));
+
+    // The agent exists server-side: the detail page is reachable
+    // (assignments fixable there) and no second create is possible
+    // from a retained form.
+    expect(
+      await screen.findByRole("heading", { name: /partial analyst/i }),
+    ).toBeVisible();
+    expect(h.creates).toHaveLength(1);
+    expect(h.toolPuts).toEqual([{ agentId: NEW_AGENT_ID, toolKeys: ["web.search"] }]);
+  });
+
   it("shows model capabilities and context limit for the picked model", async () => {
     const user = userEvent.setup();
     installHandlers();
@@ -796,6 +844,34 @@ describe("AgentDetailPage", () => {
     expect(await screen.findByDisplayValue("Server Renamed")).toBeVisible();
   });
 
+  it("adopts the saved agent when tool assignment fails so retry uses the fresh version", async () => {
+    const user = userEvent.setup();
+    const h = installHandlers({ failToolPuts: true });
+    renderWithProviders(<AgentDetailPage agentId={AGENT_ID} />);
+
+    const nameInput = await screen.findByDisplayValue("Research Analyst");
+    await user.clear(nameInput);
+    await user.type(nameInput, "Saved Once");
+    await user.click(screen.getByRole("button", { name: /save changes/i }));
+
+    // Config saved + version bumped server-side despite the tools
+    // failure: the form adopts v3 instead of staying on the stale base.
+    expect(await screen.findByDisplayValue("Saved Once")).toBeVisible();
+    await waitFor(() => expect(h.updates).toHaveLength(1));
+    expect(h.updates[0].expected_version).toBe(2);
+
+    h.setToolPutFailure(false);
+    const nameInput2 = await screen.findByDisplayValue("Saved Once");
+    await user.clear(nameInput2);
+    await user.type(nameInput2, "Saved Twice");
+    await user.click(screen.getByRole("button", { name: /save changes/i }));
+
+    expect(await screen.findByDisplayValue("Saved Twice")).toBeVisible();
+    await waitFor(() => expect(h.updates).toHaveLength(2));
+    expect(h.updates[1].expected_version).toBe(3);
+    expect(screen.queryByText(/version conflict/i)).toBeNull();
+  });
+
   it("renders permissions as a read-only summary without free-form JSON input", async () => {
     installHandlers();
     renderWithProviders(<AgentDetailPage agentId={AGENT_ID} />);
@@ -855,6 +931,49 @@ describe("AgentTestRun", () => {
 
     // Artifact linked from the run.
     expect(await screen.findByTestId("test-run-artifact")).toHaveTextContent("report.txt");
+  });
+
+  it("streams a newly pending approval over SSE while the stream is open (polling disabled)", async () => {
+    const user = userEvent.setup();
+    const h = installHandlers({ approvalOmitted: true });
+    renderWithProviders(<AgentDetailPage agentId={AGENT_ID} />);
+
+    await user.type(await screen.findByLabelText(/test run objective/i), "Do a thing");
+    await user.click(screen.getByRole("button", { name: /start test run/i }));
+    expect(await screen.findByTestId("test-run-status")).toHaveTextContent("WAITING_APPROVAL");
+    expect(screen.queryByTestId("approval-card")).toBeNull();
+
+    // Open the stream: polling turns off (pollInterval=false), so only
+    // live invalidation can surface the next state change.
+    await act(async () => {
+      MockEventSource.instances.at(-1)?.open();
+    });
+
+    // The approval appears server-side mid-run; the SSE event must
+    // invalidate the queries and render the card inline.
+    h.setApprovalOmitted(false);
+    await act(async () => {
+      emitTestEvent({
+        id: "0192f0c0-0000-7000-8000-000000000090",
+        seq: 90,
+        type: "approval.requested",
+        occurred_at: "2026-12-08T10:01:00Z",
+        aggregate: { type: "task", id: TASK_ID },
+        data: {
+          task_id: TASK_ID,
+          execution_id: EXECUTION_ID,
+          approval_id: APPROVAL_ID,
+          action: "filesystem.write",
+          target: "notes/report.txt",
+          risk: "high",
+          payload_hash: "hash-abc-123",
+          expires_at: "2026-12-08T10:15:00Z",
+        },
+      });
+    });
+
+    const card = await screen.findByTestId("approval-card");
+    expect(within(card).getByText(/filesystem\.write/)).toBeVisible();
   });
 
   it("rejects an inline approval with a reason (approve_once is the only approval)", async () => {

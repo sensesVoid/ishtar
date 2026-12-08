@@ -19,6 +19,7 @@ import {
   listToolCalls,
   pollInterval,
   retryTask,
+  useExecutionLiveInvalidation,
 } from "@/features/executions/api";
 import {
   canCancel,
@@ -39,10 +40,12 @@ export interface AgentTestRunProps {
 /**
  * Agent test-run panel (AGT-07): objective + success criteria create
  * a real task (`POST /tasks`, 202). The run view shows the server
- * task status (never optimistic), streams the shared `Timeline`,
- * renders pending approvals inline via `ApprovalCard` (approve-once
- * / reject only), and links produced artifacts. Cancel/retry post
- * `{}` and re-read the server state.
+ * task status (never optimistic), streams the shared `Timeline`
+ * (live SSE invalidation while connected, 5s polling fallback
+ * otherwise — the AGT-06 contract), renders pending approvals
+ * inline via `ApprovalCard` (approve-once / reject only), and links
+ * produced artifacts. Cancel/retry post `{}` and re-read the server
+ * state.
  */
 export function AgentTestRun({ agentId, agentName, onTaskCreated }: AgentTestRunProps) {
   const { status: streamStatus } = useEventStreamContext();
@@ -98,6 +101,21 @@ export function AgentTestRun({ agentId, agentName, onTaskCreated }: AgentTestRun
     () => toolCallResults.flatMap((result) => result.data?.items ?? []),
     [toolCallResults],
   );
+
+  // Live streaming (AGT-06 contract, as in TaskDetail): `pollInterval`
+  // is `false` while the SSE stream is open, so relevant live events
+  // must invalidate these queries — otherwise the status, timeline,
+  // tool calls, inline approvals, and artifacts would go stale in
+  // the default connected app.
+  const executionIds = useMemo(
+    () => new Set(executionItems.map((execution) => execution.id)),
+    [executionItems],
+  );
+  const approvalIds = useMemo(
+    () => new Set((approvals.data?.items ?? []).map((approval) => approval.id)),
+    [approvals.data],
+  );
+  useExecutionLiveInvalidation(taskId ?? undefined, { executionIds, approvalIds });
 
   const invalidateRun = () => {
     for (const key of EXECUTION_QUERY_KEYS) {

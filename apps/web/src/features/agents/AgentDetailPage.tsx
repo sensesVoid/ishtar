@@ -92,16 +92,31 @@ export function AgentDetailPage({ agentId: agentIdProp }: AgentDetailPageProps =
         agentId as string,
         toUpdateAgentInput(values, base.version, base.permissions),
       );
-      await replaceAgentTools(agentId as string, values.toolKeys);
-      return updated;
+      // The config is saved and the version bumped server-side. If
+      // the tools sync then fails, the returned entity is still
+      // adopted below (fresh expected_version for any retry — never
+      // a spurious self-409) and only the assignments need fixing.
+      let toolsError: string | null = null;
+      try {
+        await replaceAgentTools(agentId as string, values.toolKeys);
+      } catch (error) {
+        toolsError = errorMessage(error, "tool assignments failed");
+      }
+      return { updated, toolsError };
     },
-    onSuccess: (updated) => {
+    onSuccess: ({ updated, toolsError }) => {
       queryClient.setQueryData(["agent", agentId ?? ""], updated);
       void queryClient.invalidateQueries({ queryKey: ["agent-tools", agentId ?? ""] });
       void queryClient.invalidateQueries({ queryKey: ["agent-versions", agentId ?? ""] });
       void queryClient.invalidateQueries({ queryKey: ["agent-list"] });
       setConflict(null);
-      toast.success(`Saved “${updated.name}”`);
+      if (toolsError) {
+        toast.error(
+          `Agent saved as v${updated.version}, but tool assignments failed (${toolsError}). Re-open Tools and save to retry.`,
+        );
+      } else {
+        toast.success(`Saved “${updated.name}”`);
+      }
     },
     onError: (error: unknown) => {
       if (error instanceof ApiError && error.status === 409) {
