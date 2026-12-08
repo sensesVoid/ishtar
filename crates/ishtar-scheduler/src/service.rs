@@ -1,7 +1,9 @@
 //! Minimal AUT-01 persistence for scheduled jobs (migration
 //! `0012_scheduler`): create/update/disable/enable with `next_run_at`
 //! maintained from the timezone-aware cron engine, plus the two fire
-//! helpers the AUT-02 worker will drive.
+//! helpers the AUT-02 worker will drive. AUT-02 adds worker claiming
+//! (`claim_due_scheduled`), failed-run retry claiming, and `job_runs`
+//! outcome tracking on the same repository.
 //!
 //! Contracts (no HTTP API in AUT-01):
 //!
@@ -29,7 +31,7 @@
 //!   execution belong to AUT-02/AUT-06; here the fields are validated and
 //!   persisted (defaults `skip` and `{"max_attempts":3,"backoff_secs":60}`).
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, SecondsFormat, Utc};
 use ishtar_core::permission::scrub_execution_token;
 use ishtar_events::EventBus;
 use ishtar_protocol::{AggregateRef, EventEnvelope};
@@ -252,6 +254,116 @@ fn is_expired(ends_at: Option<DateTime<Utc>>, now: DateTime<Utc>) -> bool {
     ends_at.is_some_and(|end| end <= now)
 }
 
+/// Parsed `retry_policy` (`{"max_attempts":n,"backoff_secs":n}`).
+/// Missing or invalid fields fall back per-field to the defaults
+/// (3 attempts, 60 s); only positive values are accepted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RetryPolicy {
+    pub max_attempts: i32,
+    pub backoff_secs: i64,
+}
+
+impl Default for RetryPolicy {
+    fn default() -> Self {
+        Self {
+            max_attempts: 3,
+            backoff_secs: 60,
+        }
+    }
+}
+
+impl RetryPolicy {
+    pub fn parse(value: &Value) -> Self {
+        let positive = |key: &str| -> Option<i64> {
+            let raw = value.get(key)?;
+            let n = raw
+                .as_i64()
+                .or_else(|| raw.as_u64().and_then(|n| i64::try_from(n).ok()))?;
+            (n >= 1).then_some(n)
+        };
+        let fallback = Self::default();
+        Self {
+            max_attempts: positive("max_attempts")
+                .map(|n| i32::try_from(n).unwrap_or(i32::MAX))
+                .unwrap_or(fallback.max_attempts),
+            backoff_secs: positive("backoff_secs").unwrap_or(fallback.backoff_secs),
+        }
+    }
+
+    /// Delay before the next attempt after attempt `failed_attempt`
+    /// failed: `backoff_secs * 2^(failed_attempt-1)`, capped at 1 hour.
+    pub fn delay_secs_for_attempt(&self, failed_attempt: i32) -> i64 {
+        let exponent = failed_attempt.saturating_sub(1).clamp(0, 62) as u32;
+        let factor = 1i64.checked_shl(exponent).unwrap_or(i64::MAX);
+        self.backoff_secs.saturating_mul(factor).clamp(0, 3600)
+    }
+}
+
+/// Error codes that may be retried automatically. Confirmed against
+/// the codes actually emitted today (`provider_unavailable` /
+/// `gateway_timeout` from the gateway port, `worker_shutdown` /
+/// `worker_restarted` from the worker, plus the database aliases);
+/// everything else — deterministic validation/permission/approval/
+/// budget failures and unknown codes — is never retried.
+pub fn is_transient_error_code(code: &str) -> bool {
+    matches!(
+        code,
+        "provider_unavailable"
+            | "gateway_timeout"
+            | "gateway_unavailable"
+            | "timeout"
+            | "worker_shutdown"
+            | "worker_restarted"
+            | "database_connection_loss"
+            | "database_connection"
+            | "database"
+    )
+}
+
+/// Extract the stable `code` from a structured error object, if any.
+pub fn error_code(error: &Value) -> Option<&str> {
+    error.get("code").and_then(Value::as_str)
+}
+
+/// Stable idempotency key for the (single) task created by a scheduled
+/// occurrence, e.g. `schedule:<job_id>:2024-01-01T02:30:00Z` with the
+/// occurrence rendered as RFC 3339 UTC. Retries of the same occurrence
+/// reuse this key (and the same task); they are tracked as new
+/// `job_runs` attempts instead.
+pub fn scheduled_task_idempotency_key(job_id: Uuid, scheduled_for: DateTime<Utc>) -> String {
+    format!(
+        "schedule:{job_id}:{}",
+        scheduled_for
+            .with_timezone(&Utc)
+            .to_rfc3339_opts(SecondsFormat::AutoSi, true)
+    )
+}
+
+/// One claimed scheduled occurrence: the `job_runs` row and task that
+/// the claim created (or found already created on a replay).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClaimedScheduledJob {
+    pub job_run_id: Uuid,
+    pub job_id: Uuid,
+    pub task_id: Uuid,
+    pub scheduled_for: DateTime<Utc>,
+    pub attempt: i32,
+    pub created_task: bool,
+}
+
+/// One claimed retry: a newly created (or already existing on replay)
+/// `job_runs` attempt `attempt` for a previously failed occurrence,
+/// with its task transitioned `FAILED|EXPIRED -> READY`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClaimedJobRetry {
+    pub job_run_id: Uuid,
+    pub previous_job_run_id: Uuid,
+    pub job_id: Uuid,
+    pub task_id: Uuid,
+    pub scheduled_for: DateTime<Utc>,
+    pub attempt: i32,
+}
+
 /// Validated, scrubbed field set shared by create/update.
 struct JobFields {
     project_id: Option<Uuid>,
@@ -300,6 +412,7 @@ struct AppendedEvent {
 /// Postgres-backed scheduler persistence: `scheduled_jobs` mutations with
 /// their `schedule.*` events in one transaction each, published to the
 /// bus only after commit.
+#[derive(Clone)]
 pub struct PgScheduleRepository {
     pool: PgPool,
     bus: EventBus,
@@ -580,11 +693,562 @@ impl PgScheduleRepository {
         Ok(job)
     }
 
+    /// Claim due scheduled occurrences (`enabled` and
+    /// `next_run_at <= now`, ordered by `next_run_at`, at most 10).
+    ///
+    /// Due job rows are locked with `FOR UPDATE SKIP LOCKED` in one
+    /// transaction, so concurrent workers claim disjoint occurrences.
+    /// Per occurrence (under its own savepoint, so one bad job cannot
+    /// poison the batch): the `job_runs` row, the `CREATED` task
+    /// (idempotency key `schedule:<job_id>:<scheduled_for>`), the
+    /// `schedule.triggered` event, and the
+    /// `next_run_at`/`last_run_at`/`updated_at` advancement commit or
+    /// roll back together. Events are published only after the batch
+    /// commits. A replay of an already-created occurrence creates
+    /// nothing and preserves the existing `next_run_at`. Occurrences
+    /// outside `[starts_at, ends_at)` never fire; an invalid
+    /// cron/timezone is logged and skipped without affecting other
+    /// due jobs.
+    pub async fn claim_due_scheduled(
+        &self,
+        now: DateTime<Utc>,
+        limit: i64,
+    ) -> ScheduleResult<Vec<ClaimedScheduledJob>> {
+        let limit = limit.clamp(1, 10);
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        let jobs: Vec<ScheduledJob> = sqlx::query_as(&format!(
+            "SELECT {SELECT_COLUMNS} FROM scheduled_jobs \
+             WHERE enabled AND next_run_at IS NOT NULL AND next_run_at <= $1 \
+             ORDER BY next_run_at ASC, id ASC FOR UPDATE SKIP LOCKED LIMIT $2"
+        ))
+        .bind(now)
+        .bind(limit)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        let mut claimed = Vec::new();
+        let mut appended_all = Vec::new();
+        for (index, job) in jobs.iter().enumerate() {
+            let sp = format!("aut02_claim_{index}");
+            savepoint(&mut tx, &sp).await?;
+            match self.claim_one_scheduled_in_tx(&mut tx, job, now).await {
+                Ok((claim, appended)) => {
+                    release_savepoint(&mut tx, &sp).await?;
+                    if let Some(claim) = claim {
+                        claimed.push(claim);
+                    }
+                    appended_all.extend(appended);
+                }
+                Err(error) => {
+                    rollback_to_savepoint(&mut tx, &sp).await?;
+                    release_savepoint(&mut tx, &sp).await?;
+                    tracing::warn!(job_id = %job.id, error = %error, "scheduled claim failed; rolling back occurrence");
+                }
+            }
+        }
+        tx.commit().await.map_err(db_err)?;
+        self.publish(appended_all);
+        Ok(claimed)
+    }
+
+    async fn claim_one_scheduled_in_tx(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        job: &ScheduledJob,
+        now: DateTime<Utc>,
+    ) -> ScheduleResult<(Option<ClaimedScheduledJob>, Vec<AppendedEvent>)> {
+        let Some(scheduled_for) = job.next_run_at else {
+            return Ok((None, Vec::new()));
+        };
+        let schedule = match CronSchedule::parse(&job.cron, &job.timezone) {
+            Ok(schedule) => schedule,
+            Err(error) => {
+                tracing::warn!(job_id = %job.id, error = %error, "invalid schedule on due job; skipping occurrence");
+                return Ok((None, Vec::new()));
+            }
+        };
+
+        let in_window = job.starts_at.is_none_or(|start| scheduled_for >= start)
+            && job.ends_at.is_none_or(|end| scheduled_for < end);
+        if !in_window {
+            let appended = advance_without_firing(tx, job, &schedule, scheduled_for, now).await?;
+            return Ok((None, appended));
+        }
+
+        let key = scheduled_task_idempotency_key(job.id, scheduled_for);
+        let existing_task: Option<Uuid> =
+            sqlx::query_scalar("SELECT id FROM tasks WHERE idempotency_key = $1")
+                .bind(&key)
+                .fetch_optional(&mut **tx)
+                .await
+                .map_err(db_err)?;
+        let existing_run: Option<(Uuid, Option<Uuid>)> = sqlx::query_as(
+            "SELECT id, task_id FROM job_runs \
+             WHERE job_id = $1 AND scheduled_for = $2 AND attempt = 1",
+        )
+        .bind(job.id)
+        .bind(scheduled_for)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(db_err)?;
+
+        if existing_task.is_some() || existing_run.is_some() {
+            // Post-commit replay (or a partially repaired state):
+            // create only the missing side, never duplicate rows or
+            // events, and preserve the existing `next_run_at`.
+            let (run_id, task_id, created_task, appended) = match (existing_task, existing_run) {
+                (Some(task_id), Some((run_id, _))) => (run_id, task_id, false, Vec::new()),
+                (Some(task_id), None) => {
+                    let run_id = Uuid::now_v7();
+                    insert_job_run(tx, run_id, job.id, scheduled_for, 1, task_id).await?;
+                    (run_id, task_id, false, Vec::new())
+                }
+                (None, Some((run_id, _))) => {
+                    let task_id = Uuid::now_v7();
+                    insert_scheduled_task(tx, job, task_id, &key).await?;
+                    sqlx::query("UPDATE job_runs SET task_id = $2 WHERE id = $1")
+                        .bind(run_id)
+                        .bind(task_id)
+                        .execute(&mut **tx)
+                        .await
+                        .map_err(db_err)?;
+                    let appended = vec![
+                        append_raw_event(
+                            tx,
+                            "task.created",
+                            "task",
+                            task_id,
+                            task_created_payload(job, task_id),
+                        )
+                        .await?,
+                    ];
+                    (run_id, task_id, true, appended)
+                }
+                (None, None) => unreachable!("replay branch requires an existing side"),
+            };
+            return Ok((
+                Some(ClaimedScheduledJob {
+                    job_run_id: run_id,
+                    job_id: job.id,
+                    task_id,
+                    scheduled_for,
+                    attempt: 1,
+                    created_task,
+                }),
+                appended,
+            ));
+        }
+
+        let task_id = Uuid::now_v7();
+        let run_id = Uuid::now_v7();
+        insert_scheduled_task(tx, job, task_id, &key).await?;
+        insert_job_run(tx, run_id, job.id, scheduled_for, 1, task_id).await?;
+
+        let expired = is_expired(job.ends_at, now);
+        let completed_transition = expired && job.enabled;
+        let enabled_after = job.enabled && !expired;
+        let next_run_at = if enabled_after {
+            window_next_run(&schedule, job.starts_at, job.ends_at, scheduled_for)
+        } else {
+            None
+        };
+        sqlx::query(
+            "UPDATE scheduled_jobs SET enabled = $2, next_run_at = $3, \
+             last_run_at = $4, updated_at = $5 WHERE id = $1",
+        )
+        .bind(job.id)
+        .bind(enabled_after)
+        .bind(next_run_at)
+        .bind(scheduled_for)
+        .bind(now)
+        .execute(&mut **tx)
+        .await
+        .map_err(db_err)?;
+        let updated_job = fetch(tx, job.id).await?;
+
+        let mut appended = vec![
+            append_raw_event(
+                tx,
+                "task.created",
+                "task",
+                task_id,
+                task_created_payload(job, task_id),
+            )
+            .await?,
+            {
+                let mut payload = event_payload(&updated_job);
+                if let Some(object) = payload.as_object_mut() {
+                    object.insert("scheduled_for".to_owned(), json!(scheduled_for));
+                    object.insert("task_id".to_owned(), json!(task_id));
+                    object.insert("job_run_id".to_owned(), json!(run_id));
+                    object.insert("attempt".to_owned(), json!(1));
+                }
+                append_raw_event(tx, "schedule.triggered", "schedule", job.id, payload).await?
+            },
+        ];
+        if completed_transition {
+            appended.push(append_event(tx, "schedule.completed", &updated_job).await?);
+        }
+        Ok((
+            Some(ClaimedScheduledJob {
+                job_run_id: run_id,
+                job_id: job.id,
+                task_id,
+                scheduled_for,
+                attempt: 1,
+                created_task: true,
+            }),
+            appended,
+        ))
+    }
+
+    /// Claim due failed runs for retry (`status = 'failed'` and
+    /// `next_attempt_at <= now`, oldest first). Due rows are locked
+    /// with `FOR UPDATE SKIP LOCKED` in one transaction, so
+    /// concurrent workers claim disjoint runs. Per run (under its own
+    /// savepoint): create the attempt N+1 `job_runs` row (same task,
+    /// same `scheduled_for`), consume the previous row's due time,
+    /// and transition the task `FAILED|EXPIRED -> READY` with its
+    /// `task.status_changed` event — all atomically. Deterministic
+    /// errors and exhausted attempts are never claimed; their due
+    /// time is cleared so they cannot poison later claim cycles.
+    /// Execution/tool-call history of earlier attempts is untouched.
+    pub async fn claim_due_retries(
+        &self,
+        now: DateTime<Utc>,
+        limit: i64,
+    ) -> ScheduleResult<Vec<ClaimedJobRetry>> {
+        let limit = limit.clamp(1, 100);
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        let previous_runs: Vec<JobRun> = sqlx::query_as(
+            "SELECT id, job_id, task_id, scheduled_for, status, attempt, \
+             next_attempt_at, started_at, ended_at, error \
+             FROM job_runs \
+             WHERE status = 'failed' AND next_attempt_at IS NOT NULL \
+               AND next_attempt_at <= $1 \
+             ORDER BY next_attempt_at ASC, id ASC FOR UPDATE SKIP LOCKED LIMIT $2",
+        )
+        .bind(now)
+        .bind(limit)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        let mut claimed = Vec::new();
+        let mut appended_all = Vec::new();
+        for (index, previous) in previous_runs.iter().enumerate() {
+            let sp = format!("aut02_retry_{index}");
+            savepoint(&mut tx, &sp).await?;
+            match self.claim_one_retry_in_tx(&mut tx, previous).await {
+                Ok((claim, appended)) => {
+                    release_savepoint(&mut tx, &sp).await?;
+                    if let Some(claim) = claim {
+                        claimed.push(claim);
+                    }
+                    appended_all.extend(appended);
+                }
+                Err(error) => {
+                    rollback_to_savepoint(&mut tx, &sp).await?;
+                    release_savepoint(&mut tx, &sp).await?;
+                    tracing::warn!(job_run_id = %previous.id, error = %error, "retry claim failed; rolling back run");
+                }
+            }
+        }
+        tx.commit().await.map_err(db_err)?;
+        self.publish(appended_all);
+        Ok(claimed)
+    }
+
+    async fn claim_one_retry_in_tx(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        previous: &JobRun,
+    ) -> ScheduleResult<(Option<ClaimedJobRetry>, Vec<AppendedEvent>)> {
+        let policy_value: Option<Value> =
+            sqlx::query_scalar("SELECT retry_policy FROM scheduled_jobs WHERE id = $1 FOR UPDATE")
+                .bind(previous.job_id)
+                .fetch_optional(&mut **tx)
+                .await
+                .map_err(db_err)?;
+        let Some(policy_value) = policy_value else {
+            clear_next_attempt(tx, previous.id).await?;
+            return Ok((None, Vec::new()));
+        };
+        let policy = RetryPolicy::parse(&policy_value);
+
+        let Some(task_id) = previous.task_id else {
+            clear_next_attempt(tx, previous.id).await?;
+            return Ok((None, Vec::new()));
+        };
+        let code = previous.error.as_ref().and_then(error_code);
+        let claimable =
+            previous.attempt < policy.max_attempts && code.is_some_and(is_transient_error_code);
+        let Some(next_attempt) = previous.attempt.checked_add(1) else {
+            clear_next_attempt(tx, previous.id).await?;
+            return Ok((None, Vec::new()));
+        };
+        if !claimable {
+            clear_next_attempt(tx, previous.id).await?;
+            return Ok((None, Vec::new()));
+        }
+
+        let existing_next: Option<Uuid> = sqlx::query_scalar(
+            "SELECT id FROM job_runs WHERE job_id = $1 AND scheduled_for = $2 AND attempt = $3",
+        )
+        .bind(previous.job_id)
+        .bind(previous.scheduled_for)
+        .bind(next_attempt)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(db_err)?;
+
+        let task_row: Option<(String, i32, Uuid, Option<Uuid>)> = sqlx::query_as(
+            "SELECT status, version, agent_id, project_id FROM tasks WHERE id = $1 FOR UPDATE",
+        )
+        .bind(task_id)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(db_err)?;
+        let Some((task_status, version, agent_id, project_id)) = task_row else {
+            clear_next_attempt(tx, previous.id).await?;
+            return Ok((None, Vec::new()));
+        };
+        let retryable_task = task_status == "FAILED" || task_status == "EXPIRED";
+
+        let run_id = match existing_next {
+            Some(run_id) => run_id,
+            None => {
+                if !retryable_task {
+                    clear_next_attempt(tx, previous.id).await?;
+                    return Ok((None, Vec::new()));
+                }
+                let run_id = Uuid::now_v7();
+                insert_job_run(
+                    tx,
+                    run_id,
+                    previous.job_id,
+                    previous.scheduled_for,
+                    next_attempt,
+                    task_id,
+                )
+                .await?;
+                run_id
+            }
+        };
+
+        clear_next_attempt(tx, previous.id).await?;
+        let mut appended = Vec::new();
+        if retryable_task {
+            let new_version = version + 1;
+            sqlx::query(
+                "UPDATE tasks SET status = 'READY', version = $2, error = NULL, \
+                 ended_at = NULL WHERE id = $1",
+            )
+            .bind(task_id)
+            .bind(new_version)
+            .execute(&mut **tx)
+            .await
+            .map_err(db_err)?;
+            appended.push(
+                append_raw_event(
+                    tx,
+                    "task.status_changed",
+                    "task",
+                    task_id,
+                    json!({
+                        "id": task_id,
+                        "task_id": task_id,
+                        "from": task_status,
+                        "to": "READY",
+                        "version": new_version,
+                        "detail": {"retry": true},
+                        "agent_id": agent_id,
+                        "project_id": project_id,
+                    }),
+                )
+                .await?,
+            );
+        }
+        Ok((
+            Some(ClaimedJobRetry {
+                job_run_id: run_id,
+                previous_job_run_id: previous.id,
+                job_id: previous.job_id,
+                task_id,
+                scheduled_for: previous.scheduled_for,
+                attempt: next_attempt,
+            }),
+            appended,
+        ))
+    }
+
+    /// Mark the pending `job_runs` row for `task_id` as running at
+    /// `now`. Returns `false` for non-scheduled tasks (no pending row).
+    pub async fn mark_job_run_started(
+        &self,
+        task_id: Uuid,
+        now: DateTime<Utc>,
+    ) -> ScheduleResult<bool> {
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        let run: Option<Uuid> = sqlx::query_scalar(
+            "SELECT id FROM job_runs WHERE task_id = $1 AND status = 'pending' \
+             ORDER BY attempt ASC LIMIT 1 FOR UPDATE",
+        )
+        .bind(task_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        let Some(run_id) = run else {
+            return Ok(false);
+        };
+        sqlx::query(
+            "UPDATE job_runs SET status = 'running', started_at = $2, ended_at = NULL, \
+             error = NULL, next_attempt_at = NULL WHERE id = $1",
+        )
+        .bind(run_id)
+        .bind(now)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        tx.commit().await.map_err(db_err)?;
+        Ok(true)
+    }
+
+    /// Sync the in-flight `job_runs` row for `task_id` (the pending or
+    /// running attempt, highest attempt first) from the task's current
+    /// persisted status/error: `COMPLETED -> succeeded`,
+    /// `FAILED -> failed` (with a backoff due time only for transient
+    /// errors with attempts remaining), `CANCELLED -> cancelled`,
+    /// `EXPIRED -> skipped`, anything else stays `running`. Returns
+    /// `false` when the task has no in-flight scheduled run.
+    pub async fn sync_job_run_outcome(
+        &self,
+        task_id: Uuid,
+        now: DateTime<Utc>,
+    ) -> ScheduleResult<bool> {
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        let run: Option<(Uuid, Uuid, i32)> = sqlx::query_as(
+            "SELECT id, job_id, attempt FROM job_runs \
+             WHERE task_id = $1 AND status IN ('pending', 'running') \
+             ORDER BY attempt DESC LIMIT 1 FOR UPDATE",
+        )
+        .bind(task_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        let Some((run_id, job_id, attempt)) = run else {
+            return Ok(false);
+        };
+        let task: Option<(String, Option<Value>)> =
+            sqlx::query_as("SELECT status, error FROM tasks WHERE id = $1 FOR UPDATE")
+                .bind(task_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(db_err)?;
+        let Some((task_status, task_error)) = task else {
+            return Ok(false);
+        };
+        let policy_value: Option<Value> =
+            sqlx::query_scalar("SELECT retry_policy FROM scheduled_jobs WHERE id = $1 FOR UPDATE")
+                .bind(job_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(db_err)?;
+        let Some(policy_value) = policy_value else {
+            return Ok(false);
+        };
+        let policy = RetryPolicy::parse(&policy_value);
+        apply_job_run_outcome(
+            &mut tx,
+            run_id,
+            &task_status,
+            &task_error,
+            attempt,
+            policy,
+            now,
+        )
+        .await?;
+        tx.commit().await.map_err(db_err)?;
+        Ok(true)
+    }
+
+    /// Sweep: sync every in-flight (`pending`/`running`) `job_runs`
+    /// row whose task already reached a terminal outcome — e.g. a
+    /// stale `RUNNING` task marked failed by worker-restart recovery,
+    /// or a crash between the task transition and its outcome sync.
+    /// Returns how many runs were synced.
+    pub async fn sync_terminal_job_runs(
+        &self,
+        now: DateTime<Utc>,
+        limit: i64,
+    ) -> ScheduleResult<usize> {
+        let limit = limit.clamp(1, 100);
+        let task_ids: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT DISTINCT jr.task_id FROM job_runs jr \
+             JOIN tasks t ON t.id = jr.task_id \
+             WHERE jr.status IN ('pending', 'running') \
+               AND t.status IN ('COMPLETED', 'FAILED', 'CANCELLED', 'EXPIRED') \
+             ORDER BY jr.task_id LIMIT $1",
+        )
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db_err)?;
+        let mut synced = 0usize;
+        for task_id in task_ids {
+            if self.sync_job_run_outcome(task_id, now).await? {
+                synced += 1;
+            }
+        }
+        Ok(synced)
+    }
+
     fn publish(&self, appended: Vec<AppendedEvent>) {
         for event in appended {
             self.bus.publish(&event.envelope);
         }
     }
+}
+
+/// Advance a due job whose `next_run_at` falls outside its
+/// `[starts_at, ends_at)` window without firing: recompute the
+/// next in-window occurrence strictly after `scheduled_for`, or
+/// complete the job when `now` is past `ends_at` (exactly once,
+/// mirroring `advance_after_fire`).
+async fn advance_without_firing(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    job: &ScheduledJob,
+    schedule: &CronSchedule,
+    scheduled_for: DateTime<Utc>,
+    now: DateTime<Utc>,
+) -> ScheduleResult<Vec<AppendedEvent>> {
+    let expired = is_expired(job.ends_at, now);
+    let completed_transition = expired && job.enabled;
+    let enabled_after = job.enabled && !expired;
+    // `window_next_run` is strictly after `scheduled_for` inside
+    // the window, and yields the first in-window occurrence when
+    // `scheduled_for` predates `starts_at`.
+    let next_run_at = if enabled_after {
+        window_next_run(schedule, job.starts_at, job.ends_at, scheduled_for)
+    } else {
+        None
+    };
+    sqlx::query(
+        "UPDATE scheduled_jobs SET enabled = $2, next_run_at = $3, updated_at = $4 \
+         WHERE id = $1",
+    )
+    .bind(job.id)
+    .bind(enabled_after)
+    .bind(next_run_at)
+    .bind(now)
+    .execute(&mut **tx)
+    .await
+    .map_err(db_err)?;
+    let mut appended = Vec::new();
+    if completed_transition {
+        let updated_job = fetch(tx, job.id).await?;
+        appended.push(append_event(tx, "schedule.completed", &updated_job).await?);
+    }
+    Ok(appended)
 }
 
 fn fields_of(job: &ScheduledJob) -> JobFields {
@@ -684,15 +1348,27 @@ async fn append_event(
     event_type: &str,
     job: &ScheduledJob,
 ) -> ScheduleResult<AppendedEvent> {
+    append_raw_event(tx, event_type, "schedule", job.id, event_payload(job)).await
+}
+
+/// Append an arbitrary event inside the caller's transaction; the
+/// caller publishes the returned envelope only after commit.
+async fn append_raw_event(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    event_type: &str,
+    aggregate_type: &str,
+    aggregate_id: Uuid,
+    payload: Value,
+) -> ScheduleResult<AppendedEvent> {
     let event_id = Uuid::now_v7();
-    let payload = event_payload(job);
     let row = sqlx::query_as::<_, (i64, DateTime<Utc>)>(
         "INSERT INTO events (id, type, aggregate_type, aggregate_id, payload) \
-         VALUES ($1, $2, 'schedule', $3, $4) RETURNING seq, created_at",
+         VALUES ($1, $2, $3, $4, $5) RETURNING seq, created_at",
     )
     .bind(event_id)
     .bind(event_type)
-    .bind(job.id)
+    .bind(aggregate_type)
+    .bind(aggregate_id)
     .bind(&payload)
     .fetch_one(&mut **tx)
     .await
@@ -704,12 +1380,203 @@ async fn append_event(
             r#type: event_type.to_owned(),
             occurred_at: row.1,
             aggregate: AggregateRef {
-                r#type: "schedule".to_owned(),
-                id: job.id,
+                r#type: aggregate_type.to_owned(),
+                id: aggregate_id,
             },
             data: payload,
         },
     })
+}
+
+/// `task.created` payload mirroring the task repository's shape.
+fn task_created_payload(job: &ScheduledJob, task_id: Uuid) -> Value {
+    json!({
+        "id": task_id,
+        "task_id": task_id,
+        "from": Value::Null,
+        "to": "CREATED",
+        "version": 1,
+        "detail": {},
+        "agent_id": job.agent_id,
+        "project_id": job.project_id,
+    })
+}
+
+async fn insert_scheduled_task(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    job: &ScheduledJob,
+    task_id: Uuid,
+    idempotency_key: &str,
+) -> ScheduleResult<()> {
+    sqlx::query(
+        "INSERT INTO tasks (id, project_id, agent_id, parent_task_id, objective, \
+         success_criteria, plan, status, priority, budget, usage, version, idempotency_key) \
+         VALUES ($1, $2, $3, NULL, $4, $5, NULL, 'CREATED', 0, $6, '{}'::jsonb, 1, $7)",
+    )
+    .bind(task_id)
+    .bind(job.project_id)
+    .bind(job.agent_id)
+    .bind(&job.objective)
+    .bind(&job.success_criteria)
+    .bind(&job.budget)
+    .bind(idempotency_key)
+    .execute(&mut **tx)
+    .await
+    .map_err(db_err)?;
+    Ok(())
+}
+
+async fn clear_next_attempt(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    run_id: Uuid,
+) -> ScheduleResult<()> {
+    sqlx::query("UPDATE job_runs SET next_attempt_at = NULL WHERE id = $1")
+        .bind(run_id)
+        .execute(&mut **tx)
+        .await
+        .map_err(db_err)?;
+    Ok(())
+}
+
+/// Map a task's persisted status/error onto its `job_runs` row (see
+/// [`PgScheduleRepository::sync_job_run_outcome`]). `started_at` is
+/// preserved when already set and filled from `now` otherwise.
+#[allow(clippy::too_many_arguments)]
+async fn apply_job_run_outcome(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    run_id: Uuid,
+    task_status: &str,
+    task_error: &Option<Value>,
+    attempt: i32,
+    policy: RetryPolicy,
+    now: DateTime<Utc>,
+) -> ScheduleResult<()> {
+    let code = task_error.as_ref().and_then(error_code);
+    struct Outcome {
+        status: &'static str,
+        error: Option<Value>,
+        next_attempt_at: Option<DateTime<Utc>>,
+        ended_at: Option<DateTime<Utc>>,
+    }
+    let outcome = match task_status {
+        "COMPLETED" => Outcome {
+            status: "succeeded",
+            error: None,
+            next_attempt_at: None,
+            ended_at: Some(now),
+        },
+        "FAILED" => {
+            let error = task_error
+                .clone()
+                .unwrap_or_else(|| json!({"code": "task_failed", "message": "task failed"}));
+            let next_attempt_at =
+                if attempt < policy.max_attempts && code.is_some_and(is_transient_error_code) {
+                    let delay = policy.delay_secs_for_attempt(attempt);
+                    now.checked_add_signed(chrono::Duration::seconds(delay))
+                } else {
+                    None
+                };
+            Outcome {
+                status: "failed",
+                error: Some(error),
+                next_attempt_at,
+                ended_at: Some(now),
+            }
+        }
+        "CANCELLED" => {
+            let error = task_error
+                .clone()
+                .unwrap_or_else(|| json!({"code": "cancelled", "message": "execution cancelled"}));
+            Outcome {
+                status: "cancelled",
+                error: Some(error),
+                next_attempt_at: None,
+                ended_at: Some(now),
+            }
+        }
+        "EXPIRED" => Outcome {
+            status: "skipped",
+            error: task_error.clone(),
+            next_attempt_at: None,
+            ended_at: Some(now),
+        },
+        _ => Outcome {
+            status: "running",
+            error: None,
+            next_attempt_at: None,
+            ended_at: None,
+        },
+    };
+    sqlx::query(
+        "UPDATE job_runs SET status = $2, error = $3, next_attempt_at = $4, \
+         ended_at = $5, started_at = COALESCE(started_at, $6) WHERE id = $1",
+    )
+    .bind(run_id)
+    .bind(outcome.status)
+    .bind(&outcome.error)
+    .bind(outcome.next_attempt_at)
+    .bind(outcome.ended_at)
+    .bind(now)
+    .execute(&mut **tx)
+    .await
+    .map_err(db_err)?;
+    Ok(())
+}
+
+async fn savepoint(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    name: &str,
+) -> ScheduleResult<()> {
+    sqlx::query(&format!("SAVEPOINT {name}"))
+        .execute(&mut **tx)
+        .await
+        .map_err(db_err)?;
+    Ok(())
+}
+
+async fn rollback_to_savepoint(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    name: &str,
+) -> ScheduleResult<()> {
+    sqlx::query(&format!("ROLLBACK TO SAVEPOINT {name}"))
+        .execute(&mut **tx)
+        .await
+        .map_err(db_err)?;
+    Ok(())
+}
+
+async fn release_savepoint(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    name: &str,
+) -> ScheduleResult<()> {
+    sqlx::query(&format!("RELEASE SAVEPOINT {name}"))
+        .execute(&mut **tx)
+        .await
+        .map_err(db_err)?;
+    Ok(())
+}
+
+async fn insert_job_run(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    run_id: Uuid,
+    job_id: Uuid,
+    scheduled_for: DateTime<Utc>,
+    attempt: i32,
+    task_id: Uuid,
+) -> ScheduleResult<()> {
+    sqlx::query(
+        "INSERT INTO job_runs (id, job_id, task_id, scheduled_for, status, attempt) \
+         VALUES ($1, $2, $3, $4, 'pending', $5)",
+    )
+    .bind(run_id)
+    .bind(job_id)
+    .bind(task_id)
+    .bind(scheduled_for)
+    .bind(attempt)
+    .execute(&mut **tx)
+    .await
+    .map_err(db_err)?;
+    Ok(())
 }
 
 fn db_err(error: sqlx::Error) -> ScheduleServiceError {

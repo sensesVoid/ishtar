@@ -5,6 +5,7 @@ pub mod service;
 
 pub use cron::{CronSchedule, ScheduleError};
 pub use service::{
-    JobRun, NewScheduledJob, PgScheduleRepository, SchedulePatch, ScheduleServiceError,
-    ScheduledJob, window_next_run,
+    ClaimedJobRetry, ClaimedScheduledJob, JobRun, NewScheduledJob, PgScheduleRepository,
+    RetryPolicy, SchedulePatch, ScheduleServiceError, ScheduledJob, error_code,
+    is_transient_error_code, scheduled_task_idempotency_key, window_next_run,
 };

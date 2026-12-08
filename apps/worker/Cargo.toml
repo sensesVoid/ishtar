@@ -25,7 +25,9 @@ ishtar-memory = { path = "../../crates/ishtar-memory" }
 ishtar-models = { path = "../../crates/ishtar-models" }
 ishtar-orchestrator = { path = "../../crates/ishtar-orchestrator" }
 ishtar-protocol = { path = "../../crates/ishtar-protocol" }
+ishtar-scheduler = { path = "../../crates/ishtar-scheduler" }
 ishtar-tools = { path = "../../crates/ishtar-tools" }
+chrono.workspace = true
 serde_json.workspace = true
 sqlx.workspace = true
 tokio.workspace = true

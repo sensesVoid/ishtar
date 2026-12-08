@@ -5,7 +5,9 @@ pub mod routes;
 pub mod state;
 
 pub use error::{ApiError, request_id_middleware};
-pub use state::{AppState, CompositeReadiness, MemoryReadiness, Readiness, StaticReadiness};
+pub use state::{
+    AppState, CompositeReadiness, MemoryReadiness, Readiness, StaticReadiness, WorkerReadiness,
+};
 
 use axum::Router;
 use axum::middleware;

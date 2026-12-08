@@ -2,7 +2,9 @@
 //! OpenCode; no processes).
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+use chrono::{Duration as ChronoDuration, Utc};
 
 use async_trait::async_trait;
 use ishtar_core::ports::{
@@ -16,12 +18,16 @@ use ishtar_database::{
 use ishtar_domain::task::{ExecutionStatus, NewTask, TaskStatus, ToolCallStatus};
 use ishtar_events::EventBus;
 use ishtar_orchestrator::ClaimedStart;
+use ishtar_scheduler::{NewScheduledJob, PgScheduleRepository};
 use serde_json::{Value, json};
 use sqlx::PgPool;
 use tokio::sync::broadcast;
 use uuid::Uuid;
 
-use crate::runtime::{ExecutionRegistry, WorkerShared, run_claimed_execution};
+use crate::runtime::{
+    ExecutionRegistry, WorkerShared, generate_worker_id, interrupt_remaining_executions,
+    run_claimed_execution, run_worker, worker_concurrency_from,
+};
 
 const SESSION_ID: &str = "ses_worker_test";
 
@@ -29,6 +35,7 @@ struct FakeGateway {
     sender: broadcast::Sender<GatewayEvent>,
     script: Vec<GatewayEvent>,
     interrupts: AtomicUsize,
+    fail_create_with: Option<GatewayError>,
 }
 
 impl FakeGateway {
@@ -38,6 +45,17 @@ impl FakeGateway {
             sender,
             script,
             interrupts: AtomicUsize::new(0),
+            fail_create_with: None,
+        })
+    }
+
+    fn failing(error: GatewayError) -> Arc<Self> {
+        let (sender, _) = broadcast::channel(1024);
+        Arc::new(Self {
+            sender,
+            script: Vec::new(),
+            interrupts: AtomicUsize::new(0),
+            fail_create_with: Some(error),
         })
     }
 }
@@ -69,6 +87,9 @@ impl ModelGateway for FakeGateway {
         &self,
         _r: CreateGatewaySession,
     ) -> Result<GatewaySession, GatewayError> {
+        if let Some(error) = &self.fail_create_with {
+            return Err(error.clone());
+        }
         Ok(GatewaySession {
             id: SESSION_ID.into(),
             title: None,
@@ -295,4 +316,330 @@ async fn retry_ready_claim_creates_attempt_two_and_keeps_history(pool: PgPool) {
     );
     // Retry-claimed tasks are RUNNING already; runner must start at consume.
     let _ = claimed;
+}
+
+// ---------- AUT-02: concurrency, scheduled execution sync, shutdown ----------
+
+#[test]
+fn worker_concurrency_defaults_to_two_and_sanitizes_invalid() {
+    assert_eq!(worker_concurrency_from(None), 2);
+    assert_eq!(worker_concurrency_from(Some("")), 2);
+    assert_eq!(worker_concurrency_from(Some("0")), 2);
+    assert_eq!(worker_concurrency_from(Some("-1")), 2);
+    assert_eq!(worker_concurrency_from(Some("abc")), 2);
+    assert_eq!(worker_concurrency_from(Some("1")), 1);
+    assert_eq!(worker_concurrency_from(Some("5")), 5);
+    assert_eq!(worker_concurrency_from(Some(" 3 ")), 3);
+    assert_eq!(worker_concurrency_from(Some("999")), 64, "capped");
+}
+
+#[test]
+fn worker_id_contains_host_pid_and_random_suffix() {
+    let id = generate_worker_id();
+    assert!(
+        id.contains(&format!("-{}-", std::process::id())),
+        "worker id carries the pid: {id}"
+    );
+    assert!(id.len() > 10, "worker id carries a suffix: {id}");
+    assert_ne!(generate_worker_id(), generate_worker_id());
+}
+
+async fn scheduled_task(pool: &PgPool, agent_id: Uuid) -> (Uuid, Uuid) {
+    let mut input = NewScheduledJob::new(agent_id, "Tick", "* * * * *", "UTC", "Do the thing");
+    input.success_criteria = json!({});
+    input.budget = json!({});
+    let created_at = Utc::now();
+    let job_id = PgScheduleRepository::new(pool.clone(), EventBus::new())
+        .create(input, created_at - ChronoDuration::minutes(2))
+        .await
+        .unwrap()
+        .id;
+    let claimed = PgScheduleRepository::new(pool.clone(), EventBus::new())
+        .claim_due_scheduled(Utc::now(), 10)
+        .await
+        .unwrap();
+    assert_eq!(claimed.len(), 1);
+    assert_eq!(claimed[0].job_id, job_id);
+    (claimed[0].task_id, claimed[0].job_run_id)
+}
+
+async fn job_run_row(
+    pool: &PgPool,
+    run_id: Uuid,
+) -> (
+    String,
+    Option<Value>,
+    Option<chrono::DateTime<Utc>>,
+    Option<chrono::DateTime<Utc>>,
+    Option<chrono::DateTime<Utc>>,
+) {
+    sqlx::query_as::<
+        _,
+        (
+            String,
+            Option<Value>,
+            Option<chrono::DateTime<Utc>>,
+            Option<chrono::DateTime<Utc>>,
+            Option<chrono::DateTime<Utc>>,
+        ),
+    >("SELECT status, error, next_attempt_at, started_at, ended_at FROM job_runs WHERE id = $1")
+    .bind(run_id)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+#[sqlx::test]
+async fn concurrent_created_claims_are_disjoint(pool: PgPool) {
+    MIGRATOR.run(&pool).await.unwrap();
+    let agent_id = insert_agent(&pool).await;
+    let tasks = PgTaskRepository::new(pool.clone(), EventBus::new());
+    let mut ids = Vec::new();
+    for _ in 0..2 {
+        let task = tasks
+            .create(NewTask {
+                project_id: None,
+                agent_id,
+                parent_task_id: None,
+                objective: "Claim me".into(),
+                success_criteria: json!({}),
+                budget: json!({}),
+                priority: 0,
+                idempotency_key: None,
+            })
+            .await
+            .unwrap();
+        ids.push(task.id);
+    }
+
+    let repo_a = PgTaskRepository::new(pool.clone(), EventBus::new());
+    let repo_b = PgTaskRepository::new(pool.clone(), EventBus::new());
+    let (first, second) = tokio::join!(repo_a.claim_created(1), repo_b.claim_created(1));
+    let mut claimed: Vec<Uuid> = first
+        .unwrap()
+        .into_iter()
+        .chain(second.unwrap())
+        .map(|t| t.id)
+        .collect();
+    claimed.sort();
+    ids.sort();
+    assert_eq!(claimed, ids, "concurrent CREATED claims are disjoint");
+}
+
+#[sqlx::test]
+async fn scheduled_task_runs_through_worker_and_syncs_succeeded(pool: PgPool) {
+    MIGRATOR.run(&pool).await.unwrap();
+    let agent_id = insert_agent(&pool).await;
+    let (task_id, run_id) = scheduled_task(&pool, agent_id).await;
+
+    let script = vec![
+        ev(GatewayEventKind::ExecutionStarted, json!({})),
+        ev(GatewayEventKind::TextDelta, json!({"delta": "Done."})),
+        ev(GatewayEventKind::ExecutionSucceeded, json!({})),
+    ];
+    let shared = shared(&pool, FakeGateway::new(script));
+    let tasks = PgTaskRepository::new(pool.clone(), EventBus::new());
+    let claimed = tasks.claim_created(1).await.unwrap();
+    assert_eq!(claimed[0].id, task_id);
+
+    run_claimed_execution(
+        shared,
+        claimed.into_iter().next().unwrap(),
+        ClaimedStart::Planning,
+    )
+    .await;
+
+    let task = tasks.get(task_id).await.unwrap().unwrap();
+    assert_eq!(task.status, TaskStatus::Completed);
+    let run = job_run_row(&pool, run_id).await;
+    assert_eq!(run.0, "succeeded");
+    assert_eq!(run.1, None);
+    assert_eq!(run.2, None, "no retry after success");
+    assert!(run.3.is_some(), "started_at recorded");
+    assert!(run.4.is_some(), "ended_at recorded");
+}
+
+#[sqlx::test]
+async fn scheduled_task_transient_failure_syncs_failed_with_retry_time(pool: PgPool) {
+    MIGRATOR.run(&pool).await.unwrap();
+    let agent_id = insert_agent(&pool).await;
+    let (task_id, run_id) = scheduled_task(&pool, agent_id).await;
+
+    let shared = shared(
+        &pool,
+        FakeGateway::failing(GatewayError::Unavailable("down".into())),
+    );
+    let tasks = PgTaskRepository::new(pool.clone(), EventBus::new());
+    let claimed = tasks.claim_created(1).await.unwrap();
+    let before = Utc::now();
+    run_claimed_execution(
+        shared,
+        claimed.into_iter().next().unwrap(),
+        ClaimedStart::Planning,
+    )
+    .await;
+    let after = Utc::now();
+
+    let task = tasks.get(task_id).await.unwrap().unwrap();
+    assert_eq!(task.status, TaskStatus::Failed);
+    assert_eq!(task.error.unwrap()["code"], "provider_unavailable");
+
+    let run = job_run_row(&pool, run_id).await;
+    assert_eq!(run.0, "failed");
+    assert_eq!(run.1.unwrap()["code"], "provider_unavailable");
+    let next = run.2.expect("transient failure schedules a retry");
+    assert!(
+        next > before + ChronoDuration::seconds(50) && next <= after + ChronoDuration::seconds(61),
+        "next_attempt_at ~= failure time + 60s backoff: {next}"
+    );
+}
+
+#[sqlx::test]
+async fn interrupt_remaining_forces_worker_shutdown_and_preserves_terminal(pool: PgPool) {
+    MIGRATOR.run(&pool).await.unwrap();
+    let agent_id = insert_agent(&pool).await;
+    let (task_id, run_id) = scheduled_task(&pool, agent_id).await;
+    let gateway = FakeGateway::new(vec![]);
+    let shared = shared(&pool, gateway.clone());
+    let tasks = PgTaskRepository::new(pool.clone(), EventBus::new());
+    let executions = PgExecutionRepository::new(pool.clone());
+    let schedules = PgScheduleRepository::new(pool.clone(), EventBus::new());
+
+    // In-flight scheduled execution.
+    tasks
+        .transition(task_id, TaskStatus::Planning, json!({}))
+        .await
+        .unwrap();
+    tasks
+        .transition(task_id, TaskStatus::Ready, json!({}))
+        .await
+        .unwrap();
+    tasks
+        .transition(task_id, TaskStatus::Running, json!({}))
+        .await
+        .unwrap();
+    let execution = executions.create_next(task_id).await.unwrap();
+    executions
+        .set_opencode_session_id(execution.id, "ses_shutdown")
+        .await
+        .unwrap();
+    schedules
+        .mark_job_run_started(task_id, Utc::now())
+        .await
+        .unwrap();
+    let entry = shared.registry.register(execution.id, task_id).await;
+    *entry.opencode_session_id.lock().await = Some("ses_shutdown".into());
+
+    // Already-terminal task registered in-flight: must be untouched.
+    let done_task = tasks
+        .create(NewTask {
+            project_id: None,
+            agent_id,
+            parent_task_id: None,
+            objective: "Already done".into(),
+            success_criteria: json!({}),
+            budget: json!({}),
+            priority: 0,
+            idempotency_key: None,
+        })
+        .await
+        .unwrap();
+    tasks
+        .transition(done_task.id, TaskStatus::Planning, json!({}))
+        .await
+        .unwrap();
+    tasks
+        .transition(done_task.id, TaskStatus::Ready, json!({}))
+        .await
+        .unwrap();
+    tasks
+        .transition(done_task.id, TaskStatus::Running, json!({}))
+        .await
+        .unwrap();
+    tasks
+        .transition(done_task.id, TaskStatus::Validating, json!({}))
+        .await
+        .unwrap();
+    let done_execution = executions.create_next(done_task.id).await.unwrap();
+    executions
+        .finish(
+            done_execution.id,
+            ExecutionStatus::Succeeded,
+            json!({}),
+            None,
+        )
+        .await
+        .unwrap();
+    tasks
+        .transition(done_task.id, TaskStatus::Completed, json!({}))
+        .await
+        .unwrap();
+    let done_entry = shared
+        .registry
+        .register(done_execution.id, done_task.id)
+        .await;
+    *done_entry.opencode_session_id.lock().await = Some("ses_done".into());
+
+    let before = Utc::now();
+    let forced = interrupt_remaining_executions(&shared).await;
+    let after = Utc::now();
+    assert_eq!(forced, 1);
+    assert_eq!(
+        gateway.interrupts.load(Ordering::SeqCst),
+        1,
+        "only the in-flight session is interrupted"
+    );
+
+    let task = tasks.get(task_id).await.unwrap().unwrap();
+    assert_eq!(task.status, TaskStatus::Failed);
+    assert_eq!(task.error.unwrap()["code"], "worker_shutdown");
+    let execution = executions.get(execution.id).await.unwrap().unwrap();
+    assert_eq!(execution.status, ExecutionStatus::Interrupted);
+    assert_eq!(execution.error.unwrap()["code"], "worker_shutdown");
+    assert!(execution.ended_at.is_some());
+
+    let run = job_run_row(&pool, run_id).await;
+    assert_eq!(run.0, "failed");
+    assert_eq!(run.1.unwrap()["code"], "worker_shutdown");
+    let next = run
+        .2
+        .expect("worker_shutdown is transient with attempts left");
+    assert!(
+        next > before + ChronoDuration::seconds(50) && next <= after + ChronoDuration::seconds(61),
+        "retry scheduled at +60s: {next}"
+    );
+
+    let failed_events: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM events WHERE aggregate_type = 'task' AND aggregate_id = $1 AND type = 'task.failed'",
+    )
+    .bind(task_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(failed_events, 1);
+
+    let done = tasks.get(done_task.id).await.unwrap().unwrap();
+    assert_eq!(done.status, TaskStatus::Completed);
+    let done_execution = executions.get(done_execution.id).await.unwrap().unwrap();
+    assert_eq!(done_execution.status, ExecutionStatus::Succeeded);
+    assert!(done_execution.error.is_none());
+}
+
+#[sqlx::test]
+async fn run_worker_with_shutdown_preset_returns_and_stops_heartbeat(pool: PgPool) {
+    MIGRATOR.run(&pool).await.unwrap();
+    let shared = shared(&pool, FakeGateway::new(vec![]));
+    let shutdown = Arc::new(AtomicBool::new(true));
+
+    let worker_id = run_worker(shared, shutdown).await;
+
+    let row: (String, String) = sqlx::query_as::<_, (String, String)>(
+        "SELECT worker_id, status FROM worker_heartbeats WHERE worker_id = $1",
+    )
+    .bind(&worker_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(row.0, worker_id);
+    assert_eq!(row.1, "stopping");
 }
