@@ -246,6 +246,27 @@ pub trait ApprovalRepository: Send + Sync {
     /// changed. Emits `approval.expired` per row.
     async fn expire_due(&self, limit: i64) -> Result<Vec<Approval>, RepoError>;
 
+    /// Force-expire one pending approval regardless of `expires_at`
+    /// (api-restart recovery only): `pending → expired` +
+    /// `approval.expired` + `expired` audit under the row lock,
+    /// exactly once. Replays on non-pending return current +
+    /// `changed=false`. Default falls back to due-only
+    /// [`Self::expire`]; the Postgres implementation overrides.
+    async fn expire_restart(&self, id: Uuid) -> Result<Option<ApprovalDecisionOutcome>, RepoError> {
+        self.expire(id).await
+    }
+
+    /// Approvals for one task, oldest first, optionally filtered by
+    /// status (restart-recovery listing). Default: empty.
+    async fn list_for_task(
+        &self,
+        _task_id: Uuid,
+        _status: Option<ApprovalStatus>,
+        _limit: i64,
+    ) -> Result<Vec<Approval>, RepoError> {
+        Ok(Vec::new())
+    }
+
     /// Claim exactly-once side-effect finalization for one expired
     /// approval. Serialized by the row lock + atomic
     /// `request_metadata` marker (`expired_finalized`): only the

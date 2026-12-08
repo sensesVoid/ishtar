@@ -26,6 +26,7 @@ use ishtar_core::ports::approvals::safe_reason;
 use ishtar_core::ports::{
     Approval, ApprovalDecision, ApprovalRepository, ApprovalStatus, ModelGateway,
 };
+use ishtar_domain::task::{TaskFilter, TaskStatus};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -284,6 +285,119 @@ pub async fn sweep_expired_approvals(state: &AppState, limit: i64) -> usize {
         }
     }
     finalized
+}
+
+/// Api-restart recovery for `WAITING_APPROVAL` tasks (F1): the
+/// approval waiter (in-process MCP channel, or the native OpenCode
+/// permission wait behind the dead runner) did not survive the
+/// previous API process, so a still-pending approval must never be
+/// decidable against a dead waiter. For every task still
+/// `WAITING_APPROVAL`:
+///
+/// 1. force-expire its pending approvals (all channels; exactly once
+///    under the row lock — one `approval.expired` + `expired` audit
+///    per row, regardless of `expires_at`), then claim the expired
+///    finalization and **discard** the side effects: the periodic
+///    sweep / bus consumer must never resume the task or call
+///    `reply_permission` on the dead waiter afterwards;
+/// 2. likewise claim any already-expired-but-unfinalized approvals
+///    (orphans from a crash between expiry and finalization);
+/// 3. fail the task `WAITING_APPROVAL → FAILED` with error code
+///    `approval_expired` (`ended_at` set; retryable) — but only if
+///    it is still `WAITING_APPROVAL` under the row lock, so a
+///    concurrent decision/finalization/cancel always wins cleanly
+///    and no duplicate `task.failed` is emitted.
+///
+/// Approved-but-unexecuted and rejected orphans are never
+/// re-executed or replied to; their tasks fail by the same step 3.
+/// Non-`WAITING_APPROVAL` tasks (incl. `RUNNING`, cancelled,
+/// terminal) and their approvals are untouched; pure stale
+/// `RUNNING` tasks remain the worker's `worker_restarted` recovery.
+///
+/// Startup-only: call once before serving (and before the expiry
+/// sweep/bus consumer start). Like worker-restart recovery this
+/// assumes a single local API process — a second API process
+/// starting against the same database would expire the first
+/// process's live waiters (failures are retryable, never unsafe
+/// executions). Returns how many tasks this call failed.
+pub async fn recover_waiting_approvals_on_restart(state: &AppState, limit: i64) -> usize {
+    let (Some(repo), Some(tasks)) = (state.approvals(), state.tasks()) else {
+        return 0;
+    };
+    let waiting = match tasks
+        .list(TaskFilter {
+            status: Some(TaskStatus::WaitingApproval),
+            agent_id: None,
+            project_id: None,
+        })
+        .await
+    {
+        Ok(waiting) => waiting,
+        Err(error) => {
+            tracing::warn!(error = %error, "restart approval recovery: listing waiting tasks failed");
+            return 0;
+        }
+    };
+    let per_task = limit.clamp(1, 500);
+    let mut recovered = 0usize;
+    for task in &waiting {
+        let mut first_approval: Option<Uuid> = None;
+        match repo
+            .list_for_task(task.id, Some(ApprovalStatus::Pending), per_task)
+            .await
+        {
+            Ok(pending) => {
+                for approval in &pending {
+                    if first_approval.is_none() {
+                        first_approval = Some(approval.id);
+                    }
+                    match repo.expire_restart(approval.id).await {
+                        Ok(Some(_)) => {
+                            // Claim + discard: blocks sweep resume /
+                            // native reply / MCP wake for this expiry.
+                            let _ = repo.claim_expired_finalization(approval.id).await;
+                        }
+                        Ok(None) => {}
+                        Err(error) => {
+                            tracing::warn!(approval_id = %approval.id, error = %error, "restart approval expiry failed");
+                        }
+                    }
+                }
+            }
+            Err(error) => {
+                tracing::warn!(task_id = %task.id, error = %error, "restart approval listing failed");
+            }
+        }
+        // Already-expired orphans: claim so no later sweep resumes the
+        // task or replies to its dead waiter.
+        if let Ok(expired) = repo
+            .list_for_task(task.id, Some(ApprovalStatus::Expired), per_task)
+            .await
+        {
+            for approval in &expired {
+                if first_approval.is_none() {
+                    first_approval = Some(approval.id);
+                }
+                let _ = repo.claim_expired_finalization(approval.id).await;
+            }
+        }
+        let detail = json!({
+            "error": {
+                "code": "approval_expired",
+                "message": "waiting approval did not survive restart; approval expired and task marked failed for retry",
+            },
+            "approval_id": first_approval,
+            "restart_recovery": true,
+        });
+        match tasks.tasks().fail_waiting_approval(task.id, detail).await {
+            Ok(true) => recovered += 1,
+            Ok(false) => {}
+            Err(error) => {
+                tracing::warn!(task_id = %task.id, error = %error, "restart waiting-approval task failure failed");
+            }
+        }
+    }
+    recovered
 }
 
 /// `POST /api/v1/approvals/{id}/decision`

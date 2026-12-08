@@ -261,6 +261,23 @@ async fn main() -> anyhow::Result<()> {
         ishtar_mcp::OpenCodeMcpRegistration::from_env().instructions()
     );
 
+    // F1 api-restart recovery, before serving and before the expiry
+    // sweep / bus consumer below start: `WAITING_APPROVAL` tasks
+    // whose waiter died with the previous API process get their
+    // pending approvals force-expired (claimed, so no sweep resume
+    // or dead-waiter `reply_permission`) and are failed
+    // `approval_expired` for retry instead of staying decidable
+    // against a dead waiter. Single-process assumption, like the
+    // worker's `worker_restarted` recovery.
+    let recovered_waiting =
+        ishtar_api::routes::approvals::recover_waiting_approvals_on_restart(&state, 50).await;
+    if recovered_waiting > 0 {
+        tracing::warn!(
+            recovered = recovered_waiting,
+            "restart recovery expired waiting approvals and failed tasks"
+        );
+    }
+
     // AGT-05 expired finalization, exactly once per approval:
     // `pending → expired` (one `approval.expired` + `expired`
     // audit under the row lock) is finalized through the atomic
