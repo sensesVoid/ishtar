@@ -71,4 +71,13 @@ pub trait BlobStore: Send + Sync {
     /// Best-effort removal of a stored blob (cleanup after a failed write
     /// transaction). A missing blob is not an error.
     async fn delete(&self, storage_path: &str) -> Result<(), BlobError>;
+    /// List every stored blob's store-relative path (GC reconciliation).
+    /// Temporary in-flight writes (`.tmp-*`) are excluded.
+    async fn list_paths(&self) -> Result<Vec<String>, BlobError> {
+        Err(BlobError::Io("blob listing is not supported".to_owned()))
+    }
+    /// Whether a stored blob exists under `storage_path`.
+    async fn exists(&self, storage_path: &str) -> bool {
+        self.resolve(storage_path).await.is_ok()
+    }
 }

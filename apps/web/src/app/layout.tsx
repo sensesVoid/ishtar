@@ -1,4 +1,4 @@
-import { Activity, Bot, Brain, FolderKanban, LayoutDashboard, MessageSquare, PlayCircle } from "lucide-react";
+import { Activity, Archive, Bot, Brain, FolderKanban, LayoutDashboard, MessageSquare, PlayCircle } from "lucide-react";
 import { useQuery } from "@tanstack/react-query";
 import { NavLink, Outlet } from "react-router-dom";
 
@@ -17,6 +17,7 @@ const NAV = [
   { to: "/memory", label: "Memory", icon: Brain, end: false },
   { to: "/agents", label: "Agents", icon: Bot, end: false },
   { to: "/executions", label: "Executions", icon: PlayCircle, end: false },
+  { to: "/artifacts", label: "Artifacts", icon: Archive, end: false },
 ];
 
 const STREAM_LABEL: Record<string, string> = {

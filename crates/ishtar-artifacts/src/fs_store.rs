@@ -203,6 +203,50 @@ impl BlobStore for FsBlobStore {
             Err(_) => Ok(()),
         }
     }
+
+    async fn list_paths(&self) -> Result<Vec<String>, BlobError> {
+        let root = self.canonical_root().await?;
+        let artifacts_root = root.join("artifacts");
+        if !artifacts_root.exists() {
+            return Ok(Vec::new());
+        }
+        let mut out = Vec::new();
+        let mut stack = vec![artifacts_root];
+        while let Some(dir) = stack.pop() {
+            let mut entries = tokio::fs::read_dir(&dir).await.map_err(io_err)?;
+            while let Some(entry) = entries.next_entry().await.map_err(io_err)? {
+                let path = entry.path();
+                // Never follow symlinks: a planted link is neither listed
+                // as a stored blob nor traversed by GC.
+                let metadata = match tokio::fs::symlink_metadata(&path).await {
+                    Ok(metadata) => metadata,
+                    Err(_) => continue,
+                };
+                if metadata.file_type().is_symlink() {
+                    continue;
+                }
+                if metadata.is_dir() {
+                    stack.push(path);
+                    continue;
+                }
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name.starts_with(".tmp-") {
+                    continue;
+                }
+                if let Ok(relative) = path.strip_prefix(&root) {
+                    out.push(
+                        relative
+                            .components()
+                            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                            .collect::<Vec<_>>()
+                            .join("/"),
+                    );
+                }
+            }
+        }
+        out.sort();
+        Ok(out)
+    }
 }
 
 /// Stream the request body into `temp_path`, hashing and enforcing the byte

@@ -2,6 +2,7 @@ import { createBrowserRouter } from "react-router-dom";
 
 import { Layout } from "@/app/layout";
 import { ActivityPage } from "@/features/activity/ActivityPage";
+import { ArtifactsPage } from "@/features/artifacts/ArtifactsPage";
 import { AgentDetailPage } from "@/features/agents/AgentDetailPage";
 import { AgentListPage } from "@/features/agents/AgentListPage";
 import { ChatPage } from "@/features/chat/ChatPage";
@@ -38,6 +39,7 @@ export const router = createBrowserRouter([
       { path: "agents/:agentId", element: <AgentDetailPage /> },
       { path: "executions", element: <ExecutionPage /> },
       { path: "executions/:taskId", element: <ExecutionPage /> },
+      { path: "artifacts", element: <ArtifactsPage /> },
     ],
   },
 ]);

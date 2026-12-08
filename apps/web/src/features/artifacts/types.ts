@@ -10,6 +10,13 @@ export const artifactSchema = z.object({
   size: z.number().int(),
   sha256: z.string(),
   current_version: z.number().int(),
+  // AUT-04: optional in older payloads/fixtures; normalized to null/[].
+  description: z
+    .string()
+    .nullable()
+    .optional()
+    .transform((value) => value ?? null),
+  tags: z.array(z.string()).optional().default([]),
   created_by: z.string(),
   created_at: z.string(),
   updated_at: z.string(),
@@ -26,6 +33,76 @@ export const artifactListSchema = z.object({
 
 export type ArtifactList = z.infer<typeof artifactListSchema>;
 
+/** Provenance link (AUT-04); mirrors `ArtifactLink` in Rust. */
+export const artifactLinkSchema = z.object({
+  artifact_id: z.uuid(),
+  task_id: z.uuid().nullable(),
+  execution_id: z.uuid().nullable(),
+  message_id: z.uuid().nullable(),
+  role: z.string(),
+  created_at: z.string(),
+  agent_id: z.uuid().nullable().optional().default(null),
+  agent_name: z.string().nullable().optional().default(null),
+  task_status: z.string().nullable().optional().default(null),
+  execution_attempt: z.number().int().nullable().optional().default(null),
+  execution_status: z.string().nullable().optional().default(null),
+});
+
+export type ArtifactLink = z.infer<typeof artifactLinkSchema>;
+
+/** `GET /api/v1/artifacts/{id}/links` response envelope. */
+export const artifactLinkListSchema = z.object({
+  items: z.array(artifactLinkSchema),
+  next_cursor: z.string().nullable().optional(),
+});
+
+export type ArtifactLinkList = z.infer<typeof artifactLinkListSchema>;
+
+/** Structured preview kinds (AUT-04); mirrors Rust `PreviewKind`. */
+export const previewKindSchema = z.enum([
+  "markdown",
+  "code",
+  "csv",
+  "tsv",
+  "json",
+  "text",
+  "image",
+  "pdf",
+  "metadata",
+]);
+
+export type PreviewKind = z.infer<typeof previewKindSchema>;
+
+/** `GET /api/v1/artifacts/{id}/preview-data` payload (AUT-04). */
+export const previewDataSchema = z.object({
+  name: z.string(),
+  mime: z.string(),
+  size: z.number().int(),
+  sha256: z.string(),
+  version: z.number().int(),
+  kind: previewKindSchema,
+  truncated: z.boolean(),
+  text: z.string().nullable().optional(),
+  html: z.string().nullable().optional(),
+  language: z.string().nullable().optional(),
+  headers: z.array(z.string()).optional().default([]),
+  rows: z.array(z.array(z.string())).optional().default([]),
+  total_rows: z.number().int().nullable().optional(),
+  value: z.unknown().optional(),
+});
+
+export type PreviewData = z.infer<typeof previewDataSchema>;
+
+/** GC reconciliation report (AUT-04). */
+export const gcReportSchema = z.object({
+  orphan_files: z.array(z.string()),
+  missing_files: z.array(z.string()),
+  orphans_removed: z.number().int(),
+  purged_artifacts: z.number().int(),
+});
+
+export type GcReport = z.infer<typeof gcReportSchema>;
+
 /** One immutable artifact version; mirrors `ArtifactVersion` in Rust. */
 export const artifactVersionSchema = z.object({
   id: z.uuid(),
@@ -39,6 +116,14 @@ export const artifactVersionSchema = z.object({
 });
 
 export type ArtifactVersion = z.infer<typeof artifactVersionSchema>;
+
+/** `GET /api/v1/artifacts/{id}/versions` response envelope. */
+export const artifactVersionListSchema = z.object({
+  items: z.array(artifactVersionSchema),
+  next_cursor: z.string().nullable().optional(),
+});
+
+export type ArtifactVersionList = z.infer<typeof artifactVersionListSchema>;
 
 /**
  * Whether a MIME type may be previewed inline. Mirrors the server allowlist
