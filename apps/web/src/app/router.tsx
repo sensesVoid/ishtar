@@ -3,6 +3,7 @@ import { createBrowserRouter } from "react-router-dom";
 import { Layout } from "@/app/layout";
 import { ActivityPage } from "@/features/activity/ActivityPage";
 import { ChatPage } from "@/features/chat/ChatPage";
+import { ExecutionPage } from "@/features/executions/ExecutionPage";
 import { MemoryPage } from "@/features/memory/MemoryPage";
 import { ProjectDetailPage } from "@/features/projects/ProjectDetailPage";
 import { ProjectsPage } from "@/features/projects/ProjectsPage";
@@ -31,6 +32,8 @@ export const router = createBrowserRouter([
       { path: "projects", element: <ProjectsPage /> },
       { path: "projects/:projectId", element: <ProjectDetailPage /> },
       { path: "memory", element: <MemoryPage /> },
+      { path: "executions", element: <ExecutionPage /> },
+      { path: "executions/:taskId", element: <ExecutionPage /> },
     ],
   },
 ]);
