@@ -13,7 +13,9 @@ use ishtar_core::ports::{
     MessageRepository, MirroredMessage, ModelGateway, ModelSummary, NewEvent, OpenUiPartUpdate,
     ProjectRepository, PromptReceipt, ProviderSummary, RepoError, SessionRepository,
 };
-use ishtar_domain::artifact::{Artifact, ArtifactVersion, NewArtifact, NewArtifactVersion};
+use ishtar_domain::artifact::{
+    Artifact, ArtifactLink, ArtifactVersion, NewArtifact, NewArtifactVersion, PurgedArtifact,
+};
 use ishtar_domain::message::{Message, MessagePart, MessageWithParts, NewMessage, PartType};
 use ishtar_domain::project::{NewProject, Project, ProjectPatch};
 use ishtar_domain::session::{NewSession, Session, SessionStatus};
@@ -341,6 +343,105 @@ impl ArtifactRepository for NoArtifacts {
     }
 
     async fn list_versions(&self, _artifact_id: Uuid) -> Result<Vec<ArtifactVersion>, RepoError> {
+        Ok(Vec::new())
+    }
+
+    // AUT-04 stub implementations
+    async fn search(
+        &self,
+        _query: &str,
+        _tags: &[String],
+        _mime: Option<&str>,
+        _project_id: Option<Uuid>,
+        _date_from: Option<chrono::DateTime<chrono::Utc>>,
+        _date_to: Option<chrono::DateTime<chrono::Utc>>,
+        _limit: usize,
+        _offset: usize,
+    ) -> Result<Vec<Artifact>, RepoError> {
+        Ok(Vec::new())
+    }
+
+    async fn update_metadata(
+        &self,
+        _id: Uuid,
+        _description: Option<Option<String>>,
+        _tags: Option<Vec<String>>,
+    ) -> Result<Option<Artifact>, RepoError> {
+        Ok(None)
+    }
+
+    async fn add_tag(&self, _id: Uuid, _tag: &str) -> Result<Option<Artifact>, RepoError> {
+        Ok(None)
+    }
+
+    async fn remove_tag(&self, _id: Uuid, _tag: &str) -> Result<Option<Artifact>, RepoError> {
+        Ok(None)
+    }
+
+    async fn soft_delete(&self, _id: Uuid) -> Result<bool, RepoError> {
+        Ok(false)
+    }
+
+    async fn restore(&self, _id: Uuid) -> Result<Option<Artifact>, RepoError> {
+        Ok(None)
+    }
+
+    async fn purge(&self, _id: Uuid) -> Result<bool, RepoError> {
+        Ok(false)
+    }
+
+    async fn create_link(
+        &self,
+        _artifact_id: Uuid,
+        _task_id: Option<Uuid>,
+        _execution_id: Option<Uuid>,
+        _message_id: Option<Uuid>,
+        _role: &str,
+    ) -> Result<ArtifactLink, RepoError> {
+        Err(RepoError::Database("no artifacts in health tests".into()))
+    }
+
+    async fn get_links(&self, _artifact_id: Uuid) -> Result<Vec<ArtifactLink>, RepoError> {
+        Ok(Vec::new())
+    }
+
+    async fn get_linked_artifacts(
+        &self,
+        _task_id: Option<Uuid>,
+        _execution_id: Option<Uuid>,
+        _message_id: Option<Uuid>,
+    ) -> Result<Vec<Artifact>, RepoError> {
+        Ok(Vec::new())
+    }
+
+    async fn get_project_size(&self, _project_id: Uuid) -> Result<i64, RepoError> {
+        Ok(0)
+    }
+
+    async fn search_count(
+        &self,
+        _query: &str,
+        _tags: &[String],
+        _mime: Option<&str>,
+        _project_id: Option<Uuid>,
+        _date_from: Option<chrono::DateTime<chrono::Utc>>,
+        _date_to: Option<chrono::DateTime<chrono::Utc>>,
+    ) -> Result<i64, RepoError> {
+        Ok(0)
+    }
+
+    async fn get_including_deleted(&self, _id: Uuid) -> Result<Option<Artifact>, RepoError> {
+        Ok(None)
+    }
+
+    async fn list_all_version_paths(&self) -> Result<Vec<String>, RepoError> {
+        Ok(Vec::new())
+    }
+
+    async fn purge_expired(
+        &self,
+        _cutoff: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Vec<PurgedArtifact>, RepoError> {
         Ok(Vec::new())
     }
 }

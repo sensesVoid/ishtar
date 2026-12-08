@@ -71,7 +71,26 @@ pub fn router(state: AppState) -> Router {
             "/api/v1/artifacts",
             get(artifacts::list).post(artifacts::upload),
         )
-        .route("/api/v1/artifacts/{id}", get(artifacts::get))
+        // AUT-04: search + GC (static segments win over {id}).
+        .route("/api/v1/artifacts/search", get(artifacts::search))
+        .route("/api/v1/artifacts/gc", post(artifacts::gc_run))
+        .route("/api/v1/artifacts/gc/report", get(artifacts::gc_report))
+        .route(
+            "/api/v1/artifacts/{id}",
+            get(artifacts::get)
+                .patch(artifacts::update_metadata)
+                .delete(artifacts::delete),
+        )
+        .route("/api/v1/artifacts/{id}/restore", post(artifacts::restore))
+        .route("/api/v1/artifacts/{id}/tags", post(artifacts::add_tag))
+        .route(
+            "/api/v1/artifacts/{id}/tags/{tag}",
+            axum::routing::delete(artifacts::remove_tag),
+        )
+        .route(
+            "/api/v1/artifacts/{id}/links",
+            get(artifacts::links).post(artifacts::create_link),
+        )
         .route(
             "/api/v1/artifacts/{id}/versions",
             get(artifacts::versions).post(artifacts::add_version),
@@ -83,6 +102,18 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/api/v1/artifacts/{id}/versions/{version}/preview",
             get(artifacts::preview_version),
+        )
+        .route(
+            "/api/v1/artifacts/{id}/versions/{version}/restore",
+            post(artifacts::restore_version),
+        )
+        .route(
+            "/api/v1/artifacts/{id}/versions/{version}/preview-data",
+            get(artifacts::preview_data_version),
+        )
+        .route(
+            "/api/v1/artifacts/{id}/preview-data",
+            get(artifacts::preview_data),
         )
         .route("/api/v1/artifacts/{id}/download", get(artifacts::download))
         .route("/api/v1/artifacts/{id}/preview", get(artifacts::preview))

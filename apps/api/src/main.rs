@@ -83,6 +83,10 @@ async fn main() -> anyhow::Result<()> {
         Arc::new(FsBlobStore::new(settings.data_dir.clone())),
         projects.clone(),
     ));
+    // AUT-04: artifact GC on startup and daily (retention purge +
+    // orphan reconciliation); the same pass is available on demand at
+    // POST /api/v1/artifacts/gc.
+    ishtar_artifacts::spawn_gc_loop(artifacts.clone());
 
     // MEM-03: the supervised Mem_Gods sidecar behind the MemoryPort.
     // A sidecar that never comes up is not fatal (MEM-01): the adapter
