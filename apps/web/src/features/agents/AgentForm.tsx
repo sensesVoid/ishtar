@@ -282,7 +282,7 @@ export function AgentForm({
               label="Model"
             />
             {selectedModel ? (
-              <p className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+              <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
                 {selectedModel.context_limit != null ? (
                   <span>{formatTokenLimit(selectedModel.context_limit)} context</span>
                 ) : null}
@@ -294,7 +294,7 @@ export function AgentForm({
                 ) : (
                   <span>No tool support</span>
                 )}
-              </p>
+              </div>
             ) : modelRef ? (
               <p className="text-xs text-muted-foreground">
                 Stored model {modelRef.provider_id}/{modelRef.model_id} is not in

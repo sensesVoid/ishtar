@@ -745,13 +745,27 @@ describe("Agent create form", () => {
   });
 
   it("shows model capabilities and context limit for the picked model", async () => {
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
     const user = userEvent.setup();
     installHandlers();
     renderWithProviders(<AgentListPage />);
 
     await user.click(await screen.findByRole("button", { name: /model: select model/i }));
     await user.click(screen.getByRole("button", { name: /small model/i }));
-    expect(await screen.findByText(/128k context/i)).toBeVisible();
+    const contextEl = await screen.findByText(/128k context/i);
+    expect(contextEl).toBeVisible();
+
+    // Regression: the capabilities line must not be a <p> wrapping the
+    // Badge (<div>) — invalid nesting React warns about.
+    const lineEl = contextEl.closest("div, p");
+    expect(lineEl?.tagName).toBe("DIV");
+    expect(lineEl?.closest("p")).toBeNull();
+    const nestingWarnings = consoleError.mock.calls.filter((args) =>
+      args.some(
+        (arg) => typeof arg === "string" && arg.includes("cannot be a descendant of <p>"),
+      ),
+    );
+    expect(nestingWarnings).toHaveLength(0);
   });
 });
 
