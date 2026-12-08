@@ -1,0 +1,22 @@
+[package]
+name = "ishtar-scheduler"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+chrono.workspace = true
+chrono-tz.workspace = true
+cron.workspace = true
+ishtar-core = { path = "../ishtar-core" }
+ishtar-events = { path = "../ishtar-events" }
+ishtar-protocol = { path = "../ishtar-protocol" }
+serde.workspace = true
+serde_json.workspace = true
+sqlx.workspace = true
+thiserror.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true
