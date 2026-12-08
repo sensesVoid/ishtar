@@ -924,6 +924,7 @@ describe("AgentDetailPage", () => {
 
 describe("AgentTestRun", () => {
   it("creates a task, streams the timeline, shows inline approvals, and links artifacts", async () => {
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
     const user = userEvent.setup();
     const h = installHandlers();
     renderWithProviders(<AgentDetailPage agentId={AGENT_ID} />);
@@ -944,7 +945,10 @@ describe("AgentTestRun", () => {
     expect(h.tasks[0].success_criteria).toContain("markdown report");
 
     // Server task status is authoritative.
-    expect(await screen.findByTestId("test-run-status")).toHaveTextContent("WAITING_APPROVAL");
+    const statusBadge = await screen.findByTestId("test-run-status");
+    expect(statusBadge).toHaveTextContent("WAITING_APPROVAL");
+    // Regression: the status Badge (<div>) must not sit inside a <p>.
+    expect(statusBadge.closest("p")).toBeNull();
 
     // Timeline streamed from the fetched log + live mapping.
     const entries = await screen.findAllByTestId("timeline-entry");
@@ -965,6 +969,13 @@ describe("AgentTestRun", () => {
 
     // Artifact linked from the run.
     expect(await screen.findByTestId("test-run-artifact")).toHaveTextContent("report.txt");
+
+    const nestingWarnings = consoleError.mock.calls.filter((args) =>
+      args.some(
+        (arg) => typeof arg === "string" && arg.includes("cannot be a descendant of <p>"),
+      ),
+    );
+    expect(nestingWarnings).toHaveLength(0);
   });
 
   it("streams a newly pending approval over SSE while the stream is open (polling disabled)", async () => {

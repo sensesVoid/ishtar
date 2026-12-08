@@ -230,12 +230,12 @@ export function AgentTestRun({ agentId, agentName, onTaskCreated }: AgentTestRun
           ) : (
             <>
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <p className="flex items-center gap-2 text-sm">
+                <div className="flex items-center gap-2 text-sm">
                   <Badge variant="secondary" data-testid="test-run-status">
                     {current.status}
                   </Badge>
                   <span className="text-muted-foreground">{current.objective}</span>
-                </p>
+                </div>
                 <div className="flex gap-2">
                   {canCancel(current.status) ? (
                     <Button
