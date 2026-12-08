@@ -1,8 +1,9 @@
-import { Activity, Brain, FolderKanban, LayoutDashboard, MessageSquare } from "lucide-react";
+import { Activity, Brain, FolderKanban, LayoutDashboard, MessageSquare, PlayCircle } from "lucide-react";
 import { useQuery } from "@tanstack/react-query";
 import { NavLink, Outlet } from "react-router-dom";
 
 import { useEventStreamContext } from "@/app/event-stream";
+import { listApprovals, pollInterval, useExecutionLiveInvalidation } from "@/features/executions/api";
 import { Badge } from "@/components/ui/badge";
 import { apiFetch } from "@/lib/api";
 import { healthSchema } from "@/lib/schemas";
@@ -14,6 +15,7 @@ const NAV = [
   { to: "/chat", label: "Chat", icon: MessageSquare, end: false },
   { to: "/projects", label: "Projects", icon: FolderKanban, end: false },
   { to: "/memory", label: "Memory", icon: Brain, end: false },
+  { to: "/executions", label: "Executions", icon: PlayCircle, end: false },
 ];
 
 const STREAM_LABEL: Record<string, string> = {
@@ -30,6 +32,13 @@ export function Layout() {
     queryFn: () => apiFetch("/health", healthSchema),
     refetchInterval: 15_000,
   });
+  useExecutionLiveInvalidation();
+  const pendingApprovals = useQuery({
+    queryKey: ["pending-approvals"],
+    queryFn: () => listApprovals({ status: "pending" }),
+    refetchInterval: pollInterval(status),
+  });
+  const pendingCount = pendingApprovals.data?.items.length ?? 0;
 
   const apiState = health.isPending
     ? "checking"
@@ -60,6 +69,15 @@ export function Layout() {
             >
               <Icon className="h-4 w-4" />
               {label}
+              {label === "Executions" && pendingCount > 0 ? (
+                <Badge
+                  variant="destructive"
+                  className="ml-auto"
+                  data-testid="pending-approvals-count"
+                >
+                  {pendingCount}
+                </Badge>
+              ) : null}
             </NavLink>
           ))}
         </nav>
