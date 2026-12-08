@@ -160,6 +160,10 @@ pub struct AppState {
     /// AGT-05: exact-payload approvals + explicit permissions.
     /// `None` makes `/approvals` return 503.
     approvals: Option<Arc<dyn ApprovalRepository>>,
+    /// AUT-03: workflow definitions + runs (Postgres repository;
+    /// execution happens in the worker's workflow scheduler).
+    /// `None` makes `/workflows` return 503.
+    workflows: Option<Arc<ishtar_scheduler::PgWorkflowRepository>>,
 }
 
 impl AppState {
@@ -201,6 +205,7 @@ impl AppState {
             mcp_gateway: None,
             tasks: None,
             approvals: None,
+            workflows: None,
         }
     }
 
@@ -269,6 +274,15 @@ impl AppState {
     /// Wire the AGT-05 approval repository.
     pub fn with_approvals(mut self, approvals: Arc<dyn ApprovalRepository>) -> Self {
         self.approvals = Some(approvals);
+        self
+    }
+
+    /// Wire the AUT-03 workflow repository.
+    pub fn with_workflows(
+        mut self,
+        workflows: Arc<ishtar_scheduler::PgWorkflowRepository>,
+    ) -> Self {
+        self.workflows = Some(workflows);
         self
     }
 
@@ -421,6 +435,11 @@ impl AppState {
     /// The MCP tool gateway, when wired (AGT-03).
     pub fn mcp_gateway(&self) -> Option<Arc<McpToolGateway>> {
         self.mcp_gateway.clone()
+    }
+
+    /// The AUT-03 workflow repository, when wired.
+    pub fn workflows(&self) -> Option<Arc<ishtar_scheduler::PgWorkflowRepository>> {
+        self.workflows.clone()
     }
 
     /// The artifact upload/version/read use case (COR-06).

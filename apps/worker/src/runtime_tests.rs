@@ -11,9 +11,11 @@ use ishtar_core::ports::{
     CreateGatewaySession, GatewayError, GatewayEvent, GatewayEventKind, GatewayHealth,
     GatewayMessage, GatewayPrompt, GatewaySession, InstructionEntry, ModelGateway, ModelSummary,
     PromptReceipt, ProviderSummary, SkillLookup, SkillRepoError, SkillRepository, SkillSummary,
+    ToolRepository,
 };
 use ishtar_database::{
     MIGRATOR, PgExecutionRepository, PgProjectRepository, PgTaskRepository, PgToolCallRepository,
+    PgToolRepository,
 };
 use ishtar_domain::task::{ExecutionStatus, NewTask, TaskStatus, ToolCallStatus};
 use ishtar_events::EventBus;
@@ -153,6 +155,12 @@ impl SkillRepository for NoopSkills {
 
 fn shared(pool: &PgPool, gateway: Arc<FakeGateway>) -> WorkerShared {
     let bus = EventBus::new();
+    let tools = Arc::new(
+        ishtar_tools::build_registry(ishtar_tools::ToolDeps::unavailable(
+            std::env::temp_dir().join(format!("ishtar-worker-test-{}", Uuid::now_v7())),
+        ))
+        .unwrap(),
+    );
     WorkerShared {
         pool: pool.clone(),
         bus: bus.clone(),
@@ -164,6 +172,8 @@ fn shared(pool: &PgPool, gateway: Arc<FakeGateway>) -> WorkerShared {
         signer: None,
         projects: Arc::new(PgProjectRepository::new(pool.clone(), bus.clone())),
         registry: ExecutionRegistry::new(),
+        tools,
+        tool_repo: Arc::new(PgToolRepository::new(pool.clone())) as Arc<dyn ToolRepository>,
     }
 }
 
@@ -623,6 +633,91 @@ async fn interrupt_remaining_forces_worker_shutdown_and_preserves_terminal(pool:
     let done_execution = executions.get(done_execution.id).await.unwrap().unwrap();
     assert_eq!(done_execution.status, ExecutionStatus::Succeeded);
     assert!(done_execution.error.is_none());
+}
+
+#[sqlx::test]
+async fn worker_executes_workflow_agent_step_end_to_end(pool: PgPool) {
+    MIGRATOR.run(&pool).await.unwrap();
+    let agent_id = insert_agent(&pool).await;
+
+    // Workflow: agent step (executed by the normal task loops as a
+    // child task) followed by a notify step.
+    let workflows = ishtar_scheduler::PgWorkflowRepository::new(pool.clone(), EventBus::new());
+    let workflow = workflows
+        .create(
+            ishtar_scheduler::NewWorkflow {
+                project_id: None,
+                name: "Pipe".to_owned(),
+                description: None,
+                definition: json!({"version": 1, "steps": [
+                    {"id": "a", "type": "agent", "agent_id": agent_id, "objective": "Produce the thing"},
+                    {"id": "n", "type": "notify", "message": "done", "depends_on": ["a"]},
+                ]}),
+            },
+            Utc::now(),
+        )
+        .await
+        .unwrap();
+    let run = workflows
+        .create_run(workflow.id, None, Utc::now())
+        .await
+        .unwrap();
+    let parent_id = run.task_id.unwrap();
+
+    let script = vec![
+        ev(GatewayEventKind::ExecutionStarted, json!({})),
+        ev(GatewayEventKind::TextDelta, json!({"delta": "Done."})),
+        ev(GatewayEventKind::ExecutionSucceeded, json!({})),
+    ];
+    let shared = shared(&pool, FakeGateway::new(script));
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let worker = tokio::spawn(run_worker(shared, shutdown.clone()));
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    let final_run = loop {
+        let current = workflows.get_run(run.id).await.unwrap().unwrap();
+        if current.status == "succeeded"
+            || current.status == "failed"
+            || current.status == "cancelled"
+        {
+            break current;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "workflow run did not finish in time; last status {} checkpoint {}",
+            current.status,
+            current.checkpoint
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    };
+    assert_eq!(final_run.status, "succeeded", "{final_run:?}");
+
+    let child: (Uuid, String) =
+        sqlx::query_as("SELECT id, status FROM tasks WHERE idempotency_key = $1")
+            .bind(format!("workflow:{}:a", run.id))
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(child.1, "COMPLETED");
+    let parent_status: String = sqlx::query_scalar("SELECT status FROM tasks WHERE id = $1")
+        .bind(parent_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(parent_status, "COMPLETED");
+    let notified: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM events WHERE type = 'workflow.notified'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(notified, 1);
+
+    shutdown.store(true, Ordering::SeqCst);
+    let joined = tokio::time::timeout(std::time::Duration::from_secs(15), worker).await;
+    assert!(
+        joined.is_ok(),
+        "worker should shut down cleanly after preset signal"
+    );
 }
 
 #[sqlx::test]

@@ -14,11 +14,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
+use ishtar_core::permission::InstancePolicy;
 use ishtar_core::ports::ProjectRepository;
-use ishtar_core::ports::{MemoryPort, MemoryRetrievalRepository, ModelGateway, SkillRepository};
+use ishtar_core::ports::{
+    ApprovalRepository, MemoryPort, MemoryRetrievalRepository, ModelGateway, PermissionRepository,
+    SkillRepository, ToolRepository,
+};
 use ishtar_database::{
-    PgExecutionRepository, PgProjectRepository, PgTaskRepository, PgToolCallRepository,
-    PgToolRepository, PgWorkerHeartbeatRepository,
+    PgApprovalRepository, PgExecutionRepository, PgPermissionRepository, PgProjectRepository,
+    PgTaskRepository, PgToolCallRepository, PgToolRepository, PgWorkerHeartbeatRepository,
 };
 use ishtar_domain::task::{ExecutionStatus, Task, TaskStatus};
 use ishtar_events::EventBus;
@@ -27,7 +31,7 @@ use ishtar_orchestrator::{
     PgTaskTransitionPort, PgToolCallSink, RunTaskRequest, RunnerDeps, interrupt_execution,
     run_claimed_task,
 };
-use ishtar_scheduler::PgScheduleRepository;
+use ishtar_scheduler::{PgScheduleRepository, PgWorkflowRepository};
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
 use uuid::Uuid;
@@ -85,6 +89,10 @@ const CANCEL_WATCH_INTERVAL: Duration = Duration::from_millis(500);
 const CLAIM_POLL_INTERVAL: Duration = Duration::from_millis(500);
 /// Scheduler claiming cadence (due scheduled jobs + retries).
 const SCHEDULER_INTERVAL: Duration = Duration::from_secs(5);
+/// Workflow claiming + reconciliation cadence (AUT-03): claim
+/// pending runs, then reconcile running/waiting runs (agent-child
+/// waits and approval decisions are picked up within ~1 s).
+const WORKFLOW_INTERVAL: Duration = Duration::from_secs(1);
 /// Worker heartbeat cadence.
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(10);
 /// Graceful-shutdown drain budget before remaining executions are
@@ -149,6 +157,10 @@ pub struct WorkerShared {
     pub signer: Option<ishtar_mcp::TokenSigner>,
     pub projects: Arc<PgProjectRepository>,
     pub registry: ExecutionRegistry,
+    /// AUT-03: in-code tool registry for workflow `tool` steps.
+    pub tools: Arc<ishtar_tools::ToolRegistry>,
+    /// AUT-03: tool projection/assignments for workflow tool checks.
+    pub tool_repo: Arc<dyn ToolRepository>,
 }
 
 /// Run the worker until `shutdown` is set: task loops (concurrency
@@ -206,6 +218,13 @@ pub async fn run_worker(shared: WorkerShared, shutdown: Arc<AtomicBool>) -> Stri
         let shutdown = shutdown.clone();
         loops.spawn(async move {
             scheduler_loop(shared, shutdown).await;
+        });
+    }
+    {
+        let shared = shared.clone();
+        let shutdown = shutdown.clone();
+        loops.spawn(async move {
+            workflow_loop(shared, shutdown).await;
         });
     }
     for worker_index in 0..concurrency {
@@ -317,6 +336,86 @@ async fn scheduler_loop(shared: WorkerShared, shutdown: Arc<AtomicBool>) {
             }
         }
         sleep_or_shutdown(SCHEDULER_INTERVAL, &shutdown).await;
+    }
+}
+
+/// AUT-03 workflow loop: claim `pending` runs and execute one
+/// sequential pass each, then reconcile `running` /
+/// `waiting_approval` runs (agent-child completion, approval
+/// decisions/expiry — including approvals expired lazily by the
+/// executor's reads, and F1-failed parents — and restart recovery
+/// of runs a previous worker left mid-step). Per-run advisory
+/// locking in the executor makes concurrent passes safe; agent
+/// children themselves are executed by the normal task loops.
+/// Instance policy ceilings shared with `apps/api` (no invented
+/// policy file; env lists + `ISHTAR_SHELL_ENABLED`, though
+/// `shell.exec` is rejected for workflows regardless).
+fn instance_policy_from_env() -> InstancePolicy {
+    fn list(name: &str) -> Vec<String> {
+        std::env::var(name)
+            .ok()
+            .map(|raw| {
+                raw.split([',', ' '])
+                    .map(str::trim)
+                    .filter(|item| !item.is_empty())
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+    let bool_env = |name: &str| {
+        std::env::var(name)
+            .ok()
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("true") || v.trim() == "1")
+    };
+    InstancePolicy {
+        shell_enabled: bool_env("ISHTAR_SHELL_ENABLED"),
+        denied_tools: list("ISHTAR_DENIED_TOOLS"),
+        approval_required: list("ISHTAR_APPROVAL_REQUIRED"),
+        denied: list("ISHTAR_DENIED"),
+        allow: list("ISHTAR_ALLOW"),
+        external_message_grants: list("ISHTAR_EXTERNAL_MESSAGE_GRANTS"),
+    }
+}
+
+async fn workflow_loop(shared: WorkerShared, shutdown: Arc<AtomicBool>) {
+    let workflows = PgWorkflowRepository::new(shared.pool.clone(), shared.bus.clone())
+        .with_executor_deps(
+            shared.tools.clone(),
+            shared.tool_repo.clone(),
+            Arc::new(PgApprovalRepository::new(
+                shared.pool.clone(),
+                shared.bus.clone(),
+            )) as Arc<dyn ApprovalRepository>,
+            Arc::new(PgPermissionRepository::new(shared.pool.clone()))
+                as Arc<dyn PermissionRepository>,
+            instance_policy_from_env(),
+        );
+    while !shutdown.load(Ordering::SeqCst) {
+        for _ in 0..5 {
+            match workflows.claim_next_run(Utc::now()).await {
+                Ok(Some(run)) => {
+                    if let Err(error) = workflows.execute_run(run.id, Utc::now()).await {
+                        tracing::error!(run_id = %run.id, error = %error, "workflow execution failed");
+                    }
+                }
+                Ok(None) => break,
+                Err(error) => {
+                    tracing::error!(error = %error, "workflow claiming failed");
+                    break;
+                }
+            }
+        }
+        match workflows.reconcile_runs(Utc::now(), 20).await {
+            Ok(changed) if changed > 0 => {
+                tracing::info!(changed, "reconciled workflow runs");
+            }
+            Ok(_) => {}
+            Err(error) => {
+                tracing::error!(error = %error, "workflow reconciliation failed");
+            }
+        }
+        sleep_or_shutdown(WORKFLOW_INTERVAL, &shutdown).await;
     }
 }
 
