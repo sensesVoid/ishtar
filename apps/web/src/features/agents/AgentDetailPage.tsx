@@ -275,14 +275,14 @@ export function AgentDetailPage({ agentId: agentIdProp }: AgentDetailPageProps =
                   data-testid="agent-version"
                   className="space-y-1 py-2 text-sm"
                 >
-                  <p className="flex flex-wrap items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
                     <span className="font-mono font-medium">v{snapshot.version}</span>
                     <span className="font-medium">{snapshot.snapshot.name}</span>
                     <Badge variant="outline">{snapshot.snapshot.status}</Badge>
                     <span className="text-muted-foreground">
                       {formatTime(snapshot.created_at)}
                     </span>
-                  </p>
+                  </div>
                   <p className="text-muted-foreground">
                     {snapshot.snapshot.instructions}
                   </p>

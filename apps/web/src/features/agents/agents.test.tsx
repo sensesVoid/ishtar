@@ -768,6 +768,26 @@ describe("AgentDetailPage", () => {
     expect(versions[0]).toHaveTextContent(/First draft instructions\./);
   });
 
+  it("renders version rows without invalid p>div nesting (Badge renders a div)", async () => {
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+    installHandlers();
+    renderWithProviders(<AgentDetailPage agentId={AGENT_ID} />);
+
+    const versions = await screen.findAllByTestId("agent-version");
+    expect(versions.length).toBeGreaterThan(0);
+    for (const row of versions) {
+      // No <p> may contain a <div> descendant (invalid HTML nesting;
+      // React warns "<div> cannot be a descendant of <p>").
+      expect(row.querySelectorAll("p div")).toHaveLength(0);
+    }
+    const nestingWarnings = consoleError.mock.calls.filter((args) =>
+      args.some(
+        (arg) => typeof arg === "string" && arg.includes("cannot be a descendant of <p>"),
+      ),
+    );
+    expect(nestingWarnings).toHaveLength(0);
+  });
+
   it("blocks save while a stored retired skill ref is present until removed", async () => {
     const user = userEvent.setup();
     installHandlers({
