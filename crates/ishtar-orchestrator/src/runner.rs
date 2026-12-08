@@ -1128,6 +1128,7 @@ async fn consume_until_terminal(args: ConsumeArgs<'_>) -> Terminal {
                     object.insert("artifacts".to_owned(), json!(artifact_ids));
                     object.insert("artifact_ids".to_owned(), json!(artifact_ids));
                     object.insert("usage".to_owned(), outcome.usage.clone());
+                    object.insert("summary".to_owned(), json!(outcome.final_summary));
                 }
             }
             if !is_duplicate_tool_start && !is_duplicate_approval_requested {

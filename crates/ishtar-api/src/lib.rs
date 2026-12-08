@@ -19,7 +19,7 @@ use tracing_subscriber::prelude::*;
 
 use crate::routes::{
     agents, approvals, artifacts, events, generative, health, memories, messages, models, projects,
-    sessions, tasks, tools,
+    sessions, tasks, tools, workflows,
 };
 
 /// Build the API router.
@@ -138,6 +138,27 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/tasks/{id}/retry", post(tasks::retry))
         .route("/api/v1/tasks/{id}/events", get(tasks::events))
         .route("/api/v1/tasks/{id}/executions", get(tasks::executions))
+        // AUT-03: workflows + runs. Run creation only persists the
+        // run (202); the worker scheduler executes it.
+        .route(
+            "/api/v1/workflows",
+            get(workflows::list).post(workflows::create),
+        )
+        .route(
+            "/api/v1/workflows/{id}",
+            get(workflows::get).put(workflows::update),
+        )
+        .route("/api/v1/workflows/{id}/run", post(workflows::run))
+        .route("/api/v1/workflows/{id}/runs", get(workflows::list_runs))
+        .route("/api/v1/workflow-runs/{id}", get(workflows::get_run))
+        .route(
+            "/api/v1/workflow-runs/{id}/cancel",
+            post(workflows::cancel_run),
+        )
+        .route(
+            "/api/v1/workflow-runs/{id}/retry",
+            post(workflows::retry_run),
+        )
         .route("/api/v1/executions/{id}", get(tasks::execution))
         .route("/api/v1/executions/{id}/tool-calls", get(tasks::tool_calls))
         .layer(middleware::from_fn_with_state(

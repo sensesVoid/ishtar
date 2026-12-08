@@ -177,6 +177,9 @@ async fn main() -> anyhow::Result<()> {
         signer,
         projects: projects.clone(),
         registry: runtime::ExecutionRegistry::new(),
+        tools: tool_registry.clone(),
+        tool_repo: Arc::new(PgToolRepository::new(pool.clone()))
+            as Arc<dyn ishtar_core::ports::ToolRepository>,
     };
 
     let shutdown = Arc::new(AtomicBool::new(false));

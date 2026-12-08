@@ -1257,6 +1257,7 @@ dependencies = [
  "ishtar-openui",
  "ishtar-orchestrator",
  "ishtar-protocol",
+ "ishtar-scheduler",
  "ishtar-tools",
  "serde",
  "serde_json",
@@ -1440,12 +1441,16 @@ dependencies = [
 name = "ishtar-scheduler"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "chrono",
  "chrono-tz",
  "cron",
  "ishtar-core",
+ "ishtar-database",
+ "ishtar-domain",
  "ishtar-events",
  "ishtar-protocol",
+ "ishtar-tools",
  "serde",
  "serde_json",
  "sqlx",
@@ -1474,6 +1479,7 @@ dependencies = [
  "ishtar-models",
  "ishtar-orchestrator",
  "ishtar-protocol",
+ "ishtar-scheduler",
  "ishtar-tools",
  "serde_json",
  "sqlx",

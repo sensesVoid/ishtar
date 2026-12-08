@@ -245,16 +245,31 @@ async fn main() -> anyhow::Result<()> {
     let instance_policy = instance_policy_from_env();
     let mcp_gateway = Arc::new(
         ishtar_mcp::McpToolGateway::new(
-            tool_registry,
+            tool_registry.clone(),
             Arc::new(PgToolRepository::new(pool.clone())),
             mcp_signer,
         )
         .with_agents(Arc::new(PgAgentRepository::new(pool.clone(), bus.clone())))
         .with_approvals(approvals_repo.clone(), approval_tasks.clone())
-        .with_permissions(permissions_repo)
+        .with_permissions(permissions_repo.clone())
         .with_instance_policy(instance_policy.clone()),
     );
     state = state.with_approvals(approvals_repo.clone());
+    // AUT-03: workflow definitions + runs over Postgres. Executor
+    // deps are wired so definition-time tool policy (registered /
+    // enabled / assigned / low-risk) is enforced on create/update;
+    // execution itself happens in the worker's workflow scheduler,
+    // never synchronously in the API.
+    let workflows_repo = Arc::new(
+        ishtar_scheduler::PgWorkflowRepository::new(pool.clone(), bus.clone()).with_executor_deps(
+            tool_registry.clone(),
+            tool_repo.clone(),
+            approvals_repo.clone(),
+            permissions_repo.clone(),
+            instance_policy.clone(),
+        ),
+    );
+    state = state.with_workflows(workflows_repo);
     state = state.with_mcp_gateway(mcp_gateway.clone());
     tracing::info!(
         "{}",

@@ -21,6 +21,7 @@ ishtar-openui = { path = "../ishtar-openui" }
 ishtar-orchestrator = { path = "../ishtar-orchestrator" }
 ishtar-tools = { path = "../ishtar-tools" }
 ishtar-protocol = { path = "../ishtar-protocol" }
+ishtar-scheduler = { path = "../ishtar-scheduler" }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
