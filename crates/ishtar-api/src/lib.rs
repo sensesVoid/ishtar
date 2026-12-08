@@ -17,7 +17,7 @@ use tracing_subscriber::prelude::*;
 
 use crate::routes::{
     agents, approvals, artifacts, events, generative, health, memories, messages, models, projects,
-    sessions, tasks,
+    sessions, tasks, tools,
 };
 
 /// Build the API router.
@@ -117,6 +117,12 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/agents/{id}", get(agents::get).put(agents::update))
         .route("/api/v1/agents/{id}/status", post(agents::set_status))
         .route("/api/v1/agents/{id}/versions", get(agents::versions))
+        // AGT-07: tool registry projection + per-agent assignments.
+        .route("/api/v1/tools", get(tools::list_tools))
+        .route(
+            "/api/v1/agents/{id}/tools",
+            get(tools::list_agent_tools).put(tools::replace_agent_tools),
+        )
         // AGT-05: permission engine + exact-payload approvals.
         .route("/api/v1/approvals", get(approvals::list))
         .route("/api/v1/approvals/{id}", get(approvals::get))

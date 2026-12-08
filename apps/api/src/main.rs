@@ -10,7 +10,7 @@ use ishtar_core::config::{Environment, Settings};
 use ishtar_core::permission::InstancePolicy;
 use ishtar_core::ports::{
     ApprovedMemoryWriter, ArtifactCreator, MemoryPort, MemoryRetrievalRepository, MemoryWritePort,
-    ModelGateway, ProjectRepository, Readiness, SkillRepository,
+    ModelGateway, ProjectRepository, Readiness, SkillRepository, ToolRepository,
 };
 use ishtar_core::services::MemoryAdminService;
 use ishtar_database::{
@@ -209,12 +209,14 @@ async fn main() -> anyhow::Result<()> {
         };
     let tool_registry =
         Arc::new(build_registry(tool_deps).context("failed to register built-in tools")?);
-    let tool_repo = PgToolRepository::new(pool.clone());
-    let synced = sync_registry(&tool_repo, &tool_registry)
+    let tool_repo: Arc<dyn ToolRepository> = Arc::new(PgToolRepository::new(pool.clone()));
+    let synced = sync_registry(&*tool_repo, &tool_registry)
         .await
         .context("failed to project the tool registry into Postgres")?;
     tracing::info!(tools = synced.len(), "registered built-in tools");
-    state = state.with_tools(tool_registry.clone());
+    state = state
+        .with_tools(tool_registry.clone())
+        .with_tool_repository(tool_repo.clone());
 
     // AGT-03: mount the ISHTAR MCP tool gateway at /mcp. The signer
     // key comes from ISHTAR_MCP_TOKEN_KEY, falling back to the instance

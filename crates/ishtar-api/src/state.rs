@@ -18,7 +18,7 @@ use ishtar_core::config::Settings;
 use ishtar_core::ports::{
     ApprovalRepository, ArtifactCreator, AuditRepository, EventStore, GenerativeUi, MemoryPort,
     MemoryRetrievalRepository, MessageRepository, ModelGateway, ProjectRepository,
-    SessionRepository,
+    SessionRepository, ToolRepository,
 };
 use ishtar_core::services::{
     ActionRateRegistry, ChatService, EventOnlyAuditRepository, GenerativeActionService,
@@ -137,6 +137,11 @@ pub struct AppState {
     /// execution gate; no HTTP route dispatches tools yet.
     /// `None` in composition roots/tests that do not wire tools.
     tools: Option<Arc<ToolRegistry>>,
+    /// AGT-07: the Postgres tool-registry projection + `agent_tools`
+    /// assignment port behind `GET /tools` and the per-agent tool
+    /// assignment routes (the AGT-02 port doc reserves these rows for
+    /// UI/assignment). `None` makes those routes return 503.
+    tool_repo: Option<Arc<dyn ToolRepository>>,
     /// AGT-03: the ISHTAR MCP tool gateway served at `/mcp` (its own
     /// bearer check inside `ishtar-mcp`; the API auth middleware
     /// exempts the path). `None` leaves `/mcp` unmounted.
@@ -186,6 +191,7 @@ impl AppState {
             memory_admin: None,
             agents: None,
             tools: None,
+            tool_repo: None,
             mcp_gateway: None,
             tasks: None,
             approvals: None,
@@ -237,6 +243,14 @@ impl AppState {
     /// dispatch still requires assignment + policy (AGT-03/05).
     pub fn with_tools(mut self, registry: Arc<ToolRegistry>) -> Self {
         self.tools = Some(registry);
+        self
+    }
+
+    /// Wire the tool registry projection + assignment repository
+    /// (AGT-07). The composition root passes the same
+    /// `PgToolRepository` it syncs the in-code registry into.
+    pub fn with_tool_repository(mut self, repo: Arc<dyn ToolRepository>) -> Self {
+        self.tool_repo = Some(repo);
         self
     }
 
@@ -381,6 +395,11 @@ impl AppState {
     /// The tool registry, when wired (AGT-02).
     pub fn tools(&self) -> Option<Arc<ToolRegistry>> {
         self.tools.clone()
+    }
+
+    /// The tool projection/assignment repository, when wired (AGT-07).
+    pub fn tool_repo(&self) -> Option<Arc<dyn ToolRepository>> {
+        self.tool_repo.clone()
     }
 
     /// The AGT-04 task service, when wired.
