@@ -16,13 +16,14 @@ use ishtar_artifacts::{ArtifactService, FsBlobStore};
 use ishtar_core::config::Settings;
 use ishtar_core::ports::{
     CreateGatewaySession, GatewayError, GatewayEvent, GatewayEventKind, GatewayHealth,
-    GatewayMessage, GatewayPrompt, GatewaySession, InstructionEntry, ModelGateway, ModelSummary,
-    PromptReceipt, ProviderSummary,
+    GatewayMessage, GatewayPrompt, GatewaySession, InstructionEntry, MessageRepository,
+    MirroredMessage, MirroredPart, ModelGateway, ModelSummary, PromptReceipt, ProviderSummary,
 };
 use ishtar_database::{
     MIGRATOR, PgArtifactRepository, PgMessageRepository, PgProjectRepository, PgReadiness,
     PgSessionRepository,
 };
+use ishtar_domain::message::{MessageRole, MessageStatus, OutputMode, PartType};
 use ishtar_events::{EventBus, PgEventStore};
 use serde_json::{Value, json};
 use sqlx::PgPool;
@@ -1201,13 +1202,46 @@ async fn openui_prompt_composes_registry_prompt_and_stores_validated_part(pool: 
 
     stream_openui_turn(&gateway, &opencode_id, OPENUI_DASHBOARD).await;
 
-    let items = wait_for_messages(&app, &session_id, |items| {
+    wait_for_messages(&app, &session_id, |items| {
         assistants(items).iter().any(|a| {
             a["status"] == "completed"
                 && openui_part(a).is_some_and(|part| part["metadata"]["parse_status"] == "ok")
         })
     })
     .await;
+
+    // The `ExecutionSucceeded` mirror races the read below: replay the
+    // gateway projection deterministically after finalization (the same
+    // mirror the consumer performs) so the assertions cannot pass
+    // merely by winning that race.
+    let mirror_repo = PgMessageRepository::new(pool.clone(), EventBus::new());
+    mirror_repo
+        .mirror_message(
+            session_id.parse::<Uuid>().unwrap(),
+            MirroredMessage {
+                opencode_message_id: "msg_asst_ui".to_owned(),
+                role: MessageRole::Assistant,
+                status: MessageStatus::Completed,
+                model_provider: Some("opencode".to_owned()),
+                model_id: Some("m1".to_owned()),
+                attempt: 1,
+                content: json!({ "text": OPENUI_DASHBOARD }),
+                output_mode: OutputMode::Openui,
+                parts: vec![MirroredPart {
+                    part_type: PartType::Openui,
+                    content: json!({
+                        "text": OPENUI_DASHBOARD,
+                        "status": "completed",
+                        "source_ordinal": 0,
+                    }),
+                    metadata: json!({}),
+                }],
+            },
+        )
+        .await
+        .unwrap();
+    let items = get_messages(&app, &session_id).await;
+
     let found = assistants(&items);
     assert_eq!(found.len(), 1, "one assistant message: {items}");
     let assistant = &found[0];

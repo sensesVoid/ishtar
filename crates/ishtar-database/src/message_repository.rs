@@ -1226,6 +1226,40 @@ fn failed_payload(message: &Message, reason: &str, error: Option<&Value>) -> Val
     })
 }
 
+/// Content to store for a matched mirrored part. A mirror of an
+/// `openui` part carries no `registry_hash` (the gateway projection
+/// knows only the source text), so overwriting the matched row would
+/// drop the hash stamped on it at finalization when the mirror runs
+/// afterwards. Preserve the existing hash -- from content, falling
+/// back to metadata -- unless the mirror supplies one of its own.
+/// Other part types are stored unchanged.
+fn with_preserved_openui_registry_hash(existing: &MessagePart, mirrored: &MirroredPart) -> Value {
+    if mirrored.part_type != PartType::Openui {
+        return mirrored.content.clone();
+    }
+    let Value::Object(mut object) = mirrored.content.clone() else {
+        return mirrored.content.clone();
+    };
+    if object
+        .get("registry_hash")
+        .and_then(Value::as_str)
+        .is_none()
+        && let Some(hash) = existing
+            .content
+            .get("registry_hash")
+            .and_then(Value::as_str)
+            .or_else(|| {
+                existing
+                    .metadata
+                    .get("registry_hash")
+                    .and_then(Value::as_str)
+            })
+    {
+        object.insert("registry_hash".to_owned(), json!(hash));
+    }
+    Value::Object(object)
+}
+
 /// Reconcile mirrored parts into the existing part rows: match by
 /// `(part_type, source_ordinal)` or tool identity where possible, update
 /// matched rows with the authoritative content, insert the rest at the
@@ -1243,11 +1277,12 @@ async fn reconcile_parts(
         let candidate = find_mirror_candidate(&current, mirrored, &matched);
         match candidate {
             Some(existing) => {
+                let content = with_preserved_openui_registry_hash(existing, mirrored);
                 let row = sqlx::query_as::<_, PartRow>(&format!(
                     "UPDATE message_parts SET content = $2 WHERE id = $1 RETURNING {PART_COLUMNS}"
                 ))
                 .bind(existing.id)
-                .bind(&mirrored.content)
+                .bind(&content)
                 .fetch_one(&mut *tx)
                 .await
                 .map_err(db_err)?;
@@ -1322,4 +1357,116 @@ fn find_mirror_candidate<'a>(
         return candidates.first().copied();
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn existing_part(part_type: PartType, content: Value, metadata: Value) -> MessagePart {
+        MessagePart {
+            id: Uuid::now_v7(),
+            message_id: Uuid::now_v7(),
+            ordinal: 0,
+            part_type,
+            content,
+            metadata,
+            created_at: Utc::now(),
+        }
+    }
+
+    fn mirrored_part(part_type: PartType, content: Value) -> MirroredPart {
+        MirroredPart {
+            part_type,
+            content,
+            metadata: json!({}),
+        }
+    }
+
+    #[test]
+    fn openui_mirror_preserves_existing_content_registry_hash() {
+        let existing = existing_part(
+            PartType::Openui,
+            json!({"text": "src", "registry_hash": "sha256:stamped"}),
+            json!({"registry_hash": "sha256:stamped"}),
+        );
+        let mirrored = mirrored_part(
+            PartType::Openui,
+            json!({"text": "src", "status": "completed", "source_ordinal": 0}),
+        );
+
+        let stored = with_preserved_openui_registry_hash(&existing, &mirrored);
+
+        assert_eq!(stored["registry_hash"], "sha256:stamped");
+        assert_eq!(stored["text"], "src");
+    }
+
+    #[test]
+    fn openui_mirror_falls_back_to_metadata_registry_hash() {
+        let existing = existing_part(
+            PartType::Openui,
+            json!({"text": "src"}),
+            json!({"registry_hash": "sha256:metadata"}),
+        );
+        let mirrored = mirrored_part(PartType::Openui, json!({"text": "src"}));
+
+        let stored = with_preserved_openui_registry_hash(&existing, &mirrored);
+
+        assert_eq!(stored["registry_hash"], "sha256:metadata");
+    }
+
+    #[test]
+    fn openui_mirror_keeps_newly_supplied_registry_hash() {
+        let existing = existing_part(
+            PartType::Openui,
+            json!({"text": "src", "registry_hash": "sha256:stamped"}),
+            json!({}),
+        );
+        let mirrored = mirrored_part(
+            PartType::Openui,
+            json!({"text": "src", "registry_hash": "sha256:new"}),
+        );
+
+        let stored = with_preserved_openui_registry_hash(&existing, &mirrored);
+
+        assert_eq!(stored["registry_hash"], "sha256:new");
+    }
+
+    #[test]
+    fn non_openui_mirror_is_stored_unchanged() {
+        let existing = existing_part(
+            PartType::Text,
+            json!({"text": "hi", "registry_hash": "sha256:stamped"}),
+            json!({}),
+        );
+        let mirrored = mirrored_part(PartType::Text, json!({"text": "hi"}));
+
+        let stored = with_preserved_openui_registry_hash(&existing, &mirrored);
+
+        assert_eq!(stored, json!({"text": "hi"}));
+    }
+
+    #[test]
+    fn openui_mirror_without_any_hash_stays_hashless() {
+        let existing = existing_part(PartType::Openui, json!({"text": "src"}), json!({}));
+        let mirrored = mirrored_part(PartType::Openui, json!({"text": "src"}));
+
+        let stored = with_preserved_openui_registry_hash(&existing, &mirrored);
+
+        assert_eq!(stored, json!({"text": "src"}));
+    }
+
+    #[test]
+    fn openui_mirror_with_non_object_content_is_stored_unchanged() {
+        let existing = existing_part(
+            PartType::Openui,
+            json!({"text": "src", "registry_hash": "sha256:stamped"}),
+            json!({}),
+        );
+        let mirrored = mirrored_part(PartType::Openui, json!("src"));
+
+        let stored = with_preserved_openui_registry_hash(&existing, &mirrored);
+
+        assert_eq!(stored, json!("src"));
+    }
 }
