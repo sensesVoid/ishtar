@@ -31,7 +31,7 @@ use ishtar_orchestrator::{
     PgTaskTransitionPort, PgToolCallSink, RunTaskRequest, RunnerDeps, interrupt_execution,
     run_claimed_task,
 };
-use ishtar_scheduler::{PgScheduleRepository, PgWorkflowRepository};
+use ishtar_scheduler::{PgRecoveryRepository, PgScheduleRepository, PgWorkflowRepository};
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
 use uuid::Uuid;
@@ -175,16 +175,22 @@ pub async fn run_worker(shared: WorkerShared, shutdown: Arc<AtomicBool>) -> Stri
     let started_at = Utc::now();
     tracing::info!(concurrency, worker_id = %worker_id, "ishtar-worker claiming loop starting");
 
-    // Worker-restart recovery: stale RUNNING + orphan executions are
-    // marked FAILED `worker_restarted`; never reset to CREATED; no
-    // processes are killed. `WAITING_APPROVAL` tasks are left to the
-    // API's F1 recovery. Linked scheduled runs are then synced so a
-    // recovered `worker_restarted` failure schedules its retry.
-    let tasks_repo = PgTaskRepository::new(shared.pool.clone(), shared.bus.clone());
-    match tasks_repo.recover_worker_restarted().await {
-        Ok(recovered) if recovered > 0 => {
+    // AUT-06 startup recovery: mark this worker's heartbeat live,
+    // then — only when no peer heartbeat is live — fail stale
+    // RUNNING tasks `worker_restarted` and interrupt their RUNNING
+    // executions; never reset to CREATED, never kill processes.
+    // `WAITING_APPROVAL` tasks are left to the API's F1 recovery.
+    // Linked scheduled runs are then synced so a recovered
+    // `worker_restarted` failure re-arms its retry per policy.
+    let recovery = PgRecoveryRepository::new(shared.pool.clone(), shared.bus.clone());
+    match recovery
+        .recover_on_startup(&worker_id, started_at, Utc::now())
+        .await
+    {
+        Ok(report) if report.failed_tasks > 0 => {
             tracing::warn!(
-                recovered,
+                failed_tasks = report.failed_tasks,
+                interrupted_executions = report.interrupted_executions,
                 "worker restart recovery marked stale running tasks failed"
             );
         }

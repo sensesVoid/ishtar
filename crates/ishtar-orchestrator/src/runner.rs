@@ -39,8 +39,9 @@ use tokio::sync::broadcast;
 use uuid::Uuid;
 
 use crate::events::{
-    EventContext, NewExecutionEvent, error_text, map_event, payload_delta, payload_final_text,
-    payload_tool_input, payload_tool_output, permission_request, tool_call_id, tool_key,
+    EventContext, NewExecutionEvent, error_text, map_event, message_part_event_key, payload_delta,
+    payload_final_text, payload_tool_input, payload_tool_output, permission_request, tool_call_id,
+    tool_key,
 };
 use crate::prompt::{PromptInput, compile_prompt, instruction_entries, skill_index};
 use crate::validation::{CapturedArtifact, ValidationInput, extract_artifacts, validate_execution};
@@ -1021,6 +1022,11 @@ async fn consume_until_terminal(args: ConsumeArgs<'_>) -> Terminal {
     let started_at = tokio::time::Instant::now();
     let mut started_tool_calls: HashSet<String> = HashSet::new();
     let mut counted_tool_calls: HashSet<String> = HashSet::new();
+    // AUT-06 reconnect replay dedupe: gateway event ids seen, plus
+    // message/part keys and terminal tool-call keys for redeliveries
+    // that arrive under fresh event ids.
+    let mut seen_gateway_event_ids: HashSet<String> = HashSet::new();
+    let mut seen_replay_keys: HashSet<String> = HashSet::new();
     let mut synthetic_call_counter = 0usize;
     let mut waiting_approval = false;
     let mut usage_totals: Map<String, Value> = Map::new();
@@ -1062,6 +1068,33 @@ async fn consume_until_terminal(args: ConsumeArgs<'_>) -> Terminal {
 
         // Filter to this execution's dedicated session.
         if event.session_id.as_deref() != Some(args.opencode_session_id) {
+            continue;
+        }
+
+        // AUT-06 duplicate replay after reconnect: ignore events
+        // already consumed, by gateway event id when present, else
+        // by message/part key (text/reasoning) or same-kind terminal
+        // tool-call key. Id-less events fall through untouched.
+        if let Some(event_id) = event.event_id.as_deref()
+            && !event_id.is_empty()
+            && !seen_gateway_event_ids.insert(event_id.to_owned())
+        {
+            continue;
+        }
+        let replay_key = message_part_event_key(&event.kind, &event.payload).or_else(|| {
+            if matches!(
+                event.kind,
+                GatewayEventKind::ToolSucceeded | GatewayEventKind::ToolFailed
+            ) {
+                tool_call_id(&event.payload)
+                    .map(|id| format!("tool-terminal:{:?}:{id}", event.kind))
+            } else {
+                None
+            }
+        });
+        if let Some(key) = replay_key
+            && !seen_replay_keys.insert(key)
+        {
             continue;
         }
 

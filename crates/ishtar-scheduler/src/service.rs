@@ -27,9 +27,11 @@
 //!   `enabled=true`, update crossing the end, enable attempt on a live
 //!   job, or advance-after-fire past the end). Repeating the operation on
 //!   an already-disabled/completed job emits no duplicate event.
-//! - Misfire policy execution (`skip`/`run_once`/`catch_up`) and retry
-//!   execution belong to AUT-02/AUT-06; here the fields are validated and
-//!   persisted (defaults `skip` and `{"max_attempts":3,"backoff_secs":60}`).
+//! - Misfire policy execution (`skip`/`run_once`/`catch_up`) is AUT-06
+//!   (see [`crate::misfire`]): a due backlog older than the 60s grace
+//!   is planned per policy in one claim transaction; within-grace due
+//!   occurrences keep the AUT-02 single-fire behaviour. Retry
+//!   execution is AUT-02 (`claim_due_retries`).
 
 use chrono::{DateTime, SecondsFormat, Utc};
 use ishtar_core::permission::scrub_execution_token;
@@ -982,7 +984,9 @@ impl PgScheduleRepository {
     /// nothing and preserves the existing `next_run_at`. Occurrences
     /// outside `[starts_at, ends_at)` never fire; an invalid
     /// cron/timezone is logged and skipped without affecting other
-    /// due jobs.
+    /// due jobs. A misfired backlog (oldest due occurrence more than
+    /// the 60s grace old; AUT-06) is handled whole per policy — see
+    /// [`crate::misfire`] — advancing strictly past `now`.
     pub async fn claim_due_scheduled(
         &self,
         now: DateTime<Utc>,
@@ -1006,11 +1010,9 @@ impl PgScheduleRepository {
             let sp = format!("aut02_claim_{index}");
             savepoint(&mut tx, &sp).await?;
             match self.claim_one_scheduled_in_tx(&mut tx, job, now).await {
-                Ok((claim, appended)) => {
+                Ok((claims, appended)) => {
                     release_savepoint(&mut tx, &sp).await?;
-                    if let Some(claim) = claim {
-                        claimed.push(claim);
-                    }
+                    claimed.extend(claims);
                     appended_all.extend(appended);
                 }
                 Err(error) => {
@@ -1030,15 +1032,15 @@ impl PgScheduleRepository {
         tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
         job: &ScheduledJob,
         now: DateTime<Utc>,
-    ) -> ScheduleResult<(Option<ClaimedScheduledJob>, Vec<AppendedEvent>)> {
+    ) -> ScheduleResult<(Vec<ClaimedScheduledJob>, Vec<AppendedEvent>)> {
         let Some(scheduled_for) = job.next_run_at else {
-            return Ok((None, Vec::new()));
+            return Ok((Vec::new(), Vec::new()));
         };
         let schedule = match CronSchedule::parse(&job.cron, &job.timezone) {
             Ok(schedule) => schedule,
             Err(error) => {
                 tracing::warn!(job_id = %job.id, error = %error, "invalid schedule on due job; skipping occurrence");
-                return Ok((None, Vec::new()));
+                return Ok((Vec::new(), Vec::new()));
             }
         };
 
@@ -1046,7 +1048,28 @@ impl PgScheduleRepository {
             && job.ends_at.is_none_or(|end| scheduled_for < end);
         if !in_window {
             let appended = advance_without_firing(tx, job, &schedule, scheduled_for, now).await?;
-            return Ok((None, appended));
+            return Ok((Vec::new(), appended));
+        }
+
+        // AUT-06 misfire backlog: when the oldest due occurrence is
+        // past the grace window, handle every due in-window
+        // occurrence per policy in this transaction instead of
+        // trickling one fire per claim cycle. Within-grace due jobs
+        // keep the AUT-02 single-fire path below unchanged.
+        let missed = crate::misfire::missed_occurrences(
+            &schedule,
+            scheduled_for,
+            now,
+            job.starts_at,
+            job.ends_at,
+        );
+        if missed
+            .first()
+            .is_some_and(|oldest| crate::misfire::is_misfired(*oldest, now))
+        {
+            return self
+                .claim_misfired_in_tx(tx, job, &schedule, &missed, now)
+                .await;
         }
 
         let key = scheduled_task_idempotency_key(job.id, scheduled_for);
@@ -1101,14 +1124,14 @@ impl PgScheduleRepository {
                 (None, None) => unreachable!("replay branch requires an existing side"),
             };
             return Ok((
-                Some(ClaimedScheduledJob {
+                vec![ClaimedScheduledJob {
                     job_run_id: run_id,
                     job_id: job.id,
                     task_id,
                     scheduled_for,
                     attempt: 1,
                     created_task,
-                }),
+                }],
                 appended,
             ));
         }
@@ -1164,16 +1187,114 @@ impl PgScheduleRepository {
             appended.push(append_event(tx, "schedule.completed", &updated_job).await?);
         }
         Ok((
-            Some(ClaimedScheduledJob {
+            vec![ClaimedScheduledJob {
                 job_run_id: run_id,
                 job_id: job.id,
                 task_id,
                 scheduled_for,
                 attempt: 1,
                 created_task: true,
-            }),
+            }],
             appended,
         ))
+    }
+
+    /// AUT-06 misfire handling for one due job (already row-locked by
+    /// the batch `FOR UPDATE SKIP LOCKED` select, under the caller's
+    /// per-job savepoint): apply the job's policy to the whole missed
+    /// backlog, then advance strictly past `now`. Run occurrences
+    /// reuse the AUT-02 idempotent task/run creation per occurrence
+    /// (existing sides are repaired/reused, never duplicated, and a
+    /// completed run is never overwritten); skipped occurrences get
+    /// a `skipped` run row preserving their `scheduled_for`, unless
+    /// a run/task already exists for them (replay), which is left
+    /// untouched. `schedule.triggered` fires per freshly created
+    /// occurrence; `schedule.completed` fires once when the window
+    /// end has passed.
+    async fn claim_misfired_in_tx(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        job: &ScheduledJob,
+        schedule: &CronSchedule,
+        missed: &[DateTime<Utc>],
+        now: DateTime<Utc>,
+    ) -> ScheduleResult<(Vec<ClaimedScheduledJob>, Vec<AppendedEvent>)> {
+        let policy = crate::misfire::MisfirePolicy::parse(&job.misfire_policy)
+            .unwrap_or(crate::misfire::MisfirePolicy::Skip);
+        let plan =
+            crate::misfire::plan_misfire(policy, missed, crate::misfire::max_catch_up_from_env());
+
+        let mut claimed: Vec<ClaimedScheduledJob> = Vec::new();
+        let mut fresh: Vec<ClaimedScheduledJob> = Vec::new();
+        let mut appended: Vec<AppendedEvent> = Vec::new();
+
+        for occurrence in &plan.run {
+            let (claim, task_created, was_fresh) =
+                ensure_scheduled_occurrence(tx, job, *occurrence).await?;
+            if task_created {
+                appended.push(
+                    append_raw_event(
+                        tx,
+                        "task.created",
+                        "task",
+                        claim.task_id,
+                        task_created_payload(job, claim.task_id),
+                    )
+                    .await?,
+                );
+            }
+            if was_fresh {
+                fresh.push(claim.clone());
+            }
+            claimed.push(claim);
+        }
+        for occurrence in &plan.skipped {
+            insert_misfired_skipped(tx, job, *occurrence, now).await?;
+        }
+
+        let expired = is_expired(job.ends_at, now);
+        let completed_transition = expired && job.enabled;
+        let enabled_after = job.enabled && !expired;
+        let next_run_at = if enabled_after {
+            window_next_run(schedule, job.starts_at, job.ends_at, now)
+        } else {
+            None
+        };
+        let last_run_at = claimed.last().map(|c| c.scheduled_for).or(job.last_run_at);
+        sqlx::query(
+            "UPDATE scheduled_jobs SET enabled = $2, next_run_at = $3, \
+             last_run_at = $4, updated_at = $5 WHERE id = $1",
+        )
+        .bind(job.id)
+        .bind(enabled_after)
+        .bind(next_run_at)
+        .bind(last_run_at)
+        .bind(now)
+        .execute(&mut **tx)
+        .await
+        .map_err(db_err)?;
+        let updated_job = fetch(tx, job.id).await?;
+
+        for occurrence_claim in &fresh {
+            let mut payload = event_payload(&updated_job);
+            if let Some(object) = payload.as_object_mut() {
+                object.insert(
+                    "scheduled_for".to_owned(),
+                    json!(occurrence_claim.scheduled_for),
+                );
+                object.insert("task_id".to_owned(), json!(occurrence_claim.task_id));
+                object.insert("job_run_id".to_owned(), json!(occurrence_claim.job_run_id));
+                object.insert("attempt".to_owned(), json!(1));
+            }
+            appended.push(
+                append_raw_event(tx, "schedule.triggered", "schedule", job.id, payload).await?,
+            );
+        }
+        if completed_transition {
+            appended.push(append_event(tx, "schedule.completed", &updated_job).await?);
+        }
+
+        Ok((claimed, appended))
     }
 
     /// Claim due failed runs for retry (`status = 'failed'` and
@@ -1829,6 +1950,126 @@ async fn release_savepoint(
         .execute(&mut **tx)
         .await
         .map_err(db_err)?;
+    Ok(())
+}
+
+/// Idempotently ensure the attempt-1 task + run for one schedulable
+/// occurrence (AUT-06 misfire path; mirrors the AUT-02 single-fire
+/// creation/replay rules per occurrence). Returns the claim, whether
+/// a task was newly created, and whether both sides were freshly
+/// created (the only case that emits `schedule.triggered`).
+async fn ensure_scheduled_occurrence(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    job: &ScheduledJob,
+    scheduled_for: DateTime<Utc>,
+) -> ScheduleResult<(ClaimedScheduledJob, bool, bool)> {
+    let key = scheduled_task_idempotency_key(job.id, scheduled_for);
+    let existing_task: Option<Uuid> =
+        sqlx::query_scalar("SELECT id FROM tasks WHERE idempotency_key = $1")
+            .bind(&key)
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(db_err)?;
+    let existing_run: Option<(Uuid, Option<Uuid>)> = sqlx::query_as(
+        "SELECT id, task_id FROM job_runs \
+         WHERE job_id = $1 AND scheduled_for = $2 AND attempt = 1",
+    )
+    .bind(job.id)
+    .bind(scheduled_for)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(db_err)?;
+
+    let (run_id, task_id, created_task, fresh) = match (existing_task, existing_run) {
+        (Some(task_id), Some((run_id, _))) => (run_id, task_id, false, false),
+        (Some(task_id), None) => {
+            let run_id = Uuid::now_v7();
+            insert_job_run(tx, run_id, job.id, scheduled_for, 1, task_id).await?;
+            (run_id, task_id, false, false)
+        }
+        (None, Some((run_id, _))) => {
+            let task_id = Uuid::now_v7();
+            insert_scheduled_task(tx, job, task_id, &key).await?;
+            sqlx::query("UPDATE job_runs SET task_id = $2 WHERE id = $1")
+                .bind(run_id)
+                .bind(task_id)
+                .execute(&mut **tx)
+                .await
+                .map_err(db_err)?;
+            (run_id, task_id, true, false)
+        }
+        (None, None) => {
+            let task_id = Uuid::now_v7();
+            let run_id = Uuid::now_v7();
+            insert_scheduled_task(tx, job, task_id, &key).await?;
+            insert_job_run(tx, run_id, job.id, scheduled_for, 1, task_id).await?;
+            (run_id, task_id, true, true)
+        }
+    };
+    Ok((
+        ClaimedScheduledJob {
+            job_run_id: run_id,
+            job_id: job.id,
+            task_id,
+            scheduled_for,
+            attempt: 1,
+            created_task,
+        },
+        created_task,
+        fresh,
+    ))
+}
+
+/// Record one misfired occurrence as `skipped` (AUT-06), preserving
+/// its `scheduled_for` evidence. Replay-safe: an existing run row
+/// (any status — e.g. an already-completed occurrence) is left
+/// untouched, and a lone existing task is repaired with its pending
+/// run instead of being orphaned by a skipped row.
+async fn insert_misfired_skipped(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    job: &ScheduledJob,
+    scheduled_for: DateTime<Utc>,
+    now: DateTime<Utc>,
+) -> ScheduleResult<()> {
+    let existing_run: Option<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM job_runs WHERE job_id = $1 AND scheduled_for = $2 AND attempt = 1",
+    )
+    .bind(job.id)
+    .bind(scheduled_for)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(db_err)?;
+    if existing_run.is_some() {
+        return Ok(());
+    }
+    let key = scheduled_task_idempotency_key(job.id, scheduled_for);
+    let existing_task: Option<Uuid> =
+        sqlx::query_scalar("SELECT id FROM tasks WHERE idempotency_key = $1")
+            .bind(&key)
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(db_err)?;
+    if let Some(task_id) = existing_task {
+        let run_id = Uuid::now_v7();
+        insert_job_run(tx, run_id, job.id, scheduled_for, 1, task_id).await?;
+        return Ok(());
+    }
+    let run_id = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO job_runs (id, job_id, task_id, scheduled_for, status, attempt, ended_at, error) \
+         VALUES ($1, $2, NULL, $3, 'skipped', 1, $4, $5)",
+    )
+    .bind(run_id)
+    .bind(job.id)
+    .bind(scheduled_for)
+    .bind(now)
+    .bind(json!({
+        "code": "misfire_skipped",
+        "message": "occurrence skipped by misfire policy",
+    }))
+    .execute(&mut **tx)
+    .await
+    .map_err(db_err)?;
     Ok(())
 }
 

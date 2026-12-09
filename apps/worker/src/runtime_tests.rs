@@ -358,14 +358,18 @@ async fn scheduled_task(pool: &PgPool, agent_id: Uuid) -> (Uuid, Uuid) {
     let mut input = NewScheduledJob::new(agent_id, "Tick", "* * * * *", "UTC", "Do the thing");
     input.success_criteria = json!({});
     input.budget = json!({});
-    let created_at = Utc::now();
+    // AUT-06: claim at the exact occurrence instant (on-time path).
+    // The previous relative-to-now setup created a multi-occurrence
+    // misfire backlog whose handling is policy-dependent; this
+    // helper only needs one scheduled task/run.
+    let reference: chrono::DateTime<Utc> = "2024-01-01T00:00:00Z".parse().unwrap();
     let job_id = PgScheduleRepository::new(pool.clone(), EventBus::new())
-        .create(input, created_at - ChronoDuration::minutes(2))
+        .create(input, reference)
         .await
         .unwrap()
         .id;
     let claimed = PgScheduleRepository::new(pool.clone(), EventBus::new())
-        .claim_due_scheduled(Utc::now(), 10)
+        .claim_due_scheduled(reference + ChronoDuration::minutes(1), 10)
         .await
         .unwrap();
     assert_eq!(claimed.len(), 1);
