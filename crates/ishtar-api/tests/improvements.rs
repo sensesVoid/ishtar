@@ -703,7 +703,7 @@ async fn eval_cases_crud_scrub_filter_and_migration_tail(pool: PgPool) {
         .fetch_one(&pool)
         .await
         .unwrap();
-    assert_eq!(tail, 17, "migration 0017 must be the applied tail");
+    assert_eq!(tail, 18, "migration 0018 must be the applied tail");
 
     let gateway = FakeGateway::new();
     let app = router(state(pool.clone(), FakeMemory::new(), gateway));

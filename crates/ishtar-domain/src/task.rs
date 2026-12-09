@@ -362,6 +362,14 @@ pub struct ToolCall {
     pub error: Option<Value>,
     /// OpenCode tool-call id, when the event carried one (merge key).
     pub opencode_call_id: Option<String>,
+    /// Owning MCP server name: `'ishtar'` for built-in gateway calls,
+    /// the configured external server name for EXT-03 calls.
+    #[serde(default = "default_server_name")]
+    pub server_name: String,
+}
+
+fn default_server_name() -> String {
+    "ishtar".to_owned()
 }
 
 #[cfg(test)]

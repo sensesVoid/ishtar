@@ -30,7 +30,9 @@ use ishtar_core::ports::{
 
 pub use memory::AuditedMemoryRemember;
 pub use task::UnavailableTaskStatusPort;
-pub use web::{MAX_WEB_FETCH_BYTES, ReqwestWebFetcher, UnavailableWebSearchProvider};
+pub use web::{
+    MAX_WEB_FETCH_BYTES, ReqwestWebFetcher, UnavailableWebSearchProvider, validate_public_url,
+};
 
 /// Stable keys of the twelve built-in tools, in registry (key) order.
 pub const BUILTIN_TOOL_KEYS: [&str; 12] = [

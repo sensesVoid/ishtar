@@ -13,12 +13,13 @@ pub mod args;
 pub mod builtins;
 pub mod registry;
 
-pub use builtins::web::MAX_WEB_FETCH_BYTES;
+pub use builtins::web::{MAX_WEB_FETCH_BYTES, validate_public_url};
 pub use builtins::{
     AuditedMemoryRemember, BUILTIN_TOOL_KEYS, ReqwestWebFetcher, ToolDeps,
     UnavailableTaskStatusPort, UnavailableWebSearchProvider, build_registry,
     project_workspace_root,
 };
 pub use registry::{
-    MAX_TOOL_ARGS_BYTES, MAX_TOOL_OUTPUT_BYTES, RegistryError, ToolRegistry, sync_registry,
+    MAX_TOOL_ARGS_BYTES, MAX_TOOL_OUTPUT_BYTES, RegistryError, ToolRegistry, cap_output,
+    sync_registry,
 };

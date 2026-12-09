@@ -26,7 +26,7 @@ use ishtar_core::services::{
     ProjectService, SessionService, new_action_rate_registry, new_in_flight_registry,
 };
 use ishtar_events::EventBus;
-use ishtar_mcp::McpToolGateway;
+use ishtar_mcp::{McpManager, McpToolGateway};
 use ishtar_openui::OpenUiContract;
 use ishtar_tools::ToolRegistry;
 
@@ -176,6 +176,10 @@ pub struct AppState {
     /// settings, plus the agent read model). `None` makes the
     /// config-version routes return 503.
     config_versions: Option<Arc<ConfigVersionService>>,
+    /// EXT-03: external MCP server manager (Postgres-backed
+    /// lifecycle + discovery + proxied calls through the gateway).
+    /// `None` makes the `/mcp/servers` routes return 503.
+    mcp_manager: Option<Arc<McpManager>>,
 }
 
 impl AppState {
@@ -221,6 +225,7 @@ impl AppState {
             schedules: None,
             improvements: None,
             config_versions: None,
+            mcp_manager: None,
         }
     }
 
@@ -315,6 +320,14 @@ impl AppState {
     /// plus the workflow/schedule restore ports.
     pub fn with_config_versions(mut self, service: Arc<ConfigVersionService>) -> Self {
         self.config_versions = Some(service);
+        self
+    }
+
+    /// Wire the EXT-03 external MCP server manager. The
+    /// composition root builds it from `PgMcpServerRepository` +
+    /// `PgToolRepository` and also hands it to the MCP gateway.
+    pub fn with_mcp_manager(mut self, manager: Arc<McpManager>) -> Self {
+        self.mcp_manager = Some(manager);
         self
     }
 
@@ -496,6 +509,11 @@ impl AppState {
     /// The EXT-02 config-version service, when wired.
     pub fn config_versions(&self) -> Option<Arc<ConfigVersionService>> {
         self.config_versions.clone()
+    }
+
+    /// The EXT-03 external MCP server manager, when wired.
+    pub fn mcp_manager(&self) -> Option<Arc<McpManager>> {
+        self.mcp_manager.clone()
     }
 
     /// The artifact upload/version/read use case (COR-06).

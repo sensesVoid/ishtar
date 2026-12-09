@@ -5,15 +5,25 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[[bin]]
+name = "ishtar-fake-mcp-server"
+path = "devtools/fake_mcp_server.rs"
+
 [dependencies]
 async-trait.workspace = true
 axum.workspace = true
 base64.workspace = true
 chrono.workspace = true
 hmac.workspace = true
+http.workspace = true
 ishtar-core = { path = "../ishtar-core" }
 ishtar-domain = { path = "../ishtar-domain" }
+ishtar-protocol = { path = "../ishtar-protocol" }
 ishtar-tools = { path = "../ishtar-tools" }
+jsonschema.workspace = true
+# rmcp 3.12's streamable-HTTP client is implemented for reqwest 0.13;
+# the alias keeps the transport's client type identical to rmcp's.
+reqwest013 = { package = "reqwest", version = "0.13", default-features = false, features = ["rustls", "json", "stream"] }
 rmcp.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -21,9 +31,13 @@ sha2.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
+url.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+ishtar-database = { path = "../ishtar-database" }
+ishtar-events = { path = "../ishtar-events" }
+sqlx.workspace = true
 tokio.workspace = true
 tower = { workspace = true, features = ["util"] }
 uuid.workspace = true

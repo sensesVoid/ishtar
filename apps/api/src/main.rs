@@ -9,16 +9,17 @@ use ishtar_artifacts::{ArtifactService, FsBlobStore};
 use ishtar_core::config::{Environment, Settings};
 use ishtar_core::permission::InstancePolicy;
 use ishtar_core::ports::{
-    AgentRepository, ApprovedMemoryWriter, ArtifactCreator, MemoryPort, MemoryRetrievalRepository,
-    MemoryWritePort, ModelGateway, ProjectRepository, Readiness, SkillRepository, ToolRepository,
+    AgentRepository, ApprovedMemoryWriter, ArtifactCreator, McpServerRepository, MemoryPort,
+    MemoryRetrievalRepository, MemoryWritePort, ModelGateway, ProjectRepository, Readiness,
+    SkillRepository, ToolRepository,
 };
 use ishtar_core::services::{ConfigVersionService, MemoryAdminService};
 use ishtar_database::{
     PgAgentRepository, PgApprovalRepository, PgApprovalTaskPort, PgArtifactRepository,
     PgAuditRepository, PgConfigVersionRepository, PgExecutionRepository, PgImprovementRepository,
-    PgMemoryAdminRepository, PgMemoryRetrievalRepository, PgMemoryScopeRepository,
-    PgMessageRepository, PgPermissionRepository, PgProjectRepository, PgReadiness,
-    PgSessionRepository, PgTaskRepository, PgTaskStatusPort, PgToolCallRepository,
+    PgMcpServerRepository, PgMemoryAdminRepository, PgMemoryRetrievalRepository,
+    PgMemoryScopeRepository, PgMessageRepository, PgPermissionRepository, PgProjectRepository,
+    PgReadiness, PgSessionRepository, PgTaskRepository, PgTaskStatusPort, PgToolCallRepository,
     PgToolRepository, migrate,
 };
 use ishtar_events::{EventBus, PgEventStore};
@@ -149,7 +150,7 @@ async fn main() -> anyhow::Result<()> {
         Arc::new(PgMessageRepository::new(pool.clone(), bus.clone())),
         gateway,
         artifacts.clone(),
-        events,
+        events.clone(),
         bus.clone(),
     )
     // GUI-04: dispatched generative actions write audit_logs rows
@@ -265,6 +266,32 @@ async fn main() -> anyhow::Result<()> {
         PgTaskRepository::new(pool.clone(), bus.clone()),
     ));
     let instance_policy = instance_policy_from_env();
+    // EXT-03: external MCP server management. Secret values resolve
+    // from ISHTAR_MCP_SECRET_* env vars only (no invented vault);
+    // stdio working dirs are restricted to ISHTAR_DATA_DIR/mcp plus
+    // any ISHTAR_MCP_PREAPPROVED_DIRS roots. Discovered tools join
+    // the gateway catalog but dispatch only after the same
+    // assignment + permission + approval + budget gate as built-ins.
+    let mcp_preapproved_dirs: Vec<std::path::PathBuf> =
+        std::env::var("ISHTAR_MCP_PREAPPROVED_DIRS")
+            .unwrap_or_default()
+            .split([';', ','])
+            .map(str::trim)
+            .filter(|dir| !dir.is_empty())
+            .map(std::path::PathBuf::from)
+            .collect();
+    let mcp_server_repo: Arc<dyn McpServerRepository> =
+        Arc::new(PgMcpServerRepository::new(pool.clone()));
+    let mcp_manager = Arc::new(
+        ishtar_mcp::McpManager::new(mcp_server_repo, tool_repo.clone(), data_dir.clone())
+            .with_events(events.clone())
+            .with_audit(Arc::new(PgAuditRepository::new(pool.clone(), bus.clone())))
+            .with_preapproved_dirs(mcp_preapproved_dirs),
+    );
+    if let Err(error) = mcp_manager.init().await {
+        tracing::warn!(error = %error, "failed to load discovered MCP tools; discovery can rebuild them");
+    }
+    ishtar_mcp::health::spawn_health_loop(mcp_manager.clone());
     let mcp_gateway = Arc::new(
         ishtar_mcp::McpToolGateway::new(
             tool_registry.clone(),
@@ -274,8 +301,10 @@ async fn main() -> anyhow::Result<()> {
         .with_agents(Arc::new(PgAgentRepository::new(pool.clone(), bus.clone())))
         .with_approvals(approvals_repo.clone(), approval_tasks.clone())
         .with_permissions(permissions_repo.clone())
-        .with_instance_policy(instance_policy.clone()),
+        .with_instance_policy(instance_policy.clone())
+        .with_mcp(mcp_manager.clone()),
     );
+    state = state.with_mcp_manager(mcp_manager);
     state = state.with_approvals(approvals_repo.clone());
     // AUT-03: workflow definitions + runs over Postgres. Executor
     // deps are wired so definition-time tool policy (registered /

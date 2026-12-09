@@ -11,9 +11,17 @@
 //! the permission engine and exact-payload approvals on top; until
 //! then restricted (high/critical) tools fail closed.
 
+pub mod client;
+pub mod discovery;
+pub mod health;
+pub mod manager;
 pub mod server;
 pub mod token;
 pub mod tools;
+
+pub use client::{DiscoveredPrompt, DiscoveredResource, DiscoveredTool, McpClient};
+pub use health::spawn_health_loop;
+pub use manager::{McpManager, McpServerPatch, McpTestResult, public_config};
 
 pub use server::{
     DEFAULT_MCP_URL, IshtarMcpServer, MCP_SERVER_NAME, OpenCodeMcpRegistration, augment_schema,
