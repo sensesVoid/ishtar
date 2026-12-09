@@ -75,6 +75,9 @@ impl From<RepoError> for SessionServiceError {
             RepoError::Validation(message) => SessionServiceError::Validation(message),
             RepoError::NotFound => SessionServiceError::NotFound,
             RepoError::Conflict(message) => SessionServiceError::Conflict(message),
+            RepoError::VersionConflict { expected, current } => SessionServiceError::Conflict(
+                format!("version conflict: expected {expected}, current {current}"),
+            ),
             RepoError::Database(message) => SessionServiceError::Database(message),
         }
     }

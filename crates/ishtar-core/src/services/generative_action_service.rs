@@ -614,6 +614,7 @@ fn service_error_code(error: &GenerativeActionServiceError) -> &'static str {
         GenerativeActionServiceError::Repo(RepoError::Validation(_)) => "validation_error",
         GenerativeActionServiceError::Repo(RepoError::NotFound) => "not_found",
         GenerativeActionServiceError::Repo(RepoError::Conflict(_)) => "conflict",
+        GenerativeActionServiceError::Repo(RepoError::VersionConflict { .. }) => "conflict",
     }
 }
 

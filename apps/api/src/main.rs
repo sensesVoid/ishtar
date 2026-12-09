@@ -9,16 +9,17 @@ use ishtar_artifacts::{ArtifactService, FsBlobStore};
 use ishtar_core::config::{Environment, Settings};
 use ishtar_core::permission::InstancePolicy;
 use ishtar_core::ports::{
-    ApprovedMemoryWriter, ArtifactCreator, MemoryPort, MemoryRetrievalRepository, MemoryWritePort,
-    ModelGateway, ProjectRepository, Readiness, SkillRepository, ToolRepository,
+    AgentRepository, ApprovedMemoryWriter, ArtifactCreator, MemoryPort, MemoryRetrievalRepository,
+    MemoryWritePort, ModelGateway, ProjectRepository, Readiness, SkillRepository, ToolRepository,
 };
-use ishtar_core::services::MemoryAdminService;
+use ishtar_core::services::{ConfigVersionService, MemoryAdminService};
 use ishtar_database::{
     PgAgentRepository, PgApprovalRepository, PgApprovalTaskPort, PgArtifactRepository,
-    PgAuditRepository, PgExecutionRepository, PgImprovementRepository, PgMemoryAdminRepository,
-    PgMemoryRetrievalRepository, PgMemoryScopeRepository, PgMessageRepository,
-    PgPermissionRepository, PgProjectRepository, PgReadiness, PgSessionRepository,
-    PgTaskRepository, PgTaskStatusPort, PgToolCallRepository, PgToolRepository, migrate,
+    PgAuditRepository, PgConfigVersionRepository, PgExecutionRepository, PgImprovementRepository,
+    PgMemoryAdminRepository, PgMemoryRetrievalRepository, PgMemoryScopeRepository,
+    PgMessageRepository, PgPermissionRepository, PgProjectRepository, PgReadiness,
+    PgSessionRepository, PgTaskRepository, PgTaskStatusPort, PgToolCallRepository,
+    PgToolRepository, migrate,
 };
 use ishtar_events::{EventBus, PgEventStore};
 use ishtar_memory::{
@@ -290,14 +291,29 @@ async fn main() -> anyhow::Result<()> {
             instance_policy.clone(),
         ),
     );
-    state = state.with_workflows(workflows_repo);
+    state = state.with_workflows(workflows_repo.clone());
     // AUT-05: schedules + manual runs over Postgres (the worker's
     // scheduler loop fires due occurrences; run-now only creates the
     // task/run and never moves `next_run_at`).
-    state = state.with_schedules(Arc::new(ishtar_scheduler::PgScheduleRepository::new(
+    let schedules_repo = Arc::new(ishtar_scheduler::PgScheduleRepository::new(
         pool.clone(),
         bus.clone(),
-    )));
+    ));
+    state = state.with_schedules(schedules_repo.clone());
+    // EXT-02: generic configuration versions. Rollback for
+    // workflow/schedule runs inside those repositories' transactions
+    // (definition/cron validation lives there); project/settings
+    // rollback and the settings store run in the config repository;
+    // agent history is read from `agent_versions` (never duplicated).
+    let agent_repo_for_config: Arc<dyn AgentRepository> =
+        Arc::new(PgAgentRepository::new(pool.clone(), bus.clone()));
+    let config_versions = ConfigVersionService::new(Arc::new(
+        PgConfigVersionRepository::new(pool.clone(), bus.clone())
+            .with_agents(agent_repo_for_config),
+    ))
+    .with_workflow_restore(workflows_repo)
+    .with_schedule_restore(schedules_repo);
+    state = state.with_config_versions(Arc::new(config_versions));
     state = state.with_mcp_gateway(mcp_gateway.clone());
     tracing::info!(
         "{}",

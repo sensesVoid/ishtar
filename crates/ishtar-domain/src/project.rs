@@ -45,6 +45,15 @@ pub struct Project {
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
     pub archived_at: Option<DateTime<Utc>>,
+    /// Optimistic-concurrency token (EXT-02): bumped by every
+    /// configuration write, which also appends a `config_versions`
+    /// snapshot. Defaults to 1 when deserializing older payloads.
+    #[serde(default = "default_version")]
+    pub version: i32,
+}
+
+fn default_version() -> i32 {
+    1
 }
 
 /// Input to create a project. The id and timestamps are assigned by the store.
@@ -56,10 +65,13 @@ pub struct NewProject {
 }
 
 /// PATCH input for a project: `None` leaves a field unchanged, while
-/// `Some(None)` for `description` clears it.
+/// `Some(None)` for `description` clears it. `expected_version`, when
+/// present, guards the write (EXT-02): a mismatch is a version
+/// conflict and nothing is written.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ProjectPatch {
     pub name: Option<String>,
     pub description: Option<Option<String>>,
     pub instructions: Option<String>,
+    pub expected_version: Option<i32>,
 }

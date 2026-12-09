@@ -3,6 +3,7 @@
 pub mod agents;
 pub mod approvals;
 pub mod artifacts;
+pub mod config_versions;
 pub mod events;
 pub mod generative;
 pub mod health;

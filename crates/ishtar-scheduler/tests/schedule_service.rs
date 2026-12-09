@@ -88,7 +88,10 @@ async fn create_computes_next_run_defaults_and_created_event(pool: PgPool) {
     );
     assert_eq!(job.timezone, "UTC");
 
-    assert_eq!(event_types(&pool, job.id).await, vec!["schedule.created"]);
+    assert_eq!(
+        event_types(&pool, job.id).await,
+        vec!["schedule.created", "config.versioned"]
+    );
 }
 
 #[sqlx::test]
@@ -108,7 +111,9 @@ async fn create_scrubs_execution_token_from_stored_json_and_event(pool: PgPool) 
     assert_eq!(job.budget["outer"]["keep"], 1);
 
     let evts = events(&pool, job.id).await;
-    assert_eq!(evts.len(), 1);
+    assert_eq!(evts.len(), 2, "schedule.created + config.versioned");
+    assert_eq!(evts[0].0, "schedule.created");
+    assert_eq!(evts[1].0, "config.versioned");
     assert!(
         !contains_token_key(&evts[0].1),
         "event payload scrubbed: {}",
@@ -194,7 +199,10 @@ async fn create_disabled_has_no_next_run(pool: PgPool) {
         .unwrap();
     assert!(!job.enabled);
     assert_eq!(job.next_run_at, None);
-    assert_eq!(event_types(&pool, job.id).await, vec!["schedule.created"]);
+    assert_eq!(
+        event_types(&pool, job.id).await,
+        vec!["schedule.created", "config.versioned"]
+    );
 }
 
 #[sqlx::test]
@@ -240,7 +248,10 @@ async fn create_with_ends_at_before_next_occurrence_has_no_next_run(pool: PgPool
         .unwrap();
     assert!(job.enabled, "not expired yet");
     assert_eq!(job.next_run_at, None, "no occurrence before ends_at");
-    assert_eq!(event_types(&pool, job.id).await, vec!["schedule.created"]);
+    assert_eq!(
+        event_types(&pool, job.id).await,
+        vec!["schedule.created", "config.versioned"]
+    );
 }
 
 #[sqlx::test]
@@ -257,7 +268,7 @@ async fn create_with_ends_at_in_past_disables_and_completes(pool: PgPool) {
     assert_eq!(job.next_run_at, None);
     assert_eq!(
         event_types(&pool, job.id).await,
-        vec!["schedule.created", "schedule.completed"]
+        vec!["schedule.created", "schedule.completed", "config.versioned"]
     );
 }
 
@@ -284,7 +295,12 @@ async fn update_new_cron_recomputes_next_run_and_emits_updated(pool: PgPool) {
     assert_eq!(updated.next_run_at, Some(utc("2024-01-01T05:00:00Z")));
     assert_eq!(
         event_types(&pool, job.id).await,
-        vec!["schedule.created", "schedule.updated"]
+        vec![
+            "schedule.created",
+            "config.versioned",
+            "schedule.updated",
+            "config.versioned"
+        ]
     );
 }
 
@@ -339,7 +355,10 @@ async fn update_rejects_ends_not_after_starts(pool: PgPool) {
         err,
         ScheduleServiceError::Validation { ref field, .. } if field == "ends_at"
     ));
-    assert_eq!(event_types(&pool, job.id).await, vec!["schedule.created"]);
+    assert_eq!(
+        event_types(&pool, job.id).await,
+        vec!["schedule.created", "config.versioned"]
+    );
 }
 
 #[sqlx::test]
@@ -366,7 +385,12 @@ async fn disable_clears_next_run_and_emits_disabled_exactly_once(pool: PgPool) {
     assert!(!again.enabled);
     assert_eq!(
         event_types(&pool, job.id).await,
-        vec!["schedule.created", "schedule.disabled"]
+        vec![
+            "schedule.created",
+            "config.versioned",
+            "schedule.disabled",
+            "config.versioned"
+        ]
     );
 }
 
@@ -397,7 +421,14 @@ async fn enable_recomputes_from_now_and_emits_enabled_exactly_once(pool: PgPool)
     assert_eq!(again.next_run_at, enabled.next_run_at);
     assert_eq!(
         event_types(&pool, job.id).await,
-        vec!["schedule.created", "schedule.disabled", "schedule.enabled"]
+        vec![
+            "schedule.created",
+            "config.versioned",
+            "schedule.disabled",
+            "config.versioned",
+            "schedule.enabled",
+            "config.versioned"
+        ]
     );
 }
 
@@ -424,7 +455,12 @@ async fn enable_with_ends_at_in_past_stays_disabled_without_duplicate_completed(
     assert_eq!(after.next_run_at, None);
     assert_eq!(
         event_types(&pool, job.id).await,
-        vec!["schedule.created", "schedule.disabled"],
+        vec![
+            "schedule.created",
+            "config.versioned",
+            "schedule.disabled",
+            "config.versioned"
+        ],
         "job was already disabled; no spurious completed/enabled event"
     );
 }
@@ -450,7 +486,13 @@ async fn update_moving_ends_at_into_past_completes_exactly_once(pool: PgPool) {
     assert_eq!(updated.next_run_at, None);
     assert_eq!(
         event_types(&pool, job.id).await,
-        vec!["schedule.created", "schedule.updated", "schedule.completed"]
+        vec![
+            "schedule.created",
+            "config.versioned",
+            "schedule.updated",
+            "schedule.completed",
+            "config.versioned"
+        ]
     );
 
     // A further update while completed does not re-emit completed.
@@ -465,9 +507,12 @@ async fn update_moving_ends_at_into_past_completes_exactly_once(pool: PgPool) {
         event_types(&pool, job.id).await,
         vec![
             "schedule.created",
+            "config.versioned",
             "schedule.updated",
             "schedule.completed",
-            "schedule.updated"
+            "config.versioned",
+            "schedule.updated",
+            "config.versioned"
         ]
     );
 }
@@ -509,7 +554,10 @@ async fn advance_after_fire_advances_next_and_sets_last_run(pool: PgPool) {
     assert_eq!(after.next_run_at, Some(utc("2024-01-02T02:30:00Z")));
     assert!(after.enabled);
     // No lifecycle event for a plain fire (AUT-02 owns run execution).
-    assert_eq!(event_types(&pool, job.id).await, vec!["schedule.created"]);
+    assert_eq!(
+        event_types(&pool, job.id).await,
+        vec!["schedule.created", "config.versioned"]
+    );
 }
 
 #[sqlx::test]
@@ -532,7 +580,7 @@ async fn advance_after_fire_past_ends_at_completes_job(pool: PgPool) {
     assert_eq!(after.next_run_at, None);
     assert_eq!(
         event_types(&pool, job.id).await,
-        vec!["schedule.created", "schedule.completed"]
+        vec!["schedule.created", "config.versioned", "schedule.completed"]
     );
 }
 

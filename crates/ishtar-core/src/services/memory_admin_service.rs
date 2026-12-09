@@ -133,6 +133,7 @@ impl MemoryAdminError {
             MemoryAdminError::Repo(RepoError::Validation(_)) => "validation_error",
             MemoryAdminError::Repo(RepoError::NotFound) => "memory_not_found",
             MemoryAdminError::Repo(RepoError::Conflict(_)) => "idempotency_conflict",
+            MemoryAdminError::Repo(RepoError::VersionConflict { .. }) => "version_conflict",
             MemoryAdminError::Repo(RepoError::Database(_)) => "internal_error",
         }
     }

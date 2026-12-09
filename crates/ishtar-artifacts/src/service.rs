@@ -102,6 +102,9 @@ impl From<RepoError> for ArtifactServiceError {
             RepoError::Validation(message) => ArtifactServiceError::Validation(message),
             RepoError::NotFound => ArtifactServiceError::NotFound,
             RepoError::Conflict(message) => ArtifactServiceError::Conflict(message),
+            RepoError::VersionConflict { expected, current } => ArtifactServiceError::Conflict(
+                format!("version conflict: expected {expected}, current {current}"),
+            ),
             RepoError::Database(message) => ArtifactServiceError::Database(message),
         }
     }

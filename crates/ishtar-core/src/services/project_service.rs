@@ -32,6 +32,10 @@ pub struct UpdateProject {
     pub name: Option<String>,
     pub description: Option<Option<String>>,
     pub instructions: Option<String>,
+    /// Optional optimistic-concurrency guard (EXT-02): when present
+    /// it must match the project version or the update is a
+    /// `version_conflict` with no mutation.
+    pub expected_version: Option<i32>,
 }
 
 /// Errors returned by the project use cases.
@@ -43,6 +47,8 @@ pub enum ProjectServiceError {
     NotFound,
     #[error("conflict: {0}")]
     Conflict(String),
+    #[error("version conflict: expected {expected}, current {current}")]
+    VersionConflict { expected: i32, current: i32 },
     #[error("database error: {0}")]
     Database(String),
 }
@@ -53,6 +59,9 @@ impl From<RepoError> for ProjectServiceError {
             RepoError::Validation(message) => ProjectServiceError::Validation(message),
             RepoError::NotFound => ProjectServiceError::NotFound,
             RepoError::Conflict(message) => ProjectServiceError::Conflict(message),
+            RepoError::VersionConflict { expected, current } => {
+                ProjectServiceError::VersionConflict { expected, current }
+            }
             RepoError::Database(message) => ProjectServiceError::Database(message),
         }
     }
@@ -104,6 +113,7 @@ impl ProjectService {
                 }
                 None => None,
             },
+            expected_version: update.expected_version,
         };
         Ok(self.projects.update(id, patch).await?)
     }
@@ -215,6 +225,7 @@ mod tests {
             created_at: chrono::Utc::now(),
             updated_at: chrono::Utc::now(),
             archived_at: None,
+            version: 1,
         }
     }
 

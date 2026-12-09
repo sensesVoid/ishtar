@@ -30,9 +30,14 @@
 
 use std::sync::Arc;
 
+use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use ishtar_core::permission::InstancePolicy;
-use ishtar_core::ports::{ApprovalRepository, PermissionRepository, Risk, ToolRepository};
+use ishtar_core::ports::{
+    ApprovalRepository, ConfigRepoError, ConfigVersion, PermissionRepository, Risk, ToolRepository,
+    WorkflowConfigRestore,
+};
+use ishtar_core::services::{CONFIG_ACTOR_LOCAL_USER, sanitize_config_value};
 use ishtar_events::EventBus;
 use ishtar_protocol::{AggregateRef, EventEnvelope};
 use ishtar_tools::ToolRegistry;
@@ -71,6 +76,49 @@ pub(crate) struct AppendedEvent {
 
 fn db_err(error: sqlx::Error) -> WorkflowServiceError {
     WorkflowServiceError::Database(error.to_string())
+}
+
+/// EXT-02 scrubbed configuration snapshot of a workflow.
+fn workflow_snapshot(workflow: &Workflow) -> Value {
+    sanitize_config_value(&json!({
+        "id": workflow.id,
+        "project_id": workflow.project_id,
+        "name": workflow.name,
+        "description": workflow.description,
+        "definition": workflow.definition,
+        "status": workflow.status,
+    }))
+}
+
+async fn insert_config_version_row(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    workflow_id: Uuid,
+    version: i32,
+    snapshot: &Value,
+    actor: &str,
+) -> Result<(Uuid, DateTime<Utc>), WorkflowServiceError> {
+    let snapshot = sanitize_config_value(snapshot);
+    sqlx::query_as::<_, (Uuid, DateTime<Utc>)>(
+        "INSERT INTO config_versions (id, entity_type, entity_id, version, snapshot, actor) \
+         VALUES ($1, 'workflow', $2, $3, $4, $5) RETURNING id, created_at",
+    )
+    .bind(Uuid::now_v7())
+    .bind(workflow_id.to_string())
+    .bind(version)
+    .bind(&snapshot)
+    .bind(actor)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(db_err)
+}
+
+fn versioned_payload(workflow_id: Uuid, version: i32, actor: &str) -> Value {
+    json!({
+        "entity_type": "workflow",
+        "entity_id": workflow_id.to_string(),
+        "version": version,
+        "actor": actor,
+    })
 }
 
 fn validation(field: &str, message: impl Into<String>) -> WorkflowServiceError {
@@ -375,6 +423,14 @@ impl PgWorkflowRepository {
         .await
         .map_err(db_err)?;
         let workflow = workflow.into_domain();
+        insert_config_version_row(
+            &mut tx,
+            workflow.id,
+            workflow.version,
+            &workflow_snapshot(&workflow),
+            CONFIG_ACTOR_LOCAL_USER,
+        )
+        .await?;
         let appended = vec![
             append_raw_event(
                 &mut tx,
@@ -382,6 +438,14 @@ impl PgWorkflowRepository {
                 "workflow",
                 workflow.id,
                 workflow_payload(&workflow),
+            )
+            .await?,
+            append_raw_event(
+                &mut tx,
+                "config.versioned",
+                "workflow",
+                workflow.id,
+                versioned_payload(workflow.id, workflow.version, CONFIG_ACTOR_LOCAL_USER),
             )
             .await?,
         ];
@@ -517,6 +581,14 @@ impl PgWorkflowRepository {
         .await
         .map_err(db_err)?;
         let workflow = row.into_domain();
+        insert_config_version_row(
+            &mut tx,
+            workflow.id,
+            workflow.version,
+            &workflow_snapshot(&workflow),
+            CONFIG_ACTOR_LOCAL_USER,
+        )
+        .await?;
         let appended = vec![
             append_raw_event(
                 &mut tx,
@@ -524,6 +596,14 @@ impl PgWorkflowRepository {
                 "workflow",
                 workflow.id,
                 workflow_payload(&workflow),
+            )
+            .await?,
+            append_raw_event(
+                &mut tx,
+                "config.versioned",
+                "workflow",
+                workflow.id,
+                versioned_payload(workflow.id, workflow.version, CONFIG_ACTOR_LOCAL_USER),
             )
             .await?,
         ];
@@ -1056,7 +1136,9 @@ impl WorkflowRunRow {
 }
 
 pub(crate) fn workflow_payload(workflow: &Workflow) -> Value {
-    scrub_workflow_value(&json!({
+    // EXT-02: workflow events are secret-scrubbed like snapshots
+    // (the definition may carry secret-looking tool args).
+    sanitize_config_value(&scrub_workflow_value(&json!({
         "id": workflow.id,
         "workflow_id": workflow.id,
         "project_id": workflow.project_id,
@@ -1065,7 +1147,7 @@ pub(crate) fn workflow_payload(workflow: &Workflow) -> Value {
         "definition": workflow.definition,
         "version": workflow.version,
         "status": workflow.status,
-    }))
+    })))
 }
 
 pub(crate) fn run_payload(run: &WorkflowRun, extra: &Value) -> Value {
@@ -1348,4 +1430,193 @@ pub(crate) async fn reset_task_to_waiting_dependency(
     Ok(Some(
         append_raw_event(tx, "task.status_changed", "task", task_id, payload).await?,
     ))
+}
+
+fn map_restore_error(error: WorkflowServiceError) -> ConfigRepoError {
+    match error {
+        WorkflowServiceError::Validation { field, message } => {
+            ConfigRepoError::Validation { field, message }
+        }
+        WorkflowServiceError::NotFound(_) | WorkflowServiceError::RunNotFound(_) => {
+            ConfigRepoError::NotFound
+        }
+        WorkflowServiceError::VersionConflict { expected, current } => {
+            ConfigRepoError::VersionConflict { expected, current }
+        }
+        WorkflowServiceError::InvalidTransition { from, to } => ConfigRepoError::Validation {
+            field: "status".to_owned(),
+            message: format!("invalid transition: {from} -> {to}"),
+        },
+        WorkflowServiceError::Database(message) => ConfigRepoError::Database(message),
+    }
+}
+
+fn restore_validation(field: &str, message: impl Into<String>) -> WorkflowServiceError {
+    validation(field, message)
+}
+
+/// EXT-02 workflow rollback: apply a stored snapshot atomically
+/// (row lock + expected-version check + definition validation with
+/// the same DB tool policy as create/update + version bump +
+/// config append).
+#[async_trait]
+impl WorkflowConfigRestore for PgWorkflowRepository {
+    async fn restore_workflow(
+        &self,
+        id: Uuid,
+        target_version: i32,
+        snapshot: &Value,
+        expected_version: i32,
+        actor: &str,
+    ) -> Result<ConfigVersion, ConfigRepoError> {
+        let run = async {
+            let snapshot = sanitize_config_value(snapshot);
+            let mut tx = self.pool.begin().await.map_err(db_err)?;
+            let current = lock_workflow(&mut tx, id).await?;
+            if current.version != expected_version {
+                return Err(WorkflowServiceError::VersionConflict {
+                    expected: expected_version,
+                    current: current.version,
+                });
+            }
+            let name_raw = snapshot
+                .get("name")
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    restore_validation("snapshot", "snapshot is missing a string 'name'")
+                })?;
+            let name = check_name(name_raw)?;
+            let description = match snapshot.get("description") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(text)) => normalize_description(Some(text.clone()))?,
+                Some(_) => {
+                    return Err(restore_validation(
+                        "snapshot",
+                        "snapshot 'description' must be a string or null",
+                    ));
+                }
+            };
+            let definition = match snapshot.get("definition") {
+                Some(value) if !value.is_null() => scrub_workflow_value(value),
+                _ => {
+                    return Err(restore_validation(
+                        "snapshot",
+                        "snapshot is missing 'definition'",
+                    ));
+                }
+            };
+            self.validate_definition_db(&definition).await?;
+            let status = match snapshot.get("status").and_then(Value::as_str) {
+                Some(raw) => {
+                    let status = raw.trim().to_ascii_lowercase();
+                    if status != "active" && status != "disabled" {
+                        return Err(restore_validation(
+                            "status",
+                            format!("unknown workflow status '{raw}' (active|disabled)"),
+                        ));
+                    }
+                    status
+                }
+                None => {
+                    return Err(restore_validation(
+                        "snapshot",
+                        "snapshot is missing a string 'status'",
+                    ));
+                }
+            };
+            let project_id = match snapshot.get("project_id") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(text)) => {
+                    let project_id = Uuid::parse_str(text.trim()).map_err(|_| {
+                        restore_validation("project_id", format!("invalid project_id '{text}'"))
+                    })?;
+                    let exists: Option<Uuid> =
+                        sqlx::query_scalar("SELECT id FROM projects WHERE id = $1")
+                            .bind(project_id)
+                            .fetch_optional(&mut *tx)
+                            .await
+                            .map_err(db_err)?;
+                    if exists.is_none() {
+                        return Err(restore_validation(
+                            "project_id",
+                            format!("project {project_id} does not exist"),
+                        ));
+                    }
+                    Some(project_id)
+                }
+                Some(_) => {
+                    return Err(restore_validation(
+                        "snapshot",
+                        "snapshot 'project_id' must be a string or null",
+                    ));
+                }
+            };
+
+            let now = Utc::now();
+            let row: WorkflowRow = sqlx::query_as(&format!(
+                "UPDATE workflows SET project_id = $2, name = $3, description = $4, \
+                 definition = $5, status = $6, version = version + 1, updated_at = $7 \
+                 WHERE id = $1 RETURNING {WORKFLOW_COLUMNS}"
+            ))
+            .bind(id)
+            .bind(project_id)
+            .bind(&name)
+            .bind(description.as_deref())
+            .bind(&definition)
+            .bind(&status)
+            .bind(now)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(db_err)?;
+            let workflow = row.into_domain();
+            let applied = workflow_snapshot(&workflow);
+            let (row_id, created_at) =
+                insert_config_version_row(&mut tx, id, workflow.version, &applied, actor).await?;
+
+            let appended = vec![
+                append_raw_event(
+                    &mut tx,
+                    "workflow.updated",
+                    "workflow",
+                    id,
+                    workflow_payload(&workflow),
+                )
+                .await?,
+                append_raw_event(
+                    &mut tx,
+                    "config.rollback",
+                    "workflow",
+                    id,
+                    json!({
+                        "entity_type": "workflow",
+                        "entity_id": id.to_string(),
+                        "version": workflow.version,
+                        "restored_from": target_version,
+                        "actor": actor,
+                    }),
+                )
+                .await?,
+                append_raw_event(
+                    &mut tx,
+                    "config.versioned",
+                    "workflow",
+                    id,
+                    versioned_payload(id, workflow.version, actor),
+                )
+                .await?,
+            ];
+            tx.commit().await.map_err(db_err)?;
+            self.publish(appended);
+            Ok(ConfigVersion {
+                id: row_id,
+                entity_type: "workflow".to_owned(),
+                entity_id: id.to_string(),
+                version: workflow.version,
+                snapshot: applied,
+                actor: actor.to_owned(),
+                created_at,
+            })
+        };
+        run.await.map_err(map_restore_error)
+    }
 }

@@ -229,7 +229,9 @@ fn require_improvements(state: &AppState) -> Result<Arc<ImprovementService>, Api
 }
 
 /// Translate an improvement-service error into the API envelope.
-fn map_service_error(error: ImprovementServiceError) -> ApiError {
+/// `pub(crate)` so the EXT-02 config routes can delegate agent
+/// rollback to the EXT-01 service with identical envelopes.
+pub(crate) fn map_service_error(error: ImprovementServiceError) -> ApiError {
     match error {
         ImprovementServiceError::Validation { field, message } => {
             ApiError::coded(422, "validation_error", message, json!({ "field": field }))

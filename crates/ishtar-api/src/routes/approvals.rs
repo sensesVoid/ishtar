@@ -87,6 +87,12 @@ fn repo_error(error: ishtar_core::ports::RepoError) -> ApiError {
         ishtar_core::ports::RepoError::NotFound => not_found(),
         ishtar_core::ports::RepoError::Validation(message) => validation("approval", message),
         ishtar_core::ports::RepoError::Conflict(message) => invalid_transition(message, json!({})),
+        ishtar_core::ports::RepoError::VersionConflict { expected, current } => ApiError::coded(
+            409,
+            "version_conflict",
+            format!("version conflict: expected {expected}, current version is {current}"),
+            json!({ "expected_version": expected, "current_version": current }),
+        ),
         ishtar_core::ports::RepoError::Database(message) => {
             tracing::error!(error = %message, "approval repository error");
             ApiError::Internal(anyhow::anyhow!("approval repository error"))

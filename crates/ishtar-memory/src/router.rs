@@ -112,6 +112,9 @@ fn map_repo_error(error: RepoError) -> MemoryError {
         RepoError::Conflict(message) | RepoError::Database(message) => {
             MemoryError::Storage(message)
         }
+        RepoError::VersionConflict { expected, current } => MemoryError::Storage(format!(
+            "version conflict: expected {expected}, current {current}"
+        )),
     }
 }
 

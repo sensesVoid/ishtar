@@ -2,6 +2,7 @@
 //! into ISHTAR behaviours. No adapter types appear here.
 
 pub mod chat_service;
+pub mod config_version_service;
 pub mod generative_action_service;
 pub mod memory_admin_service;
 pub mod memory_context;
@@ -11,6 +12,12 @@ pub mod session_service;
 pub use chat_service::{
     ChatService, ChatServiceError, InFlightRegistry, PromptOutcome, PromptRequest,
     new_in_flight_registry,
+};
+pub use config_version_service::{
+    CONFIG_ACTOR_LOCAL_USER, CONFIG_ACTOR_SYSTEM, CONFIG_ACTOR_UNKNOWN, ConfigDiff,
+    ConfigEntityType, ConfigVersionService, ConfigVersionServiceError, ConfigVersionServiceResult,
+    SETTINGS_ENTITY_ID, build_config_diff, is_secret_config_key, normalize_actor,
+    sanitize_config_value,
 };
 pub use generative_action_service::{
     ACTION_RATE_WINDOW, ActionContext, ActionRateRegistry, EventOnlyAuditRepository,

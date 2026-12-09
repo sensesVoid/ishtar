@@ -33,8 +33,11 @@
 //!   occurrences keep the AUT-02 single-fire behaviour. Retry
 //!   execution is AUT-02 (`claim_due_retries`).
 
+use async_trait::async_trait;
 use chrono::{DateTime, SecondsFormat, Utc};
 use ishtar_core::permission::scrub_execution_token;
+use ishtar_core::ports::{ConfigRepoError, ConfigVersion, ScheduleConfigRestore};
+use ishtar_core::services::{CONFIG_ACTOR_LOCAL_USER, sanitize_config_value};
 use ishtar_events::EventBus;
 use ishtar_protocol::{AggregateRef, EventEnvelope};
 use serde::Serialize;
@@ -46,7 +49,7 @@ use crate::cron::{CronSchedule, ScheduleError};
 
 const SELECT_COLUMNS: &str = "id, project_id, name, cron, timezone, starts_at, ends_at, \
     agent_id, objective, success_criteria, budget, enabled, next_run_at, last_run_at, \
-    misfire_policy, retry_policy, created_at, updated_at";
+    misfire_policy, retry_policy, version, created_at, updated_at";
 
 const DEFAULT_MISFIRE_POLICY: &str = "skip";
 const DEFAULT_RETRY_POLICY: &str = r#"{"max_attempts":3,"backoff_secs":60}"#;
@@ -70,6 +73,10 @@ pub struct ScheduledJob {
     pub last_run_at: Option<DateTime<Utc>>,
     pub misfire_policy: String,
     pub retry_policy: Value,
+    /// EXT-02 optimistic-concurrency token: bumped (with one
+    /// `config_versions` snapshot) by every configuration write —
+    /// never by run telemetry (`next_run_at`/`last_run_at` advances).
+    pub version: i32,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
     /// Latest job-run status; only the list query selects it (other
@@ -174,6 +181,9 @@ pub struct SchedulePatch {
     pub enabled: Option<bool>,
     pub misfire_policy: Option<String>,
     pub retry_policy: Option<Value>,
+    /// Optional optimistic-concurrency guard (EXT-02): when present
+    /// it must match or the update is a version conflict.
+    pub expected_version: Option<i32>,
 }
 
 /// Errors returned by the scheduler persistence layer. `Validation`
@@ -184,6 +194,8 @@ pub enum ScheduleServiceError {
     Validation { field: String, message: String },
     #[error("scheduled job {0} not found")]
     NotFound(Uuid),
+    #[error("version conflict: expected {expected}, current {current}")]
+    VersionConflict { expected: i32, current: i32 },
     #[error("database error: {0}")]
     Database(String),
 }
@@ -467,9 +479,61 @@ fn validate_fields(fields: JobFields) -> ScheduleResult<(JobFields, CronSchedule
     Ok((fields, schedule))
 }
 
+/// EXT-02 scrubbed configuration snapshot of a job (telemetry
+/// fields `next_run_at`/`last_run_at`/`last_status` excluded).
+fn job_snapshot(job: &ScheduledJob) -> Value {
+    sanitize_config_value(&json!({
+        "id": job.id,
+        "project_id": job.project_id,
+        "name": job.name,
+        "cron": job.cron,
+        "timezone": job.timezone,
+        "starts_at": job.starts_at,
+        "ends_at": job.ends_at,
+        "agent_id": job.agent_id,
+        "objective": job.objective,
+        "success_criteria": job.success_criteria,
+        "budget": job.budget,
+        "enabled": job.enabled,
+        "misfire_policy": job.misfire_policy,
+        "retry_policy": job.retry_policy,
+    }))
+}
+
+async fn insert_config_version_row(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    job_id: Uuid,
+    version: i32,
+    snapshot: &Value,
+    actor: &str,
+) -> ScheduleResult<(Uuid, DateTime<Utc>)> {
+    let snapshot = sanitize_config_value(snapshot);
+    sqlx::query_as::<_, (Uuid, DateTime<Utc>)>(
+        "INSERT INTO config_versions (id, entity_type, entity_id, version, snapshot, actor) \
+         VALUES ($1, 'schedule', $2, $3, $4, $5) RETURNING id, created_at",
+    )
+    .bind(Uuid::now_v7())
+    .bind(job_id.to_string())
+    .bind(version)
+    .bind(&snapshot)
+    .bind(actor)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(db_err)
+}
+
+fn versioned_payload(job_id: Uuid, version: i32, actor: &str) -> Value {
+    json!({
+        "entity_type": "schedule",
+        "entity_id": job_id.to_string(),
+        "version": version,
+        "actor": actor,
+    })
+}
+
 /// Scrubbed event payload describing the job after a mutation.
 fn event_payload(job: &ScheduledJob) -> Value {
-    scrub_execution_token(&json!({
+    sanitize_config_value(&json!({
         "schedule_id": job.id,
         "name": job.name,
         "cron": job.cron,
@@ -562,10 +626,28 @@ impl PgScheduleRepository {
         .await
         .map_err(db_err)?;
 
+        insert_config_version_row(
+            &mut tx,
+            job.id,
+            job.version,
+            &job_snapshot(&job),
+            CONFIG_ACTOR_LOCAL_USER,
+        )
+        .await?;
         let mut appended = vec![append_event(&mut tx, "schedule.created", &job).await?];
         if expired && fields.enabled {
             appended.push(append_event(&mut tx, "schedule.completed", &job).await?);
         }
+        appended.push(
+            append_raw_event(
+                &mut tx,
+                "config.versioned",
+                "schedule",
+                job.id,
+                versioned_payload(job.id, job.version, CONFIG_ACTOR_LOCAL_USER),
+            )
+            .await?,
+        );
         tx.commit().await.map_err(db_err)?;
         self.publish(appended);
         Ok(job)
@@ -651,12 +733,33 @@ impl PgScheduleRepository {
     pub async fn delete(&self, id: Uuid) -> ScheduleResult<()> {
         let mut tx = self.pool.begin().await.map_err(db_err)?;
         let current = lock_job(&mut tx, id).await?;
+        // EXT-02: the final configuration snapshot lands before the
+        // row goes (history stays readable; the entity is gone).
+        let final_version = current.version + 1;
+        insert_config_version_row(
+            &mut tx,
+            id,
+            final_version,
+            &job_snapshot(&current),
+            CONFIG_ACTOR_LOCAL_USER,
+        )
+        .await?;
         sqlx::query("DELETE FROM scheduled_jobs WHERE id = $1")
             .bind(id)
             .execute(&mut *tx)
             .await
             .map_err(db_err)?;
-        let appended = vec![append_event(&mut tx, "schedule.deleted", &current).await?];
+        let appended = vec![
+            append_event(&mut tx, "schedule.deleted", &current).await?,
+            append_raw_event(
+                &mut tx,
+                "config.versioned",
+                "schedule",
+                id,
+                versioned_payload(id, final_version, CONFIG_ACTOR_LOCAL_USER),
+            )
+            .await?,
+        ];
         tx.commit().await.map_err(db_err)?;
         self.publish(appended);
         Ok(())
@@ -790,6 +893,14 @@ impl PgScheduleRepository {
     ) -> ScheduleResult<ScheduledJob> {
         let mut tx = self.pool.begin().await.map_err(db_err)?;
         let current = lock_job(&mut tx, id).await?;
+        if let Some(expected) = patch.expected_version
+            && expected != current.version
+        {
+            return Err(ScheduleServiceError::VersionConflict {
+                expected,
+                current: current.version,
+            });
+        }
 
         let fields = JobFields {
             project_id: patch.project_id.unwrap_or(current.project_id),
@@ -830,11 +941,29 @@ impl PgScheduleRepository {
         let next_run_at = compute_next(&schedule, &fields, enabled, now);
 
         let job = update_row(&mut tx, id, &fields, enabled, next_run_at, now).await?;
+        insert_config_version_row(
+            &mut tx,
+            id,
+            job.version,
+            &job_snapshot(&job),
+            CONFIG_ACTOR_LOCAL_USER,
+        )
+        .await?;
 
         let mut appended = vec![append_event(&mut tx, "schedule.updated", &job).await?];
         if completed_transition {
             appended.push(append_event(&mut tx, "schedule.completed", &job).await?);
         }
+        appended.push(
+            append_raw_event(
+                &mut tx,
+                "config.versioned",
+                "schedule",
+                id,
+                versioned_payload(id, job.version, CONFIG_ACTOR_LOCAL_USER),
+            )
+            .await?,
+        );
         tx.commit().await.map_err(db_err)?;
         self.publish(appended);
         Ok(job)
@@ -851,7 +980,7 @@ impl PgScheduleRepository {
         }
         sqlx::query(
             "UPDATE scheduled_jobs SET enabled = false, next_run_at = NULL, \
-             updated_at = $2 WHERE id = $1",
+             version = version + 1, updated_at = $2 WHERE id = $1",
         )
         .bind(id)
         .bind(now)
@@ -859,7 +988,25 @@ impl PgScheduleRepository {
         .await
         .map_err(db_err)?;
         let job = fetch(&mut tx, id).await?;
-        let appended = vec![append_event(&mut tx, "schedule.disabled", &job).await?];
+        insert_config_version_row(
+            &mut tx,
+            id,
+            job.version,
+            &job_snapshot(&job),
+            CONFIG_ACTOR_LOCAL_USER,
+        )
+        .await?;
+        let appended = vec![
+            append_event(&mut tx, "schedule.disabled", &job).await?,
+            append_raw_event(
+                &mut tx,
+                "config.versioned",
+                "schedule",
+                id,
+                versioned_payload(id, job.version, CONFIG_ACTOR_LOCAL_USER),
+            )
+            .await?,
+        ];
         tx.commit().await.map_err(db_err)?;
         self.publish(appended);
         Ok(job)
@@ -886,7 +1033,7 @@ impl PgScheduleRepository {
         let next_run_at = window_next_run(&schedule, current.starts_at, current.ends_at, now);
         sqlx::query(
             "UPDATE scheduled_jobs SET enabled = true, next_run_at = $2, \
-             updated_at = $3 WHERE id = $1",
+             version = version + 1, updated_at = $3 WHERE id = $1",
         )
         .bind(id)
         .bind(next_run_at)
@@ -895,7 +1042,25 @@ impl PgScheduleRepository {
         .await
         .map_err(db_err)?;
         let job = fetch(&mut tx, id).await?;
-        let appended = vec![append_event(&mut tx, "schedule.enabled", &job).await?];
+        insert_config_version_row(
+            &mut tx,
+            id,
+            job.version,
+            &job_snapshot(&job),
+            CONFIG_ACTOR_LOCAL_USER,
+        )
+        .await?;
+        let appended = vec![
+            append_event(&mut tx, "schedule.enabled", &job).await?,
+            append_raw_event(
+                &mut tx,
+                "config.versioned",
+                "schedule",
+                id,
+                versioned_payload(id, job.version, CONFIG_ACTOR_LOCAL_USER),
+            )
+            .await?,
+        ];
         tx.commit().await.map_err(db_err)?;
         self.publish(appended);
         Ok(job)
@@ -1716,7 +1881,8 @@ async fn update_row(
         "UPDATE scheduled_jobs SET project_id = $2, agent_id = $3, name = $4, \
          cron = $5, timezone = $6, starts_at = $7, ends_at = $8, objective = $9, \
          success_criteria = $10, budget = $11, enabled = $12, next_run_at = $13, \
-         misfire_policy = $14, retry_policy = $15, updated_at = $16 WHERE id = $1 \
+         misfire_policy = $14, retry_policy = $15, version = version + 1, \
+         updated_at = $16 WHERE id = $1 \
          RETURNING {SELECT_COLUMNS}"
     ))
     .bind(id)
@@ -2098,4 +2264,208 @@ async fn insert_job_run(
 
 fn db_err(error: sqlx::Error) -> ScheduleServiceError {
     ScheduleServiceError::Database(error.to_string())
+}
+
+fn map_restore_error(error: ScheduleServiceError) -> ConfigRepoError {
+    match error {
+        ScheduleServiceError::Validation { field, message } => {
+            ConfigRepoError::Validation { field, message }
+        }
+        ScheduleServiceError::NotFound(_) => ConfigRepoError::NotFound,
+        ScheduleServiceError::VersionConflict { expected, current } => {
+            ConfigRepoError::VersionConflict { expected, current }
+        }
+        ScheduleServiceError::Database(message) => ConfigRepoError::Database(message),
+    }
+}
+
+fn restore_validation(field: &str, message: impl Into<String>) -> ConfigRepoError {
+    ConfigRepoError::Validation {
+        field: field.to_owned(),
+        message: message.into(),
+    }
+}
+
+fn snapshot_required_string<'a>(
+    snapshot: &'a Value,
+    key: &str,
+) -> Result<&'a str, ConfigRepoError> {
+    snapshot.get(key).and_then(Value::as_str).ok_or_else(|| {
+        restore_validation("snapshot", format!("snapshot is missing a string '{key}'"))
+    })
+}
+
+fn snapshot_optional_uuid(snapshot: &Value, key: &str) -> Result<Option<Uuid>, ConfigRepoError> {
+    match snapshot.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(text)) => Uuid::parse_str(text.trim())
+            .map(Some)
+            .map_err(|_| restore_validation(key, format!("invalid {key} '{text}'"))),
+        Some(_) => Err(restore_validation(
+            "snapshot",
+            format!("snapshot '{key}' must be a string or null"),
+        )),
+    }
+}
+
+fn snapshot_optional_datetime(
+    snapshot: &Value,
+    key: &str,
+) -> Result<Option<DateTime<Utc>>, ConfigRepoError> {
+    match snapshot.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(text)) => text
+            .trim()
+            .parse::<DateTime<Utc>>()
+            .map(Some)
+            .map_err(|_| restore_validation(key, format!("invalid {key} '{text}'"))),
+        Some(_) => Err(restore_validation(
+            "snapshot",
+            format!("snapshot '{key}' must be a string or null"),
+        )),
+    }
+}
+
+/// EXT-02 schedule rollback: apply a stored snapshot atomically
+/// (row lock + expected-version check + cron/window validation +
+/// `next_run_at` recomputation + version bump + config append).
+#[async_trait]
+impl ScheduleConfigRestore for PgScheduleRepository {
+    async fn restore_schedule(
+        &self,
+        id: Uuid,
+        target_version: i32,
+        snapshot: &Value,
+        expected_version: i32,
+        actor: &str,
+    ) -> Result<ConfigVersion, ConfigRepoError> {
+        let snapshot = sanitize_config_value(snapshot);
+        let now = Utc::now();
+        let run = async move {
+            let mut tx = self.pool.begin().await.map_err(db_err)?;
+            let current = lock_job(&mut tx, id).await?;
+            if current.version != expected_version {
+                return Err(ScheduleServiceError::VersionConflict {
+                    expected: expected_version,
+                    current: current.version,
+                });
+            }
+            let agent_id = snapshot_required_string(&snapshot, "agent_id")
+                .map_err(|error| match error {
+                    ConfigRepoError::Validation { field, message } => {
+                        ScheduleServiceError::Validation { field, message }
+                    }
+                    other => ScheduleServiceError::Database(other.to_string()),
+                })
+                .and_then(|text| {
+                    Uuid::parse_str(text.trim()).map_err(|_| ScheduleServiceError::Validation {
+                        field: "agent_id".to_owned(),
+                        message: format!("invalid agent_id '{text}'"),
+                    })
+                })?;
+            let project_id =
+                snapshot_optional_uuid(&snapshot, "project_id").map_err(|error| match error {
+                    ConfigRepoError::Validation { field, message } => {
+                        ScheduleServiceError::Validation { field, message }
+                    }
+                    other => ScheduleServiceError::Database(other.to_string()),
+                })?;
+            let starts_at = snapshot_optional_datetime(&snapshot, "starts_at").map_err(
+                |error| match error {
+                    ConfigRepoError::Validation { field, message } => {
+                        ScheduleServiceError::Validation { field, message }
+                    }
+                    other => ScheduleServiceError::Database(other.to_string()),
+                },
+            )?;
+            let ends_at =
+                snapshot_optional_datetime(&snapshot, "ends_at").map_err(|error| match error {
+                    ConfigRepoError::Validation { field, message } => {
+                        ScheduleServiceError::Validation { field, message }
+                    }
+                    other => ScheduleServiceError::Database(other.to_string()),
+                })?;
+            let required = |key: &str| {
+                snapshot_required_string(&snapshot, key).map_err(|error| match error {
+                    ConfigRepoError::Validation { field, message } => {
+                        ScheduleServiceError::Validation { field, message }
+                    }
+                    other => ScheduleServiceError::Database(other.to_string()),
+                })
+            };
+            let fields = JobFields {
+                project_id,
+                name: required("name")?.to_owned(),
+                cron: required("cron")?.to_owned(),
+                timezone: required("timezone")?.to_owned(),
+                starts_at,
+                ends_at,
+                agent_id,
+                objective: required("objective")?.to_owned(),
+                success_criteria: snapshot
+                    .get("success_criteria")
+                    .cloned()
+                    .unwrap_or_else(|| json!({})),
+                budget: snapshot.get("budget").cloned().unwrap_or_else(|| json!({})),
+                enabled: snapshot
+                    .get("enabled")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                misfire_policy: resolve_misfire_policy(
+                    snapshot.get("misfire_policy").and_then(Value::as_str),
+                )?,
+                retry_policy: resolve_retry_policy(snapshot.get("retry_policy").cloned())?,
+            };
+            let (fields, schedule) = validate_fields(fields)?;
+            check_refs_in_tx(&mut tx, fields.agent_id, fields.project_id).await?;
+
+            let expired = is_expired(fields.ends_at, now);
+            let enabled = fields.enabled && !expired;
+            let next_run_at = compute_next(&schedule, &fields, enabled, now);
+            let job = update_row(&mut tx, id, &fields, enabled, next_run_at, now).await?;
+            let applied = job_snapshot(&job);
+            let (row_id, created_at) =
+                insert_config_version_row(&mut tx, id, job.version, &applied, actor).await?;
+
+            let mut appended = vec![append_event(&mut tx, "schedule.updated", &job).await?];
+            appended.push(
+                append_raw_event(
+                    &mut tx,
+                    "config.rollback",
+                    "schedule",
+                    id,
+                    json!({
+                        "entity_type": "schedule",
+                        "entity_id": id.to_string(),
+                        "version": job.version,
+                        "restored_from": target_version,
+                        "actor": actor,
+                    }),
+                )
+                .await?,
+            );
+            appended.push(
+                append_raw_event(
+                    &mut tx,
+                    "config.versioned",
+                    "schedule",
+                    id,
+                    versioned_payload(id, job.version, actor),
+                )
+                .await?,
+            );
+            tx.commit().await.map_err(db_err)?;
+            self.publish(appended);
+            Ok(ConfigVersion {
+                id: row_id,
+                entity_type: "schedule".to_owned(),
+                entity_id: id.to_string(),
+                version: job.version,
+                snapshot: applied,
+                actor: actor.to_owned(),
+                created_at,
+            })
+        };
+        run.await.map_err(map_restore_error)
+    }
 }

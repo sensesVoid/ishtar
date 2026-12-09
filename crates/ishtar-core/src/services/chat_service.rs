@@ -100,6 +100,9 @@ impl From<RepoError> for ChatServiceError {
             RepoError::Validation(message) => ChatServiceError::Validation(message),
             RepoError::NotFound => ChatServiceError::NotFound,
             RepoError::Conflict(message) => ChatServiceError::Conflict(message),
+            RepoError::VersionConflict { expected, current } => ChatServiceError::Conflict(
+                format!("version conflict: expected {expected}, current {current}"),
+            ),
             RepoError::Database(message) => ChatServiceError::Database(message),
         }
     }

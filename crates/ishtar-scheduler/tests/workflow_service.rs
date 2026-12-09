@@ -126,7 +126,7 @@ async fn create_defaults_event_and_both_token_keys_scrubbed(pool: PgPool) {
 
     assert_eq!(
         event_types(&pool, "workflow", workflow.id).await,
-        vec!["workflow.created"]
+        vec!["workflow.created", "config.versioned"]
     );
     let payload: Value = sqlx::query_scalar(
         "SELECT payload FROM events WHERE aggregate_type = 'workflow' AND aggregate_id = $1",
@@ -239,7 +239,7 @@ async fn update_version_conflict_mutates_nothing(pool: PgPool) {
     assert_eq!(after.version, 1);
     assert_eq!(
         event_types(&pool, "workflow", workflow.id).await,
-        vec!["workflow.created"]
+        vec!["workflow.created", "config.versioned"]
     );
 }
 
@@ -297,7 +297,12 @@ async fn update_success_increments_version_and_validates_definition(pool: PgPool
     assert_eq!(updated.definition["steps"][0]["message"], "bye");
     assert_eq!(
         event_types(&pool, "workflow", workflow.id).await,
-        vec!["workflow.created", "workflow.updated"]
+        vec![
+            "workflow.created",
+            "config.versioned",
+            "workflow.updated",
+            "config.versioned"
+        ]
     );
 }
 

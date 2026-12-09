@@ -145,6 +145,9 @@ fn map_tool_repo_error(error: RepoError) -> ImprovementServiceError {
         RepoError::Database(message) | RepoError::Conflict(message) => {
             ImprovementServiceError::Repository(message)
         }
+        RepoError::VersionConflict { expected, current } => ImprovementServiceError::Repository(
+            format!("version conflict: expected {expected}, current {current}"),
+        ),
         RepoError::Validation(message) => validation("tools", message),
         RepoError::NotFound => validation("tools", "tool assignment not found"),
     }
