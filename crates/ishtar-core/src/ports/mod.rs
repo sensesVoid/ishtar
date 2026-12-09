@@ -9,6 +9,7 @@ pub mod audit_repository;
 pub mod blob_store;
 pub mod event_store;
 pub mod generative_ui;
+pub mod improvement_repository;
 pub mod memory;
 pub mod message_repository;
 pub mod model_gateway;
@@ -33,6 +34,7 @@ pub use generative_ui::{
     ActionError, ExtractedColumn, ExtractedField, ExtractedForm, ExtractedTable, GenerativeUi,
     ResponseValidationError, UiContext, ValidatedAction, ValidatedResponse,
 };
+pub use improvement_repository::{ImprovementRepoError, ImprovementRepository};
 pub use memory::{
     CorrectedFact, DEFAULT_RECALL_BUDGET_TOKENS, MAX_RECALL_BUDGET_TOKENS, MemoryAdminRepository,
     MemoryCorrection, MemoryError, MemoryItem, MemoryPort, MemoryRetrieval,
@@ -46,8 +48,8 @@ pub use message_repository::{
 };
 pub use model_gateway::{
     CreateGatewaySession, GatewayError, GatewayEvent, GatewayEventKind, GatewayHealth,
-    GatewayMessage, GatewayPrompt, GatewaySession, GatewaySkillRef, InstructionEntry, ModelGateway,
-    ModelRef, ModelSummary, PromptReceipt, ProviderSummary,
+    GatewayMessage, GatewayPrompt, GatewaySession, GatewaySkillRef, GenerateTextRequest,
+    InstructionEntry, ModelGateway, ModelRef, ModelSummary, PromptReceipt, ProviderSummary,
 };
 pub use project_repository::ProjectRepository;
 pub use readiness::{MemoryReadiness, Readiness, WorkerReadiness};

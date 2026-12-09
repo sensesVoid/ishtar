@@ -18,8 +18,8 @@ use tracing_subscriber::EnvFilter;
 use tracing_subscriber::prelude::*;
 
 use crate::routes::{
-    agents, approvals, artifacts, events, generative, health, memories, messages, models, projects,
-    schedules, sessions, tasks, tools, workflows,
+    agents, approvals, artifacts, events, generative, health, improvements, memories, messages,
+    models, projects, schedules, sessions, tasks, tools, workflows,
 };
 
 /// Build the API router.
@@ -150,6 +150,32 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/agents/{id}", get(agents::get).put(agents::update))
         .route("/api/v1/agents/{id}/status", post(agents::set_status))
         .route("/api/v1/agents/{id}/versions", get(agents::versions))
+        // EXT-01: controlled improvement proposals + evaluation.
+        .route(
+            "/api/v1/agents/{id}/improvements",
+            get(improvements::list_for_agent).post(improvements::create),
+        )
+        .route(
+            "/api/v1/agents/{id}/improvements/rollback",
+            post(improvements::rollback),
+        )
+        .route("/api/v1/improvements/{id}", get(improvements::get))
+        .route(
+            "/api/v1/improvements/{id}/evaluate",
+            post(improvements::evaluate),
+        )
+        .route(
+            "/api/v1/improvements/{id}/decision",
+            post(improvements::decision),
+        )
+        .route(
+            "/api/v1/improvements/{id}/publish",
+            post(improvements::publish),
+        )
+        .route(
+            "/api/v1/eval-cases",
+            get(improvements::list_eval_cases).post(improvements::create_eval_case),
+        )
         // AGT-07: tool registry projection + per-agent assignments.
         .route("/api/v1/tools", get(tools::list_tools))
         .route(

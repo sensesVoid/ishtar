@@ -3,6 +3,7 @@
 
 pub mod agent;
 pub mod artifact;
+pub mod improvement;
 pub mod message;
 pub mod project;
 pub mod session;

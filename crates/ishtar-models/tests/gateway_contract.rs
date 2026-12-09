@@ -9,8 +9,8 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use ishtar_core::{
-    CreateGatewaySession, GatewayError, GatewayEventKind, GatewayPrompt, InstructionEntry,
-    ModelGateway, ModelRef,
+    CreateGatewaySession, GatewayError, GatewayEventKind, GatewayPrompt, GenerateTextRequest,
+    InstructionEntry, ModelGateway, ModelRef,
 };
 use ishtar_models::{OpenCodeGateway, OpenCodeGatewayConfig};
 use serde_json::{Value, json};
@@ -225,6 +225,44 @@ async fn prompt_sends_idempotency_id_and_text() {
     let body: Value = serde_json::from_slice(&prompt_request.body).unwrap();
     assert_eq!(body["text"], "hello gateway");
     assert_eq!(body["id"], format!("msg_{}", key.simple()));
+}
+
+#[tokio::test]
+async fn generate_text_posts_prompt_and_model_and_returns_text() {
+    // EXT-01: Context7-verified stateless route
+    // `POST /api/experimental/generate/text`
+    // (`{prompt, model?}` → `{data:{text}}`).
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/experimental/generate/text"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": {"text": "{\"proposal\": {}, \"rationale\": \"r\"}"}
+        })))
+        .mount(&server)
+        .await;
+
+    let text = gateway(&server)
+        .generate_text(GenerateTextRequest {
+            prompt: "propose something".to_owned(),
+            model: Some(ModelRef {
+                provider_id: "opencode".to_owned(),
+                model_id: "small-model".to_owned(),
+                variant: None,
+            }),
+        })
+        .await
+        .unwrap();
+    assert_eq!(text, "{\"proposal\": {}, \"rationale\": \"r\"}");
+
+    let requests = server.received_requests().await.expect("requests recorded");
+    let request = requests
+        .iter()
+        .find(|r| r.method == wiremock::http::Method::POST)
+        .expect("a POST was sent");
+    let body: Value = serde_json::from_slice(&request.body).unwrap();
+    assert_eq!(body["prompt"], "propose something");
+    assert_eq!(body["model"]["id"], "small-model");
+    assert_eq!(body["model"]["providerID"], "opencode");
 }
 
 #[tokio::test]

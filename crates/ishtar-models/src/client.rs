@@ -20,7 +20,8 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use ishtar_core::{
     CreateGatewaySession, GatewayError, GatewayEvent, GatewayHealth, GatewayMessage, GatewayPrompt,
-    GatewaySession, InstructionEntry, ModelGateway, ModelSummary, PromptReceipt, ProviderSummary,
+    GatewaySession, GenerateTextRequest, InstructionEntry, ModelGateway, ModelSummary,
+    PromptReceipt, ProviderSummary,
 };
 use reqwest::Method;
 use serde_json::{Value, json};
@@ -366,6 +367,38 @@ impl ModelGateway for OpenCodeGateway {
     async fn interrupt(&self, session_id: &str) -> Result<(), GatewayError> {
         let path = format!("/api/session/{}/interrupt", encode_segment(session_id));
         self.send_empty(Method::POST, &path, Some(&json!({}))).await
+    }
+
+    async fn generate_text(&self, request: GenerateTextRequest) -> Result<String, GatewayError> {
+        // EXT-01: the Context7-verified stateless route
+        // `POST /api/experimental/generate/text`
+        // (`{prompt, model?}` → `{data:{text}}`). No tools invoked,
+        // no session created, no permission approval involved. A
+        // pinned server without the route answers 404, which maps to
+        // an honest provider error upstream.
+        let mut body = serde_json::Map::new();
+        body.insert("prompt".to_owned(), Value::String(request.prompt));
+        if let Some(model) = &request.model {
+            body.insert("model".to_owned(), dto::model_ref_body(model));
+        }
+        let value = self
+            .send_json(
+                Method::POST,
+                "/api/experimental/generate/text",
+                Some(&Value::Object(body)),
+            )
+            .await?;
+        let inner = dto::data_of(&value);
+        match inner.as_str() {
+            Some(text) => Ok(text.to_owned()),
+            None => inner
+                .get("text")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned)
+                .ok_or_else(|| {
+                    GatewayError::Upstream(200, "generate/text response carried no text".to_owned())
+                }),
+        }
     }
 
     async fn messages(&self, session_id: &str) -> Result<Vec<GatewayMessage>, GatewayError> {

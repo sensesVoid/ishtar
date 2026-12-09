@@ -10,6 +10,7 @@ async-trait.workspace = true
 chrono.workspace = true
 ishtar-core = { path = "../ishtar-core" }
 ishtar-domain = { path = "../ishtar-domain" }
+serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 uuid.workspace = true

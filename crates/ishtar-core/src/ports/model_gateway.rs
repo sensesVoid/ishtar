@@ -171,6 +171,15 @@ pub struct GatewayFileRef {
     pub name: Option<String>,
 }
 
+/// One stateless text generation (EXT-01): a single prompt in, the
+/// assistant text out. No session, no tools — the caller supplies the
+/// full bounded prompt and receives only the generated text.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GenerateTextRequest {
+    pub prompt: String,
+    pub model: Option<ModelRef>,
+}
+
 /// A prompt to send to a session.
 #[derive(Clone, Debug, PartialEq)]
 pub struct GatewayPrompt {
@@ -282,6 +291,21 @@ pub trait ModelGateway: Send + Sync {
         let _ = (session_id, request_id, decision);
         Err(GatewayError::Unavailable(
             "permission replies are not supported by this gateway".to_owned(),
+        ))
+    }
+    /// Stateless one-shot generation (EXT-01). The pinned OpenCode
+    /// adapter implements the verified
+    /// `POST /api/experimental/generate/text` route
+    /// (`{prompt, model?} → {data:{text}}`, Context7
+    /// `/anomalyco/opencode` protocol `generate.text`). No tools are
+    /// invoked and no `approve_once` approval is needed. Default:
+    /// explicitly unavailable (no invented routes) so gateways/fakes
+    /// without the verified route fail honestly as provider
+    /// unavailable instead of half-working.
+    async fn generate_text(&self, request: GenerateTextRequest) -> Result<String, GatewayError> {
+        let _ = request;
+        Err(GatewayError::Unavailable(
+            "stateless text generation is not supported by this gateway".to_owned(),
         ))
     }
     async fn messages(&self, session_id: &str) -> Result<Vec<GatewayMessage>, GatewayError>;

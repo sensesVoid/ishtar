@@ -1231,6 +1231,7 @@ dependencies = [
  "chrono",
  "ishtar-core",
  "ishtar-domain",
+ "serde",
  "serde_json",
  "thiserror",
  "tokio",
