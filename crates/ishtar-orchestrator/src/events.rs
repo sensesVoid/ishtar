@@ -406,6 +406,35 @@ pub fn message_id(payload: &Value) -> Option<String> {
     .map(str::to_owned)
 }
 
+/// OpenCode part id in a text/reasoning payload, when present
+/// (`partID`/`partId`/`part_id` aliases; never the bare `id`).
+pub fn part_id(payload: &Value) -> Option<String> {
+    payload_str(payload, &["partID", "partId", "part_id"]).map(str::to_owned)
+}
+
+/// AUT-06 duplicate-replay key for text/reasoning events: the
+/// message/part identity plus, for deltas, the delta text. Returns
+/// `None` for non-message kinds and for payloads carrying neither a
+/// part id nor a message id (legacy events are never deduped).
+pub fn message_part_event_key(kind: &GatewayEventKind, payload: &Value) -> Option<String> {
+    let (part_type, phase): (&str, &str) = match kind {
+        GatewayEventKind::TextStarted => ("text", "started"),
+        GatewayEventKind::TextDelta => ("text", "delta"),
+        GatewayEventKind::TextEnded => ("text", "ended"),
+        GatewayEventKind::ReasoningStarted => ("reasoning", "started"),
+        GatewayEventKind::ReasoningDelta => ("reasoning", "delta"),
+        GatewayEventKind::ReasoningEnded => ("reasoning", "ended"),
+        _ => return None,
+    };
+    let identity = part_id(payload).or_else(|| message_id(payload))?;
+    let delta = if phase == "delta" {
+        payload_delta(payload).unwrap_or_default()
+    } else {
+        ""
+    };
+    Some(format!("{part_type}:{phase}:{identity}:{delta}"))
+}
+
 pub fn tool_call_id(payload: &Value) -> Option<String> {
     payload_str(
         payload,

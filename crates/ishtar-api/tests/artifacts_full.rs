@@ -966,6 +966,82 @@ async fn gc_reports_and_removes_orphans_but_never_referenced(pool: PgPool) {
     let _ = std::fs::remove_dir_all(&data_dir);
 }
 
+/// AUT-06: two GC passes running concurrently are safe — neither
+/// errors, the orphan is removed, referenced bytes survive, and a
+/// further pass is a clean no-op.
+#[sqlx::test]
+async fn gc_concurrent_passes_are_safe_and_never_remove_referenced(pool: PgPool) {
+    MIGRATOR.run(&pool).await.unwrap();
+    let data_dir = temp_data_dir();
+    let app = router(state(pool.clone(), data_dir.clone()));
+
+    let created = upload(
+        &app,
+        "keep.txt",
+        "text/plain",
+        b"keep me",
+        &UploadFields::bare(),
+    )
+    .await;
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let keep_id = body_json(created).await["id"].as_str().unwrap().to_owned();
+    let keep_path: String =
+        sqlx::query_scalar("SELECT storage_path FROM artifact_versions WHERE artifact_id = $1")
+            .bind(Uuid::parse_str(&keep_id).unwrap())
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+
+    let orphan_rel = format!("artifacts/unfiled/{}/v1/orphan.txt", Uuid::now_v7());
+    let orphan_abs = data_dir.join(&orphan_rel);
+    std::fs::create_dir_all(orphan_abs.parent().unwrap()).unwrap();
+    std::fs::write(&orphan_abs, b"orphan").unwrap();
+
+    let app_a = app.clone();
+    let app_b = app.clone();
+    let (run_a, run_b) = tokio::join!(
+        app_a.oneshot(authorized("POST", "/api/v1/artifacts/gc")),
+        app_b.oneshot(authorized("POST", "/api/v1/artifacts/gc")),
+    );
+    let run_a = run_a.unwrap();
+    let run_b = run_b.unwrap();
+    assert_eq!(run_a.status(), StatusCode::OK);
+    assert_eq!(run_b.status(), StatusCode::OK);
+    let removed_a = body_json(run_a).await["orphans_removed"]
+        .as_u64()
+        .unwrap_or(99);
+    let removed_b = body_json(run_b).await["orphans_removed"]
+        .as_u64()
+        .unwrap_or(99);
+    assert!(
+        removed_a <= 1 && removed_b <= 1,
+        "each pass removes at most the one orphan"
+    );
+    assert!(
+        !orphan_abs.exists(),
+        "orphan removed by the concurrent passes"
+    );
+    assert!(
+        data_dir.join(&keep_path).exists(),
+        "referenced version survives concurrent GC"
+    );
+
+    // Steady state: another pass removes nothing and still succeeds.
+    let again = app
+        .clone()
+        .oneshot(authorized("POST", "/api/v1/artifacts/gc"))
+        .await
+        .unwrap();
+    assert_eq!(again.status(), StatusCode::OK);
+    assert_eq!(body_json(again).await["orphans_removed"], 0);
+
+    let download = get_json(&app, &format!("/api/v1/artifacts/{keep_id}/download")).await;
+    assert_eq!(download.status(), StatusCode::OK);
+    assert_eq!(&body_bytes(download).await[..], b"keep me");
+
+    let _ = std::fs::remove_dir_all(&data_dir);
+}
+
 #[sqlx::test]
 async fn purge_after_retention_only_without_live_link(pool: PgPool) {
     MIGRATOR.run(&pool).await.unwrap();

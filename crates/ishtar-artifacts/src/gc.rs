@@ -65,8 +65,21 @@ pub async fn run_gc(service: &ArtifactService) -> Result<GcReport, ArtifactServi
 
     let mut report = collect_report(service).await?;
     report.purged_artifacts = purged_artifacts;
+    // AUT-06 concurrent safety: re-read the referenced set right
+    // before deleting, so a version that became referenced after
+    // the snapshot (concurrent upload/GC) is never removed, and
+    // two GC passes racing over the same orphan are idempotent
+    // (`delete_blob_quietly` tolerates the loser seeing it gone).
+    let referenced_now: HashSet<String> = service
+        .referenced_version_paths()
+        .await?
+        .into_iter()
+        .collect();
     let mut removed = 0;
     for orphan in &report.orphan_files {
+        if referenced_now.contains(orphan) {
+            continue;
+        }
         service.delete_blob_quietly(orphan).await;
         removed += 1;
     }
