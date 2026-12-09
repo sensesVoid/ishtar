@@ -37,6 +37,6 @@ pub use migrate::{MIGRATOR, ensure_current, run};
 pub use project_repository::PgProjectRepository;
 pub use readiness::{PgReadiness, PgWorkerHeartbeatRepository};
 pub use session_repository::PgSessionRepository;
-pub use task_repository::{PgTaskRepository, PgTaskStatusPort};
+pub use task_repository::{PgTaskRepository, PgTaskStatusPort, TaskHistoryPage};
 pub use tool_call_repository::PgToolCallRepository;
 pub use tool_repository::PgToolRepository;

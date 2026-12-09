@@ -158,7 +158,13 @@ async fn create_rolls_back_without_event_when_agent_missing(pool: PgPool) {
         .create(new_job(Uuid::now_v7()), utc("2024-01-01T00:00:00Z"))
         .await
         .unwrap_err();
-    assert!(matches!(err, ScheduleServiceError::Database(_)));
+    // AUT-05: an unknown agent is now a field validation error
+    // (422 at the API) rather than an opaque FK database error; the
+    // atomicity assertions below are unchanged.
+    assert!(matches!(
+        err,
+        ScheduleServiceError::Validation { ref field, .. } if field == "agent_id"
+    ));
 
     let jobs: i64 = sqlx::query_scalar("SELECT count(*) FROM scheduled_jobs")
         .fetch_one(&pool)

@@ -19,7 +19,7 @@ use tracing_subscriber::prelude::*;
 
 use crate::routes::{
     agents, approvals, artifacts, events, generative, health, memories, messages, models, projects,
-    sessions, tasks, tools, workflows,
+    schedules, sessions, tasks, tools, workflows,
 };
 
 /// Build the API router.
@@ -181,6 +181,29 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/api/v1/workflows/{id}/run", post(workflows::run))
         .route("/api/v1/workflows/{id}/runs", get(workflows::list_runs))
+        .route(
+            "/api/v1/workflows/{id}/runs/{run_id}",
+            get(workflows::get_workflow_run_nested),
+        )
+        // AUT-05: schedules + runs + execution history. Run-now
+        // creates the task/run only; `next_run_at` is unchanged.
+        .route(
+            "/api/v1/schedules",
+            get(schedules::list).post(schedules::create),
+        )
+        .route(
+            "/api/v1/schedules/{id}",
+            get(schedules::get)
+                .put(schedules::update)
+                .delete(schedules::delete),
+        )
+        .route("/api/v1/schedules/{id}/run", post(schedules::run_now))
+        .route("/api/v1/schedules/{id}/runs", get(schedules::list_runs))
+        .route(
+            "/api/v1/schedules/{id}/runs/{run_id}",
+            get(schedules::get_run),
+        )
+        .route("/api/v1/history", get(tasks::history))
         .route("/api/v1/workflow-runs/{id}", get(workflows::get_run))
         .route(
             "/api/v1/workflow-runs/{id}/cancel",

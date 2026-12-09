@@ -10,6 +10,7 @@ pub mod memories;
 pub mod messages;
 pub mod models;
 pub mod projects;
+pub mod schedules;
 pub mod sessions;
 pub mod tasks;
 pub mod tools;

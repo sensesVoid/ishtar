@@ -25,6 +25,13 @@ const SELECT_COLUMNS: &str = "id, project_id, agent_id, parent_task_id, objectiv
      success_criteria, plan, status, priority, budget, usage, version, idempotency_key, \
      created_at, started_at, ended_at, error";
 
+/// One page of execution history (AUT-05).
+#[derive(Debug, Clone)]
+pub struct TaskHistoryPage {
+    pub items: Vec<Task>,
+    pub next_cursor: Option<String>,
+}
+
 const TASK_AGGREGATE: &str = "task";
 pub const TASK_CREATED: &str = "task.created";
 pub const TASK_STATUS_CHANGED: &str = "task.status_changed";
@@ -512,6 +519,76 @@ impl PgTaskRepository {
             .await
             .map_err(db_err)?;
         rows.into_iter().map(TaskRow::into_domain).collect()
+    }
+
+    /// Execution history (AUT-05): tasks filtered by status/agent/
+    /// project and a `[from, to)` creation window, newest first with
+    /// cursor pagination. Cursor is `<created_at_rfc3339>|<id>` of the
+    /// previous page's last item.
+    pub async fn history(
+        &self,
+        filter: TaskFilter,
+        from: Option<DateTime<Utc>>,
+        to: Option<DateTime<Utc>>,
+        cursor: Option<String>,
+        limit: i64,
+    ) -> Result<TaskHistoryPage, TaskError> {
+        let limit = limit.clamp(1, 500);
+        let mut query = QueryBuilder::new(format!("SELECT {SELECT_COLUMNS} FROM tasks WHERE 1=1"));
+        if let Some(status) = filter.status {
+            query.push(" AND status = ").push_bind(status.as_str());
+        }
+        if let Some(agent_id) = filter.agent_id {
+            query.push(" AND agent_id = ").push_bind(agent_id);
+        }
+        if let Some(project_id) = filter.project_id {
+            query.push(" AND project_id = ").push_bind(project_id);
+        }
+        if let Some(from) = from {
+            query.push(" AND created_at >= ").push_bind(from);
+        }
+        if let Some(to) = to {
+            query.push(" AND created_at < ").push_bind(to);
+        }
+        if let Some(cursor) = cursor
+            && !cursor.trim().is_empty()
+        {
+            let (ts_raw, id_raw) = cursor.trim().split_once('|').ok_or_else(|| {
+                TaskError::Validation("cursor must be '<created_at>|<id>'".to_owned())
+            })?;
+            let ts: DateTime<Utc> = ts_raw
+                .parse()
+                .map_err(|_| TaskError::Validation("cursor timestamp is invalid".to_owned()))?;
+            let id = Uuid::parse_str(id_raw.trim())
+                .map_err(|_| TaskError::Validation("cursor id must be a UUID".to_owned()))?;
+            query
+                .push(" AND (created_at, id) < (")
+                .push_bind(ts)
+                .push(", ")
+                .push_bind(id)
+                .push(")");
+        }
+        query
+            .push(" ORDER BY created_at DESC, id DESC LIMIT ")
+            .push_bind(limit + 1);
+        let rows: Vec<TaskRow> = query
+            .build_query_as()
+            .fetch_all(&self.pool)
+            .await
+            .map_err(db_err)?;
+        let mut items: Vec<Task> = rows
+            .into_iter()
+            .map(TaskRow::into_domain)
+            .collect::<Result<Vec<_>, _>>()?;
+        let next_cursor = if items.len() as i64 > limit {
+            items.truncate(limit as usize);
+            items
+                .last()
+                .map(|t| format!("{}|{}", t.created_at.to_rfc3339(), t.id))
+        } else {
+            None
+        };
+        Ok(TaskHistoryPage { items, next_cursor })
     }
 
     /// `RUNNING → WAITING_APPROVAL`, lenient (no-op when already
