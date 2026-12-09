@@ -9,6 +9,13 @@ export const server = setupServer(
   http.get("/api/v1/sessions", () =>
     HttpResponse.json({ items: [], next_cursor: null }),
   ),
+  // EXT-01 defaults: improvement history + eval cases (tests override).
+  http.get("/api/v1/agents/:id/improvements", () =>
+    HttpResponse.json({ items: [], next_cursor: null }),
+  ),
+  http.get("/api/v1/eval-cases", () =>
+    HttpResponse.json({ items: [], next_cursor: null }),
+  ),
   http.get("/api/v1/models", () => HttpResponse.json({ items: [], providers: [] })),
   http.get("/api/v1/providers", () => HttpResponse.json({ items: [] })),
   http.get("/api/v1/sessions/:id/messages", () =>

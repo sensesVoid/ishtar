@@ -190,6 +190,67 @@ export function toolRefProblems(
   return { unknown: selectedKeys.filter((key) => !known.has(key)) };
 }
 
+/** Improvement lifecycle statuses (`ImprovementStatus` EXT-01 wire values). */
+export const IMPROVEMENT_STATUSES = [
+  "proposed",
+  "testing",
+  "approved",
+  "rejected",
+  "published",
+] as const;
+export type ImprovementStatus = (typeof IMPROVEMENT_STATUSES)[number];
+
+export const improvementStatusSchema = z.enum(IMPROVEMENT_STATUSES);
+
+/**
+ * One improvement proposal (EXT-01). `proposal` is the validated
+ * proposable patch only; `eval`, `diff`, and `monitoring` are
+ * server-computed read-model extras parsed defensively by the
+ * improvement components (only allowlisted fields are rendered).
+ */
+export const improvementSchema = z.object({
+  id: z.uuid(),
+  agent_id: z.uuid(),
+  base_version: z.number().int(),
+  status: improvementStatusSchema,
+  proposal: z.record(z.string(), z.unknown()).default({}),
+  rationale: z.string().default(""),
+  eval: z.unknown().nullable().optional(),
+  decision_reason: z.string().nullable().optional(),
+  created_at: z.string(),
+  decided_at: z.string().nullable().optional(),
+  decided_by: z.string().nullable().optional(),
+  diff: z.unknown().optional(),
+  monitoring: z.unknown().optional(),
+});
+export type Improvement = z.infer<typeof improvementSchema>;
+
+/** `GET /agents/{id}/improvements` envelope. */
+export const improvementListSchema = z.object({
+  items: z.array(improvementSchema),
+  next_cursor: z.string().nullable().optional(),
+});
+export type ImprovementList = z.infer<typeof improvementListSchema>;
+
+/** One dry-run eval case (fixtures are scrubbed server-side). */
+export const evalCaseSchema = z.object({
+  id: z.uuid(),
+  name: z.string(),
+  agent_id: z.uuid().nullable().optional(),
+  objective: z.string(),
+  success_criteria: z.unknown(),
+  fixture: z.unknown().optional(),
+  enabled: z.boolean().default(true),
+});
+export type EvalCase = z.infer<typeof evalCaseSchema>;
+
+/** `GET /eval-cases` envelope. */
+export const evalCaseListSchema = z.object({
+  items: z.array(evalCaseSchema),
+  next_cursor: z.string().nullable().optional(),
+});
+export type EvalCaseList = z.infer<typeof evalCaseListSchema>;
+
 /**
  * Human labels of fields that differ between the version a form was
  * editing (`base`) and the server's current agent — shown in the 409

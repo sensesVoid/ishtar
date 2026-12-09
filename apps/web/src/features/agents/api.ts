@@ -6,12 +6,20 @@ import {
   agentSchema,
   agentToolsSchema,
   agentVersionListSchema,
+  evalCaseListSchema,
+  evalCaseSchema,
+  improvementListSchema,
+  improvementSchema,
   toolListSchema,
   type Agent,
   type AgentLimits,
   type AgentList,
   type AgentTools,
   type AgentVersionList,
+  type EvalCase,
+  type EvalCaseList,
+  type Improvement,
+  type ImprovementList,
   type MemoryScope,
   type AgentStatus,
   type ToolList,
@@ -180,6 +188,103 @@ export function replaceAgentTools(
   return apiFetch(`/agents/${agentId}/tools`, agentToolsSchema, {
     method: "PUT",
     body: JSON.stringify({ tool_keys: toolKeys }),
+  });
+}
+
+/**
+ * Improvement client (EXT-01): generation stores a `proposed` patch
+ * only; evaluation is dry-run; approval marks `approved`; publish
+ * creates one new agent version. Payloads carry ids/keys only.
+ */
+
+/** `GET /agents/{id}/improvements` — history, newest first. */
+export function listImprovements(agentId: string): Promise<ImprovementList> {
+  return apiFetch(`/agents/${agentId}/improvements`, improvementListSchema);
+}
+
+export interface CreateImprovementInput {
+  base_version: number;
+  /** Absent = server selects recent failed/weak tasks; `[]` = none. */
+  task_ids?: string[];
+}
+
+/** `POST /agents/{id}/improvements` — generate + validate (201). */
+export function createImprovement(
+  agentId: string,
+  input: CreateImprovementInput,
+): Promise<Improvement> {
+  return apiFetch(`/agents/${agentId}/improvements`, improvementSchema, {
+    method: "POST",
+    body: JSON.stringify(input),
+  });
+}
+
+/** `GET /improvements/{id}` — proposal + eval + diff (+ monitoring). */
+export function getImprovement(id: string): Promise<Improvement> {
+  return apiFetch(`/improvements/${id}`, improvementSchema);
+}
+
+/** `POST /improvements/{id}/evaluate` — dry-run; stores the report. */
+export function evaluateImprovement(id: string): Promise<Improvement> {
+  return apiFetch(`/improvements/${id}/evaluate`, improvementSchema, {
+    method: "POST",
+  });
+}
+
+/** `POST /improvements/{id}/decision` — approve/reject (never applies). */
+export function decideImprovement(
+  id: string,
+  decision: "approve" | "reject",
+  reason?: string,
+): Promise<Improvement> {
+  return apiFetch(`/improvements/${id}/decision`, improvementSchema, {
+    method: "POST",
+    body: JSON.stringify({
+      decision,
+      ...(reason?.trim() ? { reason: reason.trim() } : {}),
+    }),
+  });
+}
+
+/** `POST /improvements/{id}/publish` — creates one new agent version. */
+export function publishImprovement(id: string): Promise<Improvement> {
+  return apiFetch(`/improvements/${id}/publish`, improvementSchema, {
+    method: "POST",
+  });
+}
+
+/** `POST /agents/{id}/improvements/rollback` — old snapshot as a new version. */
+export function rollbackAgent(
+  agentId: string,
+  version: number,
+  expectedVersion: number,
+): Promise<Agent> {
+  return apiFetch(`/agents/${agentId}/improvements/rollback`, agentSchema, {
+    method: "POST",
+    body: JSON.stringify({ version, expected_version: expectedVersion }),
+  });
+}
+
+/** `GET /eval-cases?agent_id=` — enabled + disabled cases. */
+export function listEvalCases(agentId?: string): Promise<EvalCaseList> {
+  const path = agentId ? `/eval-cases?agent_id=${agentId}` : "/eval-cases";
+  return apiFetch(path, evalCaseListSchema);
+}
+
+export interface CreateEvalCaseInput {
+  name: string;
+  agent_id?: string | null;
+  objective: string;
+  success_criteria: unknown;
+  fixture?: Record<string, unknown>;
+  enabled?: boolean;
+}
+
+/** `POST /eval-cases` (201). */
+export function createEvalCase(input: CreateEvalCaseInput): Promise<EvalCase> {
+  return apiFetch("/eval-cases", evalCaseSchema, {
+    method: "POST",
+    body: JSON.stringify(input),
   });
 }
 

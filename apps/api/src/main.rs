@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use anyhow::Context;
-use ishtar_agents::{AgentService, MemorySkillResolver};
+use ishtar_agents::{AgentService, ImprovementService, MemorySkillResolver};
 use ishtar_api::{AppState, CompositeReadiness, init_tracing, router};
 use ishtar_artifacts::{ArtifactService, FsBlobStore};
 use ishtar_core::config::{Environment, Settings};
@@ -15,10 +15,10 @@ use ishtar_core::ports::{
 use ishtar_core::services::MemoryAdminService;
 use ishtar_database::{
     PgAgentRepository, PgApprovalRepository, PgApprovalTaskPort, PgArtifactRepository,
-    PgAuditRepository, PgExecutionRepository, PgMemoryAdminRepository, PgMemoryRetrievalRepository,
-    PgMemoryScopeRepository, PgMessageRepository, PgPermissionRepository, PgProjectRepository,
-    PgReadiness, PgSessionRepository, PgTaskRepository, PgTaskStatusPort, PgToolCallRepository,
-    PgToolRepository, migrate,
+    PgAuditRepository, PgExecutionRepository, PgImprovementRepository, PgMemoryAdminRepository,
+    PgMemoryRetrievalRepository, PgMemoryScopeRepository, PgMessageRepository,
+    PgPermissionRepository, PgProjectRepository, PgReadiness, PgSessionRepository,
+    PgTaskRepository, PgTaskStatusPort, PgToolCallRepository, PgToolRepository, migrate,
 };
 use ishtar_events::{EventBus, PgEventStore};
 use ishtar_memory::{
@@ -137,6 +137,9 @@ async fn main() -> anyhow::Result<()> {
         None => Arc::new(PgReadiness::new(pool.clone())),
     };
 
+    // EXT-01 additionally holds the gateway for proposal generation
+    // and dry-run evaluation (stateless text generation only).
+    let gateway_for_improvements = gateway.clone();
     let state = AppState::new(
         settings,
         readiness,
@@ -160,10 +163,11 @@ async fn main() -> anyhow::Result<()> {
         Some((_, _, memory, _)) => Arc::new(MemorySkillResolver::new(memory.clone())),
         None => Arc::new(MemorySkillResolver::unavailable()),
     };
-    let mut state = state.with_agents(Arc::new(AgentService::new(
+    let agent_service = Arc::new(AgentService::new(
         Arc::new(PgAgentRepository::new(pool.clone(), bus.clone())),
         skill_resolver.clone(),
-    )));
+    ));
+    let mut state = state.with_agents(agent_service.clone());
     // AGT-04: persistent tasks + execution/tool-call records.
     let task_service = Arc::new(TaskService::new(
         PgTaskRepository::new(pool.clone(), bus.clone()),
@@ -221,6 +225,19 @@ async fn main() -> anyhow::Result<()> {
     state = state
         .with_tools(tool_registry.clone())
         .with_tool_repository(tool_repo.clone());
+
+    // EXT-01: controlled improvement proposals + dry-run evaluation
+    // over the shared agent service, skill resolver, tool
+    // repository, and model gateway. Generation/evaluation use
+    // stateless text generation only — no tools are invoked.
+    let improvements = Arc::new(ImprovementService::new(
+        Arc::new(PgImprovementRepository::new(pool.clone())),
+        agent_service.clone(),
+        skill_resolver.clone(),
+        tool_repo.clone(),
+        gateway_for_improvements.clone(),
+    ));
+    state = state.with_improvements(improvements);
 
     // AGT-03: mount the ISHTAR MCP tool gateway at /mcp. The signer
     // key comes from ISHTAR_MCP_TOKEN_KEY, falling back to the instance

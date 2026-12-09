@@ -24,6 +24,7 @@ import {
 } from "@/features/agents/api";
 import { AgentForm } from "@/features/agents/AgentForm";
 import { AgentTestRun } from "@/features/agents/AgentTestRun";
+import { ImprovementPanel } from "@/features/agents/ImprovementPanel";
 import type { Agent } from "@/features/agents/types";
 import { listTasks } from "@/features/executions/api";
 import { formatTime, objectiveExcerpt } from "@/features/executions/types";
@@ -298,6 +299,24 @@ export function AgentDetailPage({ agentId: agentIdProp }: AgentDetailPageProps =
               ))}
             </ul>
           )}
+        </CardContent>
+      </Card>
+
+      <Card>
+        <CardHeader>
+          <CardTitle>Improvements</CardTitle>
+          <CardDescription>
+            Controlled proposals: evaluate dry-run, approve, then publish as a new
+            version. Permissions and protected instructions can never be proposed.
+          </CardDescription>
+        </CardHeader>
+        <CardContent>
+          <ImprovementPanel
+            agentId={current.id}
+            currentVersion={current.version}
+            recentTasks={runs}
+            versions={snapshots.map((snapshot) => snapshot.version)}
+          />
         </CardContent>
       </Card>
 

@@ -12,7 +12,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use ishtar_agents::AgentService;
+use ishtar_agents::{AgentService, ImprovementService};
 use ishtar_artifacts::ArtifactService;
 use ishtar_core::config::Settings;
 use ishtar_core::ports::{
@@ -167,6 +167,10 @@ pub struct AppState {
     /// AUT-05: scheduled jobs + manual runs (Postgres repository).
     /// `None` makes `/schedules` return 503.
     schedules: Option<Arc<ishtar_scheduler::PgScheduleRepository>>,
+    /// EXT-01: controlled improvement proposals + dry-run evaluation
+    /// (Postgres repository + agent/skill/tool ports + model
+    /// gateway). `None` makes the improvement routes return 503.
+    improvements: Option<Arc<ImprovementService>>,
 }
 
 impl AppState {
@@ -210,6 +214,7 @@ impl AppState {
             approvals: None,
             workflows: None,
             schedules: None,
+            improvements: None,
         }
     }
 
@@ -287,6 +292,15 @@ impl AppState {
         schedules: Arc<ishtar_scheduler::PgScheduleRepository>,
     ) -> Self {
         self.schedules = Some(schedules);
+        self
+    }
+
+    /// Wire the EXT-01 improvement service. The composition root
+    /// builds it from `PgImprovementRepository`, the shared agent
+    /// service + skill resolver, the tool repository, and the model
+    /// gateway.
+    pub fn with_improvements(mut self, service: Arc<ImprovementService>) -> Self {
+        self.improvements = Some(service);
         self
     }
 
@@ -458,6 +472,11 @@ impl AppState {
     /// The AUT-05 schedule repository, when wired.
     pub fn schedules(&self) -> Option<Arc<ishtar_scheduler::PgScheduleRepository>> {
         self.schedules.clone()
+    }
+
+    /// The EXT-01 improvement service, when wired.
+    pub fn improvements(&self) -> Option<Arc<ImprovementService>> {
+        self.improvements.clone()
     }
 
     /// The artifact upload/version/read use case (COR-06).
