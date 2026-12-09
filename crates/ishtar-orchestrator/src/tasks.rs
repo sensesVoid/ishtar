@@ -89,6 +89,18 @@ impl TaskService {
         self.tasks.list(filter).await
     }
 
+    /// Execution history with date window + cursor pagination (AUT-05).
+    pub async fn history(
+        &self,
+        filter: TaskFilter,
+        from: Option<chrono::DateTime<chrono::Utc>>,
+        to: Option<chrono::DateTime<chrono::Utc>>,
+        cursor: Option<String>,
+        limit: i64,
+    ) -> Result<ishtar_database::TaskHistoryPage, TaskError> {
+        self.tasks.history(filter, from, to, cursor, limit).await
+    }
+
     pub async fn cancel(
         &self,
         task_id: Uuid,

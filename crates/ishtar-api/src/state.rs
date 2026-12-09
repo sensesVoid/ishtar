@@ -164,6 +164,9 @@ pub struct AppState {
     /// execution happens in the worker's workflow scheduler).
     /// `None` makes `/workflows` return 503.
     workflows: Option<Arc<ishtar_scheduler::PgWorkflowRepository>>,
+    /// AUT-05: scheduled jobs + manual runs (Postgres repository).
+    /// `None` makes `/schedules` return 503.
+    schedules: Option<Arc<ishtar_scheduler::PgScheduleRepository>>,
 }
 
 impl AppState {
@@ -206,6 +209,7 @@ impl AppState {
             tasks: None,
             approvals: None,
             workflows: None,
+            schedules: None,
         }
     }
 
@@ -274,6 +278,15 @@ impl AppState {
     /// Wire the AGT-05 approval repository.
     pub fn with_approvals(mut self, approvals: Arc<dyn ApprovalRepository>) -> Self {
         self.approvals = Some(approvals);
+        self
+    }
+
+    /// Wire the AUT-05 schedule repository.
+    pub fn with_schedules(
+        mut self,
+        schedules: Arc<ishtar_scheduler::PgScheduleRepository>,
+    ) -> Self {
+        self.schedules = Some(schedules);
         self
     }
 
@@ -440,6 +453,11 @@ impl AppState {
     /// The AUT-03 workflow repository, when wired.
     pub fn workflows(&self) -> Option<Arc<ishtar_scheduler::PgWorkflowRepository>> {
         self.workflows.clone()
+    }
+
+    /// The AUT-05 schedule repository, when wired.
+    pub fn schedules(&self) -> Option<Arc<ishtar_scheduler::PgScheduleRepository>> {
+        self.schedules.clone()
     }
 
     /// The artifact upload/version/read use case (COR-06).

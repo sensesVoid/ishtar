@@ -8,9 +8,10 @@ pub mod workflow_service;
 
 pub use cron::{CronSchedule, ScheduleError};
 pub use service::{
-    ClaimedJobRetry, ClaimedScheduledJob, JobRun, NewScheduledJob, PgScheduleRepository,
-    RetryPolicy, SchedulePatch, ScheduleServiceError, ScheduledJob, error_code,
-    is_transient_error_code, scheduled_task_idempotency_key, window_next_run,
+    ClaimedJobRetry, ClaimedScheduledJob, JobRun, JobRunPage, NewScheduledJob,
+    PgScheduleRepository, RetryPolicy, SchedulePage, SchedulePatch, ScheduleServiceError,
+    ScheduledJob, error_code, is_transient_error_code, scheduled_task_idempotency_key,
+    window_next_run,
 };
 pub use workflow::{
     ConditionOutcome, ConditionSpec, NewWorkflow, ParsedWorkflowDefinition, Workflow,

@@ -61,6 +61,87 @@ pub struct EventsParams {
     pub after: Option<i64>,
 }
 
+/// `GET /api/v1/history` (AUT-05): execution history over tasks,
+/// newest first, with status/agent/project/date filters.
+#[derive(Debug, Default, Deserialize)]
+pub struct HistoryParams {
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default)]
+    pub agent_id: Option<String>,
+    #[serde(default)]
+    pub project_id: Option<String>,
+    #[serde(default)]
+    pub from: Option<String>,
+    #[serde(default)]
+    pub to: Option<String>,
+    #[serde(default)]
+    pub cursor: Option<String>,
+    #[serde(default)]
+    pub limit: Option<i64>,
+}
+
+pub async fn history(
+    State(state): State<AppState>,
+    Query(params): Query<HistoryParams>,
+) -> Result<Response, ApiError> {
+    let service = require_tasks(&state)?;
+    let status = match params.status.as_deref() {
+        Some(raw) if !raw.trim().is_empty() => Some(
+            TaskStatus::parse(raw.trim())
+                .ok_or_else(|| validation("status", format!("invalid status '{raw}'")))?,
+        ),
+        _ => None,
+    };
+    let agent_id = match params.agent_id.as_deref() {
+        Some(raw) if !raw.trim().is_empty() => Some(
+            Uuid::parse_str(raw.trim())
+                .map_err(|_| validation("agent_id", format!("invalid agent_id '{raw}'")))?,
+        ),
+        _ => None,
+    };
+    let project_id = match params.project_id.as_deref() {
+        Some(raw) if !raw.trim().is_empty() => Some(
+            Uuid::parse_str(raw.trim())
+                .map_err(|_| validation("project_id", format!("invalid project_id '{raw}'")))?,
+        ),
+        _ => None,
+    };
+    let from = match params.from.as_deref() {
+        Some(raw) if !raw.trim().is_empty() => Some(
+            raw.trim()
+                .parse::<chrono::DateTime<chrono::Utc>>()
+                .map_err(|_| {
+                    validation("from", format!("invalid from '{raw}' (expected RFC 3339)"))
+                })?,
+        ),
+        _ => None,
+    };
+    let to = match params.to.as_deref() {
+        Some(raw) if !raw.trim().is_empty() => Some(
+            raw.trim()
+                .parse::<chrono::DateTime<chrono::Utc>>()
+                .map_err(|_| validation("to", format!("invalid to '{raw}' (expected RFC 3339)")))?,
+        ),
+        _ => None,
+    };
+    let page = service
+        .history(
+            TaskFilter {
+                status,
+                agent_id,
+                project_id,
+            },
+            from,
+            to,
+            params.cursor,
+            params.limit.unwrap_or(50),
+        )
+        .await
+        .map_err(map_task_error)?;
+    Ok(Json(json!({ "items": page.items, "next_cursor": page.next_cursor })).into_response())
+}
+
 fn require_tasks(state: &AppState) -> Result<Arc<TaskService>, ApiError> {
     state
         .tasks()

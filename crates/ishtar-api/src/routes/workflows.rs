@@ -264,6 +264,112 @@ pub async fn get_run(
     }
 }
 
+/// `GET /api/v1/workflows/{id}/runs/{run_id}` (AUT-05): run detail
+/// with per-step statuses derived from the checkpoint. A run that
+/// belongs to another workflow (or an unknown workflow/run) is 404.
+pub async fn get_workflow_run_nested(
+    State(state): State<AppState>,
+    Path((id, run_id)): Path<(Uuid, Uuid)>,
+) -> Result<Response, ApiError> {
+    let repo = require_workflows(&state)?;
+    let workflow = repo.get(id).await.map_err(map_error)?;
+    let Some(workflow) = workflow else {
+        return Err(ApiError::coded(
+            404,
+            "not_found",
+            "workflow not found",
+            json!({}),
+        ));
+    };
+    let run = repo.get_run(run_id).await.map_err(map_error)?;
+    let Some(run) = run else {
+        return Err(ApiError::coded(
+            404,
+            "not_found",
+            "workflow run not found",
+            json!({}),
+        ));
+    };
+    if run.workflow_id != id {
+        return Err(ApiError::coded(
+            404,
+            "not_found",
+            "workflow run not found",
+            json!({}),
+        ));
+    }
+    let completed: std::collections::HashSet<String> = run
+        .checkpoint
+        .get("completed")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    let waiting_step = run
+        .checkpoint
+        .get("waiting")
+        .and_then(Value::as_object)
+        .and_then(|w| w.get("step"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let failed_step = run
+        .checkpoint
+        .get("failed_step")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let outputs = run
+        .checkpoint
+        .get("outputs")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    let steps: Vec<Value> = workflow
+        .definition
+        .get("steps")
+        .and_then(Value::as_array)
+        .map(|raw_steps| {
+            raw_steps
+                .iter()
+                .filter_map(|step| {
+                    let step_id = step.get("id")?.as_str()?;
+                    let status = if completed.contains(step_id) {
+                        "completed"
+                    } else if failed_step.as_deref() == Some(step_id) {
+                        "failed"
+                    } else if waiting_step.as_deref() == Some(step_id) {
+                        "waiting"
+                    } else {
+                        "pending"
+                    };
+                    Some(json!({
+                        "id": step_id,
+                        "type": step.get("type").and_then(Value::as_str).unwrap_or(""),
+                        "status": status,
+                        "depends_on": step.get("depends_on").cloned().unwrap_or_else(|| json!([])),
+                        "output": outputs.get(step_id).cloned().unwrap_or(Value::Null),
+                    }))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok(Json(json!({
+        "id": run.id,
+        "workflow_id": run.workflow_id,
+        "task_id": run.task_id,
+        "status": run.status,
+        "checkpoint": run.checkpoint,
+        "started_at": run.started_at,
+        "ended_at": run.ended_at,
+        "error": run.error,
+        "steps": steps,
+    }))
+    .into_response())
+}
+
 /// `POST /api/v1/workflow-runs/{id}/cancel` — idempotent for
 /// already-cancelled runs; succeeded/failed runs are a 409.
 pub async fn cancel_run(

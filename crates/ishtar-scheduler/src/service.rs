@@ -35,6 +35,7 @@ use chrono::{DateTime, SecondsFormat, Utc};
 use ishtar_core::permission::scrub_execution_token;
 use ishtar_events::EventBus;
 use ishtar_protocol::{AggregateRef, EventEnvelope};
+use serde::Serialize;
 use serde_json::{Value, json};
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -49,7 +50,7 @@ const DEFAULT_MISFIRE_POLICY: &str = "skip";
 const DEFAULT_RETRY_POLICY: &str = r#"{"max_attempts":3,"backoff_secs":60}"#;
 
 /// One row of `scheduled_jobs`.
-#[derive(Debug, Clone, sqlx::FromRow)]
+#[derive(Debug, Clone, Serialize, sqlx::FromRow)]
 pub struct ScheduledJob {
     pub id: Uuid,
     pub project_id: Option<Uuid>,
@@ -69,11 +70,32 @@ pub struct ScheduledJob {
     pub retry_policy: Value,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+    /// Latest job-run status; only the list query selects it (other
+    /// queries default it to `None`).
+    #[sqlx(default)]
+    pub last_status: Option<String>,
+}
+
+const RUN_COLUMNS: &str = "id, job_id, task_id, scheduled_for, status, attempt, \
+    next_attempt_at, started_at, ended_at, error";
+
+/// Page of scheduled jobs (`{items, next_cursor}` at the API layer).
+#[derive(Debug, Clone)]
+pub struct SchedulePage {
+    pub items: Vec<ScheduledJob>,
+    pub next_cursor: Option<String>,
+}
+
+/// Page of job runs.
+#[derive(Debug, Clone)]
+pub struct JobRunPage {
+    pub items: Vec<JobRun>,
+    pub next_cursor: Option<String>,
 }
 
 /// One row of `job_runs` (schema from migration 0012; claiming/retry
 /// execution arrives in AUT-02).
-#[derive(Debug, Clone, sqlx::FromRow)]
+#[derive(Debug, Clone, Serialize, sqlx::FromRow)]
 pub struct JobRun {
     pub id: Uuid,
     pub job_id: Uuid,
@@ -136,6 +158,9 @@ impl NewScheduledJob {
 /// leaves the field unchanged; nullable fields use `Some(None)` to clear.
 #[derive(Debug, Clone, Default)]
 pub struct SchedulePatch {
+    /// `Some(None)` clears the project filing.
+    pub project_id: Option<Option<Uuid>>,
+    pub agent_id: Option<Uuid>,
     pub name: Option<String>,
     pub cron: Option<String>,
     pub timezone: Option<String>,
@@ -220,7 +245,23 @@ fn resolve_retry_policy(policy: Option<Value>) -> ScheduleResult<Value> {
     match policy {
         None => Ok(serde_json::from_str(DEFAULT_RETRY_POLICY)
             .expect("built-in default retry policy is valid JSON")),
-        Some(value) if value.is_object() => Ok(scrub_execution_token(&value)),
+        Some(value) if value.is_object() => {
+            for key in ["max_attempts", "backoff_secs"] {
+                if let Some(raw) = value.get(key) {
+                    let valid = raw
+                        .as_i64()
+                        .or_else(|| raw.as_u64().and_then(|n| i64::try_from(n).ok()))
+                        .is_some_and(|n| n >= 1);
+                    if !valid {
+                        return Err(validation(
+                            "retry_policy",
+                            format!("{key} must be a positive integer"),
+                        ));
+                    }
+                }
+            }
+            Ok(scrub_execution_token(&value))
+        }
         Some(_) => Err(validation(
             "retry_policy",
             "retry_policy must be a JSON object",
@@ -381,6 +422,41 @@ struct JobFields {
     retry_policy: Value,
 }
 
+/// Reject unknown agent/project ids as field errors before any write
+/// (otherwise they would surface as opaque FK database errors).
+async fn check_refs_in_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    agent_id: Uuid,
+    project_id: Option<Uuid>,
+) -> ScheduleResult<()> {
+    let agent_exists: Option<Uuid> = sqlx::query_scalar("SELECT id FROM agents WHERE id = $1")
+        .bind(agent_id)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(db_err)?;
+    if agent_exists.is_none() {
+        return Err(validation(
+            "agent_id",
+            format!("agent {agent_id} does not exist"),
+        ));
+    }
+    if let Some(project_id) = project_id {
+        let project_exists: Option<Uuid> =
+            sqlx::query_scalar("SELECT id FROM projects WHERE id = $1")
+                .bind(project_id)
+                .fetch_optional(&mut **tx)
+                .await
+                .map_err(db_err)?;
+        if project_exists.is_none() {
+            return Err(validation(
+                "project_id",
+                format!("project {project_id} does not exist"),
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn validate_fields(fields: JobFields) -> ScheduleResult<(JobFields, CronSchedule)> {
     check_text("name", &fields.name, 120)?;
     check_text("objective", &fields.objective, 8000)?;
@@ -456,6 +532,7 @@ impl PgScheduleRepository {
         let next_run_at = compute_next(&schedule, &fields, enabled, now);
 
         let mut tx = self.pool.begin().await.map_err(db_err)?;
+        check_refs_in_tx(&mut tx, fields.agent_id, fields.project_id).await?;
         let job: ScheduledJob = sqlx::query_as(&format!(
             "INSERT INTO scheduled_jobs \
              (id, project_id, name, cron, timezone, starts_at, ends_at, agent_id, \
@@ -503,6 +580,202 @@ impl PgScheduleRepository {
         .map_err(db_err)
     }
 
+    /// List jobs newest first, optionally filtered by enabled state and
+    /// a case-insensitive name search. Cursor is
+    /// `<created_at_rfc3339>|<id>` of the previous page's last item.
+    pub async fn list(
+        &self,
+        limit: i64,
+        cursor: Option<String>,
+        enabled: Option<bool>,
+        search: Option<String>,
+    ) -> ScheduleResult<SchedulePage> {
+        let limit = limit.clamp(1, 500);
+        let mut query = sqlx::QueryBuilder::new(format!(
+            "SELECT {SELECT_COLUMNS}, \
+             (SELECT status FROM job_runs WHERE job_id = scheduled_jobs.id \
+              ORDER BY scheduled_for DESC, id DESC LIMIT 1) AS last_status \
+             FROM scheduled_jobs WHERE 1=1"
+        ));
+        if let Some(enabled) = enabled {
+            query.push(" AND enabled = ").push_bind(enabled);
+        }
+        if let Some(search) = search.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            query.push(" AND name ILIKE ").push_bind(format!(
+                "%{}%",
+                search.replace('%', "\\%").replace('_', "\\_")
+            ));
+        }
+        if let Some(cursor) = cursor
+            && !cursor.trim().is_empty()
+        {
+            let (ts_raw, id_raw) = cursor
+                .trim()
+                .split_once('|')
+                .ok_or_else(|| validation("cursor", "cursor must be '<created_at>|<id>'"))?;
+            let ts: DateTime<Utc> = ts_raw
+                .parse()
+                .map_err(|_| validation("cursor", "cursor timestamp is invalid"))?;
+            let id = Uuid::parse_str(id_raw.trim())
+                .map_err(|_| validation("cursor", "cursor id must be a UUID"))?;
+            query
+                .push(" AND (created_at, id) < (")
+                .push_bind(ts)
+                .push(", ")
+                .push_bind(id)
+                .push(")");
+        }
+        query
+            .push(" ORDER BY created_at DESC, id DESC LIMIT ")
+            .push_bind(limit + 1);
+        let mut items: Vec<ScheduledJob> = query
+            .build_query_as()
+            .fetch_all(&self.pool)
+            .await
+            .map_err(db_err)?;
+        let next_cursor = if items.len() as i64 > limit {
+            items.truncate(limit as usize);
+            items
+                .last()
+                .map(|j| format!("{}|{}", j.created_at.to_rfc3339(), j.id))
+        } else {
+            None
+        };
+        Ok(SchedulePage { items, next_cursor })
+    }
+
+    /// Delete a job (its runs cascade). Emits `schedule.deleted` in the
+    /// same transaction; deleting an unknown id is `NotFound`.
+    pub async fn delete(&self, id: Uuid) -> ScheduleResult<()> {
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        let current = lock_job(&mut tx, id).await?;
+        sqlx::query("DELETE FROM scheduled_jobs WHERE id = $1")
+            .bind(id)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
+        let appended = vec![append_event(&mut tx, "schedule.deleted", &current).await?];
+        tx.commit().await.map_err(db_err)?;
+        self.publish(appended);
+        Ok(())
+    }
+
+    /// Runs of one job, most recently scheduled first. Cursor is
+    /// `<scheduled_for_rfc3339>|<id>`.
+    pub async fn list_runs(
+        &self,
+        job_id: Uuid,
+        limit: i64,
+        cursor: Option<String>,
+    ) -> ScheduleResult<JobRunPage> {
+        let limit = limit.clamp(1, 500);
+        if self.get(job_id).await?.is_none() {
+            return Err(ScheduleServiceError::NotFound(job_id));
+        }
+        let mut query = sqlx::QueryBuilder::new(format!(
+            "SELECT {RUN_COLUMNS} FROM job_runs WHERE job_id = "
+        ));
+        query.push_bind(job_id);
+        if let Some(cursor) = cursor
+            && !cursor.trim().is_empty()
+        {
+            let (ts_raw, id_raw) = cursor
+                .trim()
+                .split_once('|')
+                .ok_or_else(|| validation("cursor", "cursor must be '<scheduled_for>|<id>'"))?;
+            let ts: DateTime<Utc> = ts_raw
+                .parse()
+                .map_err(|_| validation("cursor", "cursor timestamp is invalid"))?;
+            let id = Uuid::parse_str(id_raw.trim())
+                .map_err(|_| validation("cursor", "cursor id must be a UUID"))?;
+            query
+                .push(" AND (scheduled_for, id) < (")
+                .push_bind(ts)
+                .push(", ")
+                .push_bind(id)
+                .push(")");
+        }
+        query
+            .push(" ORDER BY scheduled_for DESC, id DESC LIMIT ")
+            .push_bind(limit + 1);
+        let mut items: Vec<JobRun> = query
+            .build_query_as()
+            .fetch_all(&self.pool)
+            .await
+            .map_err(db_err)?;
+        let next_cursor = if items.len() as i64 > limit {
+            items.truncate(limit as usize);
+            items
+                .last()
+                .map(|r| format!("{}|{}", r.scheduled_for.to_rfc3339(), r.id))
+        } else {
+            None
+        };
+        Ok(JobRunPage { items, next_cursor })
+    }
+
+    /// One run of one job; a run belonging to another job is `NotFound`.
+    pub async fn get_run(&self, job_id: Uuid, run_id: Uuid) -> ScheduleResult<Option<JobRun>> {
+        sqlx::query_as(&format!(
+            "SELECT {RUN_COLUMNS} FROM job_runs WHERE id = $1 AND job_id = $2"
+        ))
+        .bind(run_id)
+        .bind(job_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db_err)
+    }
+
+    /// Manual "run now" (AUT-05): creates the task (`CREATED`) and its
+    /// pending `job_runs` row atomically, updates `last_run_at`, and
+    /// deliberately leaves `next_run_at` untouched. The task's
+    /// idempotency key is unique per manual invocation, so repeated
+    /// run-now clicks each create their own run.
+    pub async fn create_manual_run(&self, id: Uuid, now: DateTime<Utc>) -> ScheduleResult<JobRun> {
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        let job = lock_job(&mut tx, id).await?;
+        let task_id = Uuid::now_v7();
+        let run_id = Uuid::now_v7();
+        let key = format!("schedule:{id}:manual:{run_id}");
+        insert_scheduled_task(&mut tx, &job, task_id, &key).await?;
+        insert_job_run(&mut tx, run_id, id, now, 1, task_id).await?;
+        sqlx::query("UPDATE scheduled_jobs SET last_run_at = $2, updated_at = $2 WHERE id = $1")
+            .bind(id)
+            .bind(now)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
+        let updated = fetch(&mut tx, id).await?;
+        let mut payload = event_payload(&updated);
+        if let Some(object) = payload.as_object_mut() {
+            object.insert("scheduled_for".to_owned(), json!(now));
+            object.insert("task_id".to_owned(), json!(task_id));
+            object.insert("job_run_id".to_owned(), json!(run_id));
+            object.insert("attempt".to_owned(), json!(1));
+            object.insert("manual".to_owned(), json!(true));
+        }
+        let appended = vec![
+            append_raw_event(
+                &mut tx,
+                "task.created",
+                "task",
+                task_id,
+                task_created_payload(&job, task_id),
+            )
+            .await?,
+            append_raw_event(&mut tx, "schedule.triggered", "schedule", id, payload).await?,
+        ];
+        let run: JobRun =
+            sqlx::query_as(&format!("SELECT {RUN_COLUMNS} FROM job_runs WHERE id = $1"))
+                .bind(run_id)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(db_err)?;
+        tx.commit().await.map_err(db_err)?;
+        self.publish(appended);
+        Ok(run)
+    }
+
     /// Apply a patch to a job, recomputing `next_run_at` from `now` when
     /// the merged job is enabled. Emits `schedule.updated` (plus
     /// `schedule.completed` on the expiry transition). Invalid merged
@@ -517,13 +790,13 @@ impl PgScheduleRepository {
         let current = lock_job(&mut tx, id).await?;
 
         let fields = JobFields {
-            project_id: current.project_id,
+            project_id: patch.project_id.unwrap_or(current.project_id),
             name: patch.name.unwrap_or(current.name.clone()),
             cron: patch.cron.unwrap_or(current.cron.clone()),
             timezone: patch.timezone.unwrap_or(current.timezone.clone()),
             starts_at: patch.starts_at.unwrap_or(current.starts_at),
             ends_at: patch.ends_at.unwrap_or(current.ends_at),
-            agent_id: current.agent_id,
+            agent_id: patch.agent_id.unwrap_or(current.agent_id),
             objective: patch.objective.unwrap_or(current.objective.clone()),
             success_criteria: patch
                 .success_criteria
@@ -547,6 +820,7 @@ impl PgScheduleRepository {
         // NOTE: `?` above returns before any write; the tx is dropped
         // (rolled back) with no mutation and no event.
         let (fields, schedule) = validate_fields(fields)?;
+        check_refs_in_tx(&mut tx, fields.agent_id, fields.project_id).await?;
 
         let expired = is_expired(fields.ends_at, now);
         let completed_transition = expired && current.enabled;
@@ -1318,13 +1592,15 @@ async fn update_row(
     now: DateTime<Utc>,
 ) -> ScheduleResult<ScheduledJob> {
     sqlx::query_as::<_, ScheduledJob>(&format!(
-        "UPDATE scheduled_jobs SET name = $2, cron = $3, timezone = $4, \
-         starts_at = $5, ends_at = $6, objective = $7, success_criteria = $8, \
-         budget = $9, enabled = $10, next_run_at = $11, misfire_policy = $12, \
-         retry_policy = $13, updated_at = $14 WHERE id = $1 \
+        "UPDATE scheduled_jobs SET project_id = $2, agent_id = $3, name = $4, \
+         cron = $5, timezone = $6, starts_at = $7, ends_at = $8, objective = $9, \
+         success_criteria = $10, budget = $11, enabled = $12, next_run_at = $13, \
+         misfire_policy = $14, retry_policy = $15, updated_at = $16 WHERE id = $1 \
          RETURNING {SELECT_COLUMNS}"
     ))
     .bind(id)
+    .bind(fields.project_id)
+    .bind(fields.agent_id)
     .bind(&fields.name)
     .bind(&fields.cron)
     .bind(&fields.timezone)

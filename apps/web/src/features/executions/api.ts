@@ -45,6 +45,31 @@ export function listTasks(input: ListTasksInput = {}): Promise<TaskList> {
   return apiFetch(`/tasks${suffix}`, taskListSchema);
 }
 
+export interface ListHistoryInput {
+  status?: string;
+  agentId?: string;
+  projectId?: string;
+  /** Inclusive RFC 3339 lower bound on creation time. */
+  from?: string;
+  /** Exclusive RFC 3339 upper bound on creation time. */
+  to?: string;
+  cursor?: string;
+  limit?: number;
+}
+
+/** `GET /history?status=&agent_id=&project_id=&from=&to=&cursor=&limit=` (AUT-05) */
+export function listHistory(input: ListHistoryInput = {}): Promise<TaskList> {
+  const params = new URLSearchParams();
+  if (input.status) params.set("status", input.status);
+  if (input.agentId) params.set("agent_id", input.agentId);
+  if (input.projectId) params.set("project_id", input.projectId);
+  if (input.from) params.set("from", input.from);
+  if (input.to) params.set("to", input.to);
+  if (input.cursor) params.set("cursor", input.cursor);
+  params.set("limit", String(input.limit ?? 50));
+  return apiFetch(`/history?${params.toString()}`, taskListSchema);
+}
+
 /** `GET /tasks/{id}` */
 export function getTask(taskId: string): Promise<Task> {
   return apiFetch(`/tasks/${taskId}`, taskSchema);

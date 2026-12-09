@@ -274,6 +274,13 @@ async fn main() -> anyhow::Result<()> {
         ),
     );
     state = state.with_workflows(workflows_repo);
+    // AUT-05: schedules + manual runs over Postgres (the worker's
+    // scheduler loop fires due occurrences; run-now only creates the
+    // task/run and never moves `next_run_at`).
+    state = state.with_schedules(Arc::new(ishtar_scheduler::PgScheduleRepository::new(
+        pool.clone(),
+        bus.clone(),
+    )));
     state = state.with_mcp_gateway(mcp_gateway.clone());
     tracing::info!(
         "{}",
