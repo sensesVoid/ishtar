@@ -13,7 +13,10 @@ pub use misfire::{
     DEFAULT_MAX_CATCH_UP, MISFIRE_GRACE_SECS, MisfirePlan, MisfirePolicy, is_misfired,
     max_catch_up_from, max_catch_up_from_env, missed_occurrences, plan_misfire,
 };
-pub use recovery::{HEARTBEAT_FRESH_SECS, PgRecoveryRepository, StartupRecoveryReport};
+pub use recovery::{
+    HEARTBEAT_FRESH_SECS, PeerHeartbeatSnapshot, PgRecoveryRepository, StaleRecoverySnapshot,
+    StartupRecoveryReport,
+};
 pub use service::{
     ClaimedJobRetry, ClaimedScheduledJob, JobRun, JobRunPage, NewScheduledJob,
     PgScheduleRepository, RetryPolicy, SchedulePage, SchedulePatch, ScheduleServiceError,

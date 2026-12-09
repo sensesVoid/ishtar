@@ -9,8 +9,8 @@
 //! tasks run `run_claimed_task`.
 
 use std::collections::HashMap;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
@@ -31,7 +31,9 @@ use ishtar_orchestrator::{
     PgTaskTransitionPort, PgToolCallSink, RunTaskRequest, RunnerDeps, interrupt_execution,
     run_claimed_task,
 };
-use ishtar_scheduler::{PgRecoveryRepository, PgScheduleRepository, PgWorkflowRepository};
+use ishtar_scheduler::{
+    PgRecoveryRepository, PgScheduleRepository, PgWorkflowRepository, StaleRecoverySnapshot,
+};
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
 use uuid::Uuid;
@@ -183,18 +185,33 @@ pub async fn run_worker(shared: WorkerShared, shutdown: Arc<AtomicBool>) -> Stri
     // Linked scheduled runs are then synced so a recovered
     // `worker_restarted` failure re-arms its retry per policy.
     let recovery = PgRecoveryRepository::new(shared.pool.clone(), shared.bus.clone());
+    // I-1: when a peer heartbeat still looks live (quick hard
+    // restart), startup snapshots the stale candidates instead of
+    // recovering; the scheduler loop rechecks the pending snapshot
+    // every cycle until no peer heartbeat is fresh.
+    let pending_snapshot: Arc<StdMutex<Option<StaleRecoverySnapshot>>> =
+        Arc::new(StdMutex::new(None));
     match recovery
         .recover_on_startup(&worker_id, started_at, Utc::now())
         .await
     {
-        Ok(report) if report.failed_tasks > 0 => {
-            tracing::warn!(
-                failed_tasks = report.failed_tasks,
-                interrupted_executions = report.interrupted_executions,
-                "worker restart recovery marked stale running tasks failed"
-            );
+        Ok(report) => {
+            if report.failed_tasks > 0 {
+                tracing::warn!(
+                    failed_tasks = report.failed_tasks,
+                    interrupted_executions = report.interrupted_executions,
+                    "worker restart recovery marked stale running tasks failed"
+                );
+            }
+            if report.pending.is_some() {
+                tracing::info!(
+                    "startup recovery deferred; pending stale snapshot retained for recheck"
+                );
+            }
+            *pending_snapshot
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = report.pending;
         }
-        Ok(_) => {}
         Err(error) => {
             tracing::error!(error = %error, "worker restart recovery failed");
         }
@@ -222,8 +239,10 @@ pub async fn run_worker(shared: WorkerShared, shutdown: Arc<AtomicBool>) -> Stri
     {
         let shared = shared.clone();
         let shutdown = shutdown.clone();
+        let pending = pending_snapshot.clone();
+        let scheduler_worker_id = worker_id.clone();
         loops.spawn(async move {
-            scheduler_loop(shared, shutdown).await;
+            scheduler_loop(shared, shutdown, scheduler_worker_id, started_at, pending).await;
         });
     }
     {
@@ -310,10 +329,50 @@ async fn heartbeat_loop(
     }
 }
 
-async fn scheduler_loop(shared: WorkerShared, shutdown: Arc<AtomicBool>) {
+async fn scheduler_loop(
+    shared: WorkerShared,
+    shutdown: Arc<AtomicBool>,
+    worker_id: String,
+    started_at: DateTime<Utc>,
+    pending: Arc<StdMutex<Option<StaleRecoverySnapshot>>>,
+) {
     let schedules = PgScheduleRepository::new(shared.pool.clone(), shared.bus.clone());
     while !shutdown.load(Ordering::SeqCst) {
         let now = Utc::now();
+        // I-1 pending recheck: resolve a deferred startup snapshot
+        // (quick hard restart) once no peer heartbeat is fresh.
+        // Recovered runs are re-armed by the terminal sync below in
+        // this same cycle.
+        let snapshot = pending
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some(snapshot) = snapshot {
+            let recovery = PgRecoveryRepository::new(shared.pool.clone(), shared.bus.clone());
+            match recovery
+                .recover_pending(&worker_id, started_at, &snapshot, now)
+                .await
+            {
+                Ok(report) => {
+                    if report.failed_tasks > 0 {
+                        tracing::warn!(
+                            failed_tasks = report.failed_tasks,
+                            interrupted_executions = report.interrupted_executions,
+                            "pending startup recovery marked stale running tasks failed"
+                        );
+                    }
+                    *pending
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner()) = report.pending;
+                }
+                Err(error) => {
+                    tracing::warn!(error = %error, "pending startup recovery recheck failed; will retry");
+                    *pending
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(snapshot);
+                }
+            }
+        }
         match schedules.claim_due_scheduled(now, 10).await {
             Ok(claimed) if !claimed.is_empty() => {
                 tracing::info!(claimed = claimed.len(), "claimed due scheduled jobs");

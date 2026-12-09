@@ -1071,16 +1071,12 @@ async fn consume_until_terminal(args: ConsumeArgs<'_>) -> Terminal {
             continue;
         }
 
-        // AUT-06 duplicate replay after reconnect: ignore events
-        // already consumed, by gateway event id when present, else
-        // by message/part key (text/reasoning) or same-kind terminal
-        // tool-call key. Id-less events fall through untouched.
-        if let Some(event_id) = event.event_id.as_deref()
-            && !event_id.is_empty()
-            && !seen_gateway_event_ids.insert(event_id.to_owned())
-        {
-            continue;
-        }
+        // AUT-06 duplicate replay after reconnect (I-2): a nonempty
+        // gateway event id is trusted — dedupe by that id alone, so
+        // legitimately repeated chunks with distinct ids are never
+        // dropped. Message/part and terminal tool-call keys are
+        // recorded from every event but only *matched* for id-less
+        // events (the ones that cannot prove they are new).
         let replay_key = message_part_event_key(&event.kind, &event.payload).or_else(|| {
             if matches!(
                 event.kind,
@@ -1092,7 +1088,14 @@ async fn consume_until_terminal(args: ConsumeArgs<'_>) -> Terminal {
                 None
             }
         });
-        if let Some(key) = replay_key
+        if let Some(event_id) = event.event_id.as_deref().filter(|id| !id.is_empty()) {
+            if !seen_gateway_event_ids.insert(event_id.to_owned()) {
+                continue;
+            }
+            if let Some(key) = replay_key {
+                seen_replay_keys.insert(key);
+            }
+        } else if let Some(key) = replay_key
             && !seen_replay_keys.insert(key)
         {
             continue;

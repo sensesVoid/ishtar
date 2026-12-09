@@ -269,10 +269,12 @@ fn event_count(events: &[NewExecutionEvent], r#type: &str) -> usize {
 }
 
 /// Full reconnect replay: every event redelivered with its original
-/// gateway event id, plus a second replay whose events carry fresh
-/// ids but the same message/part keys. Nothing may duplicate.
+/// gateway event id, plus a second replay whose events carry no id
+/// at all but the same message/part keys. Nothing may duplicate.
+/// (Events carrying a nonempty id are trusted by id alone — see
+/// `distinct_event_ids_trust_repeated_identical_deltas`.)
 #[tokio::test]
-async fn reconnect_replay_by_event_id_and_message_part_keys_is_ignored() {
+async fn reconnect_replay_by_event_id_and_id_less_message_part_keys_is_ignored() {
     let artifact_id = Uuid::now_v7();
     let started = json!({"messageID": "msg_1", "partID": "part_1"});
     let delta_hel = json!({"messageID": "msg_1", "partID": "part_1", "delta": "Hel"});
@@ -293,10 +295,10 @@ async fn reconnect_replay_by_event_id_and_message_part_keys_is_ignored() {
         evd("e4", GatewayEventKind::TextDelta, delta_lo.clone()),
         evd("e5", GatewayEventKind::TextEnded, ended.clone()),
         evd("e5", GatewayEventKind::TextEnded, ended.clone()),
-        // Reconnect replay #2: fresh event ids, same message/part keys.
-        evd("x2", GatewayEventKind::TextStarted, started.clone()),
-        evd("x3", GatewayEventKind::TextDelta, delta_hel),
-        evd("x4", GatewayEventKind::TextDelta, delta_lo),
+        // Reconnect replay #2: no event ids, same message/part keys.
+        ev(GatewayEventKind::TextStarted, started.clone()),
+        ev(GatewayEventKind::TextDelta, delta_hel),
+        ev(GatewayEventKind::TextDelta, delta_lo),
         evd(
             "e6",
             GatewayEventKind::ToolInputStarted,
@@ -341,6 +343,36 @@ async fn reconnect_replay_by_event_id_and_message_part_keys_is_ignored() {
         .filter(|c| c.status == "completed" && c.tool_call_id.as_deref() == Some("call_1"))
         .count();
     assert_eq!(completed, 1, "duplicate tool success not recorded twice");
+}
+
+/// I-2: a nonempty gateway event id is trusted. Repeated identical
+/// deltas carrying a part id but *distinct* event ids are legitimate
+/// repeated chunks, not replay — message/part dedupe must not drop
+/// them (it applies only to id-less events).
+#[tokio::test]
+async fn distinct_event_ids_trust_repeated_identical_deltas() {
+    let delta = json!({"messageID": "msg_1", "partID": "part_1", "delta": "ha"});
+    let script = vec![
+        evd("d0", GatewayEventKind::ExecutionStarted, json!({})),
+        evd(
+            "d1",
+            GatewayEventKind::TextStarted,
+            json!({"messageID": "msg_1", "partID": "part_1"}),
+        ),
+        evd("d2", GatewayEventKind::TextDelta, delta.clone()),
+        evd("d3", GatewayEventKind::TextDelta, delta.clone()),
+        evd("d4", GatewayEventKind::TextDelta, delta),
+        evd("d5", GatewayEventKind::ExecutionSucceeded, json!({})),
+    ];
+    let harness = harness(script);
+    let outcome = run_task(&harness.deps, request(json!({}))).await;
+    assert_eq!(outcome.status.as_str(), "COMPLETED", "{outcome:?}");
+    assert_eq!(
+        outcome.final_summary, "hahaha",
+        "each distinctly-ided delta applied"
+    );
+    let events = harness.recorders.events.lock().await;
+    assert_eq!(event_count(&events, "message.delta"), 3);
 }
 
 /// Replay dedupe by message/part keys alone (no gateway event ids).

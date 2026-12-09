@@ -666,3 +666,178 @@ async fn f1_stale_approval_waiting_run_reconciles_after_recovery(pool: PgPool) {
         "approval replay produced no new failure event"
     );
 }
+
+// ---------- I-1: quick hard restart (pending recheck) ----------
+
+/// Hard kill + restart inside the 30s freshness window: the dead
+/// peer's heartbeat still looks live at startup, so the immediate
+/// pass snapshots the stale candidates; the pending recheck after
+/// the peer goes stale recovers exactly those candidates. All
+/// times are injected — no sleeps.
+#[sqlx::test]
+async fn quick_hard_restart_within_30s_recovers_on_pending_recheck(pool: PgPool) {
+    let agent = setup(&pool).await;
+    let now = utc("2024-01-01T01:00:00Z");
+    // Previous incarnation hard-killed at 00:59:55 (5s before restart).
+    heartbeat(&pool, "worker-old", "ok", utc("2024-01-01T00:59:55Z")).await;
+    let task_id = insert_task(&pool, agent, "RUNNING").await;
+    let execution_id = insert_execution(&pool, task_id, "RUNNING").await;
+
+    let report = recovery(&pool)
+        .recover_on_startup("worker-new", now, now)
+        .await
+        .unwrap();
+    assert!(
+        report.live_worker_present,
+        "dead peer still looks live at T"
+    );
+    assert_eq!(report.failed_tasks, 0);
+    let pending = report.pending.clone().expect("pending snapshot retained");
+    assert_eq!(pending.candidate_task_ids, vec![task_id]);
+    assert_eq!(pending.peer_heartbeats.len(), 1);
+    assert_eq!(pending.peer_heartbeats[0].worker_id, "worker-old");
+    assert_eq!(
+        pending.peer_heartbeats[0].last_seen,
+        utc("2024-01-01T00:59:55Z")
+    );
+    assert_eq!(task_row(&pool, task_id).await.0, "RUNNING");
+
+    // Too early: peer heartbeat still fresh at T+10s (threshold T-20s…00:59:40).
+    let early = recovery(&pool)
+        .recover_pending("worker-new", now, &pending, utc("2024-01-01T01:00:10Z"))
+        .await
+        .unwrap();
+    assert_eq!(early.failed_tasks, 0);
+    assert!(early.pending.is_some(), "still pending");
+    assert_eq!(task_row(&pool, task_id).await.0, "RUNNING");
+
+    // Own fresh heartbeat (self) must not block: refresh it, then
+    // recheck after the peer goes stale (threshold 01:00:10).
+    sqlx::query("UPDATE worker_heartbeats SET last_seen = '2024-01-01T01:00:39' WHERE worker_id = 'worker-new'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let recovered = recovery(&pool)
+        .recover_pending("worker-new", now, &pending, utc("2024-01-01T01:00:40Z"))
+        .await
+        .unwrap();
+    assert_eq!(recovered.failed_tasks, 1);
+    assert_eq!(recovered.interrupted_executions, 1);
+    assert!(recovered.pending.is_none());
+    let (status, _, error, _) = task_row(&pool, task_id).await;
+    assert_eq!(status, "FAILED");
+    assert_eq!(error.unwrap()["code"], "worker_restarted");
+    assert_eq!(execution_row(&pool, execution_id).await.0, "INTERRUPTED");
+}
+
+/// A peer that keeps refreshing its heartbeat is live: pending
+/// recheck recovers nothing while it is fresh, and recovers once
+/// it finally goes stale (injected times, no sleeps).
+#[sqlx::test]
+async fn live_peer_refreshing_prevents_then_allows_pending_recovery(pool: PgPool) {
+    let agent = setup(&pool).await;
+    let now = utc("2024-01-01T01:00:00Z");
+    heartbeat(&pool, "worker-old", "ok", utc("2024-01-01T00:59:55Z")).await;
+    let task_id = insert_task(&pool, agent, "RUNNING").await;
+    let execution_id = insert_execution(&pool, task_id, "RUNNING").await;
+
+    let report = recovery(&pool)
+        .recover_on_startup("worker-new", now, now)
+        .await
+        .unwrap();
+    let pending = report.pending.clone().expect("pending snapshot");
+
+    // Peer is alive and refreshes at 01:00:30.
+    sqlx::query("UPDATE worker_heartbeats SET last_seen = '2024-01-01T01:00:30' WHERE worker_id = 'worker-old'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let blocked = recovery(&pool)
+        .recover_pending("worker-new", now, &pending, utc("2024-01-01T01:00:40Z"))
+        .await
+        .unwrap();
+    assert_eq!(blocked.failed_tasks, 0);
+    assert!(blocked.pending.is_some());
+    assert_eq!(task_row(&pool, task_id).await.0, "RUNNING");
+
+    // Peer then dies; at 01:01:15 its heartbeat is stale (threshold 01:00:45).
+    let recovered = recovery(&pool)
+        .recover_pending("worker-new", now, &pending, utc("2024-01-01T01:01:15Z"))
+        .await
+        .unwrap();
+    assert_eq!(recovered.failed_tasks, 1);
+    assert_eq!(task_row(&pool, task_id).await.0, "FAILED");
+    assert_eq!(execution_row(&pool, execution_id).await.0, "INTERRUPTED");
+}
+
+/// Pending recheck recovers only snapshot candidates — work that
+/// became RUNNING after the snapshot (claimed by the current or
+/// any later incarnation) is never touched.
+#[sqlx::test]
+async fn pending_recheck_excludes_tasks_running_after_snapshot(pool: PgPool) {
+    let agent = setup(&pool).await;
+    let now = utc("2024-01-01T01:00:00Z");
+    heartbeat(&pool, "worker-old", "ok", utc("2024-01-01T00:59:55Z")).await;
+    let candidate = insert_task(&pool, agent, "RUNNING").await;
+    let candidate_exec = insert_execution(&pool, candidate, "RUNNING").await;
+
+    let report = recovery(&pool)
+        .recover_on_startup("worker-new", now, now)
+        .await
+        .unwrap();
+    let pending = report.pending.clone().expect("pending snapshot");
+
+    // Claimed after the snapshot: must survive the pending recovery.
+    let later = insert_task(&pool, agent, "RUNNING").await;
+    let later_exec = insert_execution(&pool, later, "RUNNING").await;
+
+    let recovered = recovery(&pool)
+        .recover_pending("worker-new", now, &pending, utc("2024-01-01T01:00:40Z"))
+        .await
+        .unwrap();
+    assert_eq!(recovered.failed_tasks, 1, "only the snapshot candidate");
+    assert_eq!(task_row(&pool, candidate).await.0, "FAILED");
+    assert_eq!(execution_row(&pool, candidate_exec).await.0, "INTERRUPTED");
+    assert_eq!(task_row(&pool, later).await.0, "RUNNING");
+    assert_eq!(execution_row(&pool, later_exec).await.0, "RUNNING");
+}
+
+/// Concurrent pending rechecks for the same worker recover the
+/// snapshot exactly once (row locks + status guard).
+#[sqlx::test]
+async fn concurrent_pending_recheck_same_worker_exactly_once(pool: PgPool) {
+    let agent = setup(&pool).await;
+    let now = utc("2024-01-01T01:00:00Z");
+    heartbeat(&pool, "worker-old", "ok", utc("2024-01-01T00:59:55Z")).await;
+    let task_id = insert_task(&pool, agent, "RUNNING").await;
+    let execution_id = insert_execution(&pool, task_id, "RUNNING").await;
+
+    let report = recovery(&pool)
+        .recover_on_startup("worker-new", now, now)
+        .await
+        .unwrap();
+    let pending = report.pending.clone().expect("pending snapshot");
+    let stale_at = utc("2024-01-01T01:00:40Z");
+
+    let repo_a = recovery(&pool);
+    let repo_b = recovery(&pool);
+    let (a, b) = tokio::join!(
+        repo_a.recover_pending("worker-new", now, &pending, stale_at),
+        repo_b.recover_pending("worker-new", now, &pending, stale_at),
+    );
+    let a = a.unwrap();
+    let b = b.unwrap();
+    assert_eq!(a.failed_tasks + b.failed_tasks, 1);
+    assert_eq!(a.interrupted_executions + b.interrupted_executions, 1);
+    assert_eq!(task_row(&pool, task_id).await.0, "FAILED");
+    assert_eq!(execution_row(&pool, execution_id).await.0, "INTERRUPTED");
+    let status_events: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM events WHERE aggregate_type = 'task' AND aggregate_id = $1 \
+         AND type = 'task.status_changed'",
+    )
+    .bind(task_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(status_events, 1, "no duplicate transition events");
+}
