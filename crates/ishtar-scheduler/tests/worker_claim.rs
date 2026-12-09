@@ -232,7 +232,7 @@ async fn claim_due_scheduled_creates_task_run_advances_and_triggered_once(pool: 
 
     assert_eq!(
         events(&pool, "schedule", job_id).await,
-        vec!["schedule.created", "schedule.triggered"]
+        vec!["schedule.created", "config.versioned", "schedule.triggered"]
     );
     assert_eq!(
         events(&pool, "task", claim.task_id).await,
@@ -298,7 +298,7 @@ async fn claim_due_scheduled_respects_window_and_completes_at_ends_at(pool: PgPo
     assert_eq!(ending_job.next_run_at, None);
     assert_eq!(
         events(&pool, "schedule", ending_id).await,
-        vec!["schedule.created", "schedule.completed"]
+        vec!["schedule.created", "config.versioned", "schedule.completed"]
     );
 
     let starting_job = repo(&pool).get(starting_id).await.unwrap().unwrap();
@@ -312,7 +312,7 @@ async fn claim_due_scheduled_respects_window_and_completes_at_ends_at(pool: PgPo
         .unwrap();
     assert_eq!(
         events(&pool, "schedule", ending_id).await,
-        vec!["schedule.created", "schedule.completed"]
+        vec!["schedule.created", "config.versioned", "schedule.completed"]
     );
 }
 
@@ -385,7 +385,7 @@ async fn claim_due_scheduled_replay_existing_preserves_next_and_no_duplicates(po
     );
     assert_eq!(
         events(&pool, "schedule", job_id).await,
-        vec!["schedule.created", "schedule.triggered"]
+        vec!["schedule.created", "config.versioned", "schedule.triggered"]
     );
 }
 

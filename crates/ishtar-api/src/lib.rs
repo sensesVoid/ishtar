@@ -18,8 +18,8 @@ use tracing_subscriber::EnvFilter;
 use tracing_subscriber::prelude::*;
 
 use crate::routes::{
-    agents, approvals, artifacts, events, generative, health, improvements, memories, messages,
-    models, projects, schedules, sessions, tasks, tools, workflows,
+    agents, approvals, artifacts, config_versions, events, generative, health, improvements,
+    memories, messages, models, projects, schedules, sessions, tasks, tools, workflows,
 };
 
 /// Build the API router.
@@ -228,6 +228,32 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/api/v1/schedules/{id}/runs/{run_id}",
             get(schedules::get_run),
+        )
+        // EXT-02: generic configuration versions (one read model over
+        // workflow/schedule/project/settings/agent snapshots).
+        .route(
+            "/api/v1/config/settings/settings",
+            get(config_versions::get_settings).put(config_versions::put_settings),
+        )
+        .route(
+            "/api/v1/config/{entity_type}/{entity_id}/versions",
+            get(config_versions::list_versions),
+        )
+        .route(
+            "/api/v1/config/{entity_type}/{entity_id}/versions/{version}",
+            get(config_versions::get_version),
+        )
+        .route(
+            "/api/v1/config/{entity_type}/{entity_id}/versions/{version}/diff",
+            get(config_versions::diff_against),
+        )
+        .route(
+            "/api/v1/config/{entity_type}/{entity_id}/diff",
+            get(config_versions::diff),
+        )
+        .route(
+            "/api/v1/config/{entity_type}/{entity_id}/rollback",
+            post(config_versions::rollback),
         )
         .route("/api/v1/history", get(tasks::history))
         .route("/api/v1/workflow-runs/{id}", get(workflows::get_run))

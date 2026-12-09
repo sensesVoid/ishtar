@@ -78,6 +78,10 @@ pub struct UpdateScheduleRequest {
     pub misfire_policy: Option<String>,
     #[serde(default)]
     pub retry_policy: Option<Value>,
+    /// Optional EXT-02 optimistic-concurrency guard; when present it
+    /// must match or the update is a `version_conflict`.
+    #[serde(default)]
+    pub expected_version: Option<i32>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -121,6 +125,12 @@ fn map_error(error: ScheduleServiceError) -> ApiError {
         ScheduleServiceError::NotFound(_) => {
             ApiError::coded(404, "not_found", "schedule not found", json!({}))
         }
+        ScheduleServiceError::VersionConflict { expected, current } => ApiError::coded(
+            409,
+            "version_conflict",
+            format!("version conflict: expected {expected}, current version is {current}"),
+            json!({ "expected_version": expected, "current_version": current }),
+        ),
         ScheduleServiceError::Database(message) => ApiError::Internal(anyhow::anyhow!(message)),
     }
 }
@@ -281,6 +291,7 @@ pub async fn update(
                 enabled: request.enabled,
                 misfire_policy: request.misfire_policy,
                 retry_policy: request.retry_policy,
+                expected_version: request.expected_version,
             },
             Utc::now(),
         )

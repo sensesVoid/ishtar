@@ -35,6 +35,10 @@ pub struct UpdateProjectRequest {
     pub description: Option<Option<String>>,
     #[serde(default)]
     pub instructions: Option<String>,
+    /// Optional EXT-02 optimistic-concurrency guard; when present it
+    /// must match or the update is a `version_conflict`.
+    #[serde(default)]
+    pub expected_version: Option<i32>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -97,6 +101,7 @@ pub async fn update(
                 name: request.name,
                 description: request.description,
                 instructions: request.instructions,
+                expected_version: request.expected_version,
             },
         )
         .await
@@ -141,6 +146,12 @@ fn map_repo_error(error: RepoError) -> ApiError {
         RepoError::Validation(message) => ApiError::Validation(message),
         RepoError::NotFound => ApiError::NotFound,
         RepoError::Conflict(message) => ApiError::Conflict(message),
+        RepoError::VersionConflict { expected, current } => ApiError::coded(
+            409,
+            "version_conflict",
+            format!("version conflict: expected {expected}, current version is {current}"),
+            json!({ "expected_version": expected, "current_version": current }),
+        ),
         // Driver detail is logged by `ApiError::Internal`, never returned.
         RepoError::Database(message) => ApiError::Internal(anyhow::anyhow!(message)),
     }
@@ -152,6 +163,12 @@ fn map_service_error(error: ProjectServiceError) -> ApiError {
         ProjectServiceError::Validation(message) => ApiError::Validation(message),
         ProjectServiceError::NotFound => ApiError::NotFound,
         ProjectServiceError::Conflict(message) => ApiError::Conflict(message),
+        ProjectServiceError::VersionConflict { expected, current } => ApiError::coded(
+            409,
+            "version_conflict",
+            format!("version conflict: expected {expected}, current version is {current}"),
+            json!({ "expected_version": expected, "current_version": current }),
+        ),
         ProjectServiceError::Database(message) => ApiError::Internal(anyhow::anyhow!(message)),
     }
 }

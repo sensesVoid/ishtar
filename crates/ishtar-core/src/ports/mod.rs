@@ -7,6 +7,7 @@ pub mod artifact_creator;
 pub mod artifact_repository;
 pub mod audit_repository;
 pub mod blob_store;
+pub mod config_version_repository;
 pub mod event_store;
 pub mod generative_ui;
 pub mod improvement_repository;
@@ -29,6 +30,10 @@ pub use artifact_creator::{ArtifactCreator, CreatedArtifact};
 pub use artifact_repository::ArtifactRepository;
 pub use audit_repository::{AuditRepository, NewAuditRecord};
 pub use blob_store::{BlobError, BlobRef, BlobStore, MAX_BLOB_BYTES, PutBlobRequest};
+pub use config_version_repository::{
+    ConfigRepoError, ConfigVersion, ConfigVersionRepository, ScheduleConfigRestore,
+    WorkflowConfigRestore,
+};
 pub use event_store::{EventError, EventStore, NewEvent};
 pub use generative_ui::{
     ActionError, ExtractedColumn, ExtractedField, ExtractedForm, ExtractedTable, GenerativeUi,
@@ -73,4 +78,8 @@ pub enum RepoError {
     NotFound,
     #[error("conflict: {0}")]
     Conflict(String),
+    /// Optimistic-concurrency mismatch (EXT-02): the caller's
+    /// `expected` version is stale; nothing was written.
+    #[error("version conflict: expected {expected}, current {current}")]
+    VersionConflict { expected: i32, current: i32 },
 }

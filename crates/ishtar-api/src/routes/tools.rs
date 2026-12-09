@@ -182,6 +182,12 @@ fn map_repo_error(error: RepoError) -> ApiError {
             json!({ "field": "tool_keys" }),
         ),
         RepoError::Conflict(message) => ApiError::Conflict(message),
+        RepoError::VersionConflict { expected, current } => ApiError::coded(
+            409,
+            "version_conflict",
+            format!("version conflict: expected {expected}, current version is {current}"),
+            json!({ "expected_version": expected, "current_version": current }),
+        ),
         // Driver detail is logged by `ApiError::Internal`, never returned.
         RepoError::Database(message) => ApiError::Internal(anyhow::anyhow!(message)),
     }

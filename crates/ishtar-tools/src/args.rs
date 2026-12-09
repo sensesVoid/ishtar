@@ -53,6 +53,12 @@ pub(crate) fn map_repo_error(
         RepoError::NotFound => ToolError::coded(code, "not found"),
         RepoError::Validation(message) => ToolError::InvalidArgs(bound(message)),
         RepoError::Conflict(message) => ToolError::coded("tool_conflict", bound(message)),
+        RepoError::VersionConflict { expected, current } => ToolError::coded(
+            "tool_conflict",
+            bound(format!(
+                "version conflict: expected {expected}, current {current}"
+            )),
+        ),
         RepoError::Database(_) => ToolError::Failed("backing store failed".to_owned()),
     }
 }

@@ -10,31 +10,48 @@ use serde_json::Value;
 use sqlx::PgPool;
 use uuid::Uuid;
 
+use ishtar_core::services::{CONFIG_ACTOR_LOCAL_USER, sanitize_config_value};
+
+use crate::config_version_repository::insert_config_version;
 use crate::tx::{AppendedEvent, NewEventRow, append_event};
 
 const MAX_NAME: usize = 120;
 const MAX_DESCRIPTION: usize = 2_000;
 const MAX_INSTRUCTIONS: usize = 50_000;
 
-const SELECT_COLUMNS: &str = "id, name, description, instructions, status, metadata, \
-     created_at, updated_at, archived_at";
+pub(crate) const SELECT_COLUMNS: &str = "id, name, description, instructions, status, metadata, \
+     created_at, updated_at, archived_at, version";
+
+/// EXT-02 scrubbed snapshot of a project's configuration (metadata
+/// sanitized; timestamps and the version token itself excluded).
+pub(crate) fn project_snapshot(project: &Project) -> Value {
+    sanitize_config_value(&serde_json::json!({
+        "id": project.id,
+        "name": project.name,
+        "description": project.description,
+        "instructions": project.instructions,
+        "status": project.status.as_str(),
+        "metadata": project.metadata,
+    }))
+}
 
 /// SQLx row shape; `status` is decoded from the `TEXT` column.
 #[derive(sqlx::FromRow)]
-struct ProjectRow {
-    id: Uuid,
-    name: String,
-    description: Option<String>,
-    instructions: String,
-    status: String,
-    metadata: Value,
-    created_at: DateTime<Utc>,
-    updated_at: DateTime<Utc>,
-    archived_at: Option<DateTime<Utc>>,
+pub(crate) struct ProjectRow {
+    pub(crate) id: Uuid,
+    pub(crate) name: String,
+    pub(crate) description: Option<String>,
+    pub(crate) instructions: String,
+    pub(crate) status: String,
+    pub(crate) metadata: Value,
+    pub(crate) created_at: DateTime<Utc>,
+    pub(crate) updated_at: DateTime<Utc>,
+    pub(crate) archived_at: Option<DateTime<Utc>>,
+    pub(crate) version: i32,
 }
 
 impl ProjectRow {
-    fn into_domain(self) -> Project {
+    pub(crate) fn into_domain(self) -> Project {
         Project {
             id: self.id,
             name: self.name,
@@ -45,6 +62,7 @@ impl ProjectRow {
             created_at: self.created_at,
             updated_at: self.updated_at,
             archived_at: self.archived_at,
+            version: self.version,
         }
     }
 }
@@ -64,19 +82,21 @@ impl PgProjectRepository {
         Self { pool, bus }
     }
 
-    fn publish(&self, event: NewEventRow, appended: AppendedEvent) {
+    fn publish(&self, events: Vec<(NewEventRow, AppendedEvent)>) {
         // Persist before broadcast: only called after the transaction commits.
-        self.bus.publish(&EventEnvelope {
-            id: event.id,
-            seq: appended.seq,
-            r#type: event.r#type,
-            occurred_at: appended.occurred_at,
-            aggregate: AggregateRef {
-                r#type: event.aggregate_type,
-                id: event.aggregate_id,
-            },
-            data: event.payload,
-        });
+        for (event, appended) in events {
+            self.bus.publish(&EventEnvelope {
+                id: event.id,
+                seq: appended.seq,
+                r#type: event.r#type,
+                occurred_at: appended.occurred_at,
+                aggregate: AggregateRef {
+                    r#type: event.aggregate_type,
+                    id: event.aggregate_id,
+                },
+                data: event.payload,
+            });
+        }
     }
 }
 
@@ -90,7 +110,7 @@ fn db_err(error: sqlx::Error) -> RepoError {
 
 /// Validate the merged (post-patch) field values the same way a create is
 /// validated, so callers get a `422`-style error instead of a driver error.
-fn validate_fields(
+pub(crate) fn validate_fields(
     name: &str,
     description: &Option<String>,
     instructions: &str,
@@ -172,31 +192,45 @@ impl ProjectRepository for PgProjectRepository {
         .await
         .map_err(db_err)?;
 
-        let event = NewEventRow {
+        let project = row.into_domain();
+        let created = NewEventRow {
             id: Uuid::now_v7(),
             r#type: "project.created".to_owned(),
             aggregate_type: "project".to_owned(),
             aggregate_id: id,
             payload: serde_json::json!({ "id": id, "name": name }),
         };
-        let appended = append_event(&mut *tx, &event).await.map_err(db_err)?;
+        let versioned = NewEventRow {
+            id: Uuid::now_v7(),
+            r#type: "config.versioned".to_owned(),
+            aggregate_type: "project".to_owned(),
+            aggregate_id: id,
+            payload: serde_json::json!({
+                "entity_type": "project",
+                "entity_id": id.to_string(),
+                "version": project.version,
+                "actor": CONFIG_ACTOR_LOCAL_USER,
+            }),
+        };
+        insert_config_version(
+            &mut tx,
+            "project",
+            &id.to_string(),
+            project.version,
+            &project_snapshot(&project),
+            CONFIG_ACTOR_LOCAL_USER,
+        )
+        .await
+        .map_err(db_err)?;
+        let created_appended = append_event(&mut *tx, &created).await.map_err(db_err)?;
+        let versioned_appended = append_event(&mut *tx, &versioned).await.map_err(db_err)?;
+        let appended = vec![(created, created_appended), (versioned, versioned_appended)];
 
         tx.commit().await.map_err(db_err)?;
 
         // Persist before broadcast: only publish once the transaction is durable.
-        self.bus.publish(&EventEnvelope {
-            id: event.id,
-            seq: appended.seq,
-            r#type: event.r#type,
-            occurred_at: appended.occurred_at,
-            aggregate: AggregateRef {
-                r#type: event.aggregate_type,
-                id: event.aggregate_id,
-            },
-            data: event.payload,
-        });
-
-        Ok(row.into_domain())
+        self.publish(appended);
+        Ok(project)
     }
 
     async fn get(&self, id: Uuid) -> Result<Option<Project>, RepoError> {
@@ -239,6 +273,14 @@ impl ProjectRepository for PgProjectRepository {
         .fetch_one(&mut *tx)
         .await
         .map_err(db_err)?;
+        if let Some(expected) = patch.expected_version
+            && expected != current.version
+        {
+            return Err(RepoError::VersionConflict {
+                expected,
+                current: current.version,
+            });
+        }
 
         let description = match &patch.description {
             Some(description) => description.clone(),
@@ -256,7 +298,8 @@ impl ProjectRepository for PgProjectRepository {
 
         let row = sqlx::query_as::<_, ProjectRow>(&format!(
             "UPDATE projects SET name = $2, description = $3, instructions = $4, \
-             updated_at = now() WHERE id = $1 RETURNING {SELECT_COLUMNS}"
+             version = version + 1, updated_at = now() WHERE id = $1 \
+             RETURNING {SELECT_COLUMNS}"
         ))
         .bind(id)
         .bind(&name)
@@ -265,6 +308,7 @@ impl ProjectRepository for PgProjectRepository {
         .fetch_one(&mut *tx)
         .await
         .map_err(db_err)?;
+        let project = row.into_domain();
 
         let event = NewEventRow {
             id: Uuid::now_v7(),
@@ -278,23 +322,47 @@ impl ProjectRepository for PgProjectRepository {
                 "instructions": instructions,
             }),
         };
-        let appended = append_event(&mut *tx, &event).await.map_err(db_err)?;
+        let versioned = NewEventRow {
+            id: Uuid::now_v7(),
+            r#type: "config.versioned".to_owned(),
+            aggregate_type: "project".to_owned(),
+            aggregate_id: id,
+            payload: serde_json::json!({
+                "entity_type": "project",
+                "entity_id": id.to_string(),
+                "version": project.version,
+                "actor": CONFIG_ACTOR_LOCAL_USER,
+            }),
+        };
+        insert_config_version(
+            &mut tx,
+            "project",
+            &id.to_string(),
+            project.version,
+            &project_snapshot(&project),
+            CONFIG_ACTOR_LOCAL_USER,
+        )
+        .await
+        .map_err(db_err)?;
+        let appended1 = append_event(&mut *tx, &event).await.map_err(db_err)?;
+        let appended2 = append_event(&mut *tx, &versioned).await.map_err(db_err)?;
         tx.commit().await.map_err(db_err)?;
-        self.publish(event, appended);
-        Ok(row.into_domain())
+        self.publish(vec![(event, appended1), (versioned, appended2)]);
+        Ok(project)
     }
 
     async fn archive(&self, id: Uuid) -> Result<Project, RepoError> {
         let mut tx = self.pool.begin().await.map_err(db_err)?;
         let row = sqlx::query_as::<_, ProjectRow>(&format!(
             "UPDATE projects SET status = 'archived', \
-             archived_at = COALESCE(archived_at, now()), updated_at = now() \
-             WHERE id = $1 RETURNING {SELECT_COLUMNS}"
+             archived_at = COALESCE(archived_at, now()), version = version + 1, \
+             updated_at = now() WHERE id = $1 RETURNING {SELECT_COLUMNS}"
         ))
         .bind(id)
         .fetch_one(&mut *tx)
         .await
         .map_err(db_err)?;
+        let project = row.into_domain();
 
         let event = NewEventRow {
             id: Uuid::now_v7(),
@@ -303,13 +371,36 @@ impl ProjectRepository for PgProjectRepository {
             aggregate_id: id,
             payload: serde_json::json!({
                 "id": id,
-                "name": row.name,
+                "name": project.name,
                 "status": "archived",
             }),
         };
-        let appended = append_event(&mut *tx, &event).await.map_err(db_err)?;
+        let versioned = NewEventRow {
+            id: Uuid::now_v7(),
+            r#type: "config.versioned".to_owned(),
+            aggregate_type: "project".to_owned(),
+            aggregate_id: id,
+            payload: serde_json::json!({
+                "entity_type": "project",
+                "entity_id": id.to_string(),
+                "version": project.version,
+                "actor": CONFIG_ACTOR_LOCAL_USER,
+            }),
+        };
+        insert_config_version(
+            &mut tx,
+            "project",
+            &id.to_string(),
+            project.version,
+            &project_snapshot(&project),
+            CONFIG_ACTOR_LOCAL_USER,
+        )
+        .await
+        .map_err(db_err)?;
+        let appended1 = append_event(&mut *tx, &event).await.map_err(db_err)?;
+        let appended2 = append_event(&mut *tx, &versioned).await.map_err(db_err)?;
         tx.commit().await.map_err(db_err)?;
-        self.publish(event, appended);
-        Ok(row.into_domain())
+        self.publish(vec![(event, appended1), (versioned, appended2)]);
+        Ok(project)
     }
 }

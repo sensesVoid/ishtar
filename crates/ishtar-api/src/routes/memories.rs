@@ -487,6 +487,12 @@ fn map_repo_error(error: RepoError) -> ApiError {
         RepoError::Validation(message) => ApiError::Validation(message),
         RepoError::NotFound => ApiError::NotFound,
         RepoError::Conflict(message) => ApiError::Conflict(message),
+        RepoError::VersionConflict { expected, current } => ApiError::coded(
+            409,
+            "version_conflict",
+            format!("version conflict: expected {expected}, current version is {current}"),
+            json!({ "expected_version": expected, "current_version": current }),
+        ),
         RepoError::Database(message) => ApiError::Internal(anyhow::anyhow!(message)),
     }
 }

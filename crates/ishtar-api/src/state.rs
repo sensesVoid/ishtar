@@ -21,9 +21,9 @@ use ishtar_core::ports::{
     SessionRepository, ToolRepository,
 };
 use ishtar_core::services::{
-    ActionRateRegistry, ChatService, EventOnlyAuditRepository, GenerativeActionService,
-    InFlightRegistry, MemoryAdminService, MemoryContextService, ProjectService, SessionService,
-    new_action_rate_registry, new_in_flight_registry,
+    ActionRateRegistry, ChatService, ConfigVersionService, EventOnlyAuditRepository,
+    GenerativeActionService, InFlightRegistry, MemoryAdminService, MemoryContextService,
+    ProjectService, SessionService, new_action_rate_registry, new_in_flight_registry,
 };
 use ishtar_events::EventBus;
 use ishtar_mcp::McpToolGateway;
@@ -171,6 +171,11 @@ pub struct AppState {
     /// (Postgres repository + agent/skill/tool ports + model
     /// gateway). `None` makes the improvement routes return 503.
     improvements: Option<Arc<ImprovementService>>,
+    /// EXT-02: generic configuration versions (list/get/diff/
+    /// rollback/put-settings over workflow/schedule/project/
+    /// settings, plus the agent read model). `None` makes the
+    /// config-version routes return 503.
+    config_versions: Option<Arc<ConfigVersionService>>,
 }
 
 impl AppState {
@@ -215,6 +220,7 @@ impl AppState {
             workflows: None,
             schedules: None,
             improvements: None,
+            config_versions: None,
         }
     }
 
@@ -301,6 +307,14 @@ impl AppState {
     /// gateway.
     pub fn with_improvements(mut self, service: Arc<ImprovementService>) -> Self {
         self.improvements = Some(service);
+        self
+    }
+
+    /// Wire the EXT-02 generic configuration-version service. The
+    /// composition root builds it from `PgConfigVersionRepository`
+    /// plus the workflow/schedule restore ports.
+    pub fn with_config_versions(mut self, service: Arc<ConfigVersionService>) -> Self {
+        self.config_versions = Some(service);
         self
     }
 
@@ -477,6 +491,11 @@ impl AppState {
     /// The EXT-01 improvement service, when wired.
     pub fn improvements(&self) -> Option<Arc<ImprovementService>> {
         self.improvements.clone()
+    }
+
+    /// The EXT-02 config-version service, when wired.
+    pub fn config_versions(&self) -> Option<Arc<ConfigVersionService>> {
+        self.config_versions.clone()
     }
 
     /// The artifact upload/version/read use case (COR-06).

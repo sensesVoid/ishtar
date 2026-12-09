@@ -234,7 +234,7 @@ async fn skip_policy_3_missed_skips_all_and_advances_past_now(pool: PgPool) {
     assert!(job.enabled);
     assert_eq!(
         events(&pool, "schedule", job_id).await,
-        vec!["schedule.created"]
+        vec!["schedule.created", "config.versioned"]
     );
 }
 
@@ -298,7 +298,7 @@ async fn run_once_3_missed_runs_most_recent_skips_older(pool: PgPool) {
     assert_eq!(job.last_run_at, Some(utc("2024-01-01T00:03:00Z")));
     assert_eq!(
         events(&pool, "schedule", job_id).await,
-        vec!["schedule.created", "schedule.triggered"]
+        vec!["schedule.created", "config.versioned", "schedule.triggered"]
     );
     assert_eq!(
         events(&pool, "task", claimed[0].task_id).await,
@@ -468,6 +468,7 @@ async fn window_end_cuts_off_missed_and_past_end_completes(pool: PgPool) {
         events(&pool, "schedule", past_id).await,
         vec![
             "schedule.created",
+            "config.versioned",
             "schedule.triggered",
             "schedule.completed"
         ]
@@ -574,7 +575,7 @@ async fn post_commit_replay_of_backlog_no_duplicates_completed_preserved(pool: P
     );
     assert_eq!(
         events(&pool, "schedule", job_id).await,
-        vec!["schedule.created", "schedule.triggered"]
+        vec!["schedule.created", "config.versioned", "schedule.triggered"]
     );
     let job = repo(&pool).get(job_id).await.unwrap().unwrap();
     assert_eq!(job.next_run_at, Some(utc("2024-01-01T00:04:00Z")));

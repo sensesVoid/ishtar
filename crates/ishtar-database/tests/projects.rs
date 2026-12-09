@@ -79,7 +79,10 @@ async fn create_publishes_project_created_after_commit(pool: PgPool) {
     assert_eq!(event.data["name"], "Live");
     assert!(event.seq >= 1, "seq is assigned by the database");
 
-    // Nothing else was published for this create.
+    // Exactly one more event: the EXT-02 `config.versioned` append.
+    let versioned = live.recv().await.expect("config.versioned published");
+    assert_eq!(versioned.r#type, "config.versioned");
+    assert_eq!(versioned.data["version"], 1);
     assert!(matches!(live.try_recv(), Err(TryRecvError::Empty)));
 }
 
@@ -101,6 +104,10 @@ async fn update_and_archive_publish_after_commit(pool: PgPool) {
         .unwrap();
     assert_eq!(live.recv().await.unwrap().r#type, "project.created");
     assert_eq!(created.metadata, serde_json::json!({}));
+    assert_eq!(created.version, 1);
+    let versioned = live.recv().await.unwrap();
+    assert_eq!(versioned.r#type, "config.versioned");
+    assert_eq!(versioned.data["version"], 1);
 
     let updated = repo
         .update(
@@ -109,6 +116,7 @@ async fn update_and_archive_publish_after_commit(pool: PgPool) {
                 name: Some("Live II".into()),
                 description: Some(None),
                 instructions: Some("new".into()),
+                expected_version: None,
             },
         )
         .await
@@ -116,19 +124,27 @@ async fn update_and_archive_publish_after_commit(pool: PgPool) {
     assert_eq!(updated.name, "Live II");
     assert_eq!(updated.description, None);
     assert_eq!(updated.instructions, "new");
+    assert_eq!(updated.version, 2);
 
     let event = live.recv().await.expect("project.updated published");
     assert_eq!(event.r#type, "project.updated");
     assert_eq!(event.aggregate.id, created.id);
     assert_eq!(event.data["name"], "Live II");
+    let versioned = live.recv().await.expect("config.versioned published");
+    assert_eq!(versioned.r#type, "config.versioned");
+    assert_eq!(versioned.data["version"], 2);
 
     let archived = repo.archive(created.id).await.unwrap();
     assert_eq!(archived.status.as_str(), "archived");
     assert!(archived.archived_at.is_some());
+    assert_eq!(archived.version, 3);
 
     let event = live.recv().await.expect("project.archived published");
     assert_eq!(event.r#type, "project.archived");
     assert_eq!(event.aggregate.id, created.id);
+    let versioned = live.recv().await.expect("config.versioned published");
+    assert_eq!(versioned.r#type, "config.versioned");
+    assert_eq!(versioned.data["version"], 3);
 
     // The default list hides it; include_archived shows it.
     assert!(repo.list(false).await.unwrap().is_empty());

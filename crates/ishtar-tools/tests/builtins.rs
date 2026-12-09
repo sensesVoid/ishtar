@@ -137,6 +137,7 @@ fn sample_project(id: Uuid) -> Project {
         created_at: chrono::DateTime::from_timestamp(0, 0).unwrap(),
         updated_at: chrono::DateTime::from_timestamp(0, 0).unwrap(),
         archived_at: None,
+        version: 1,
     }
 }
 
