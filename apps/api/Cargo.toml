@@ -27,6 +27,7 @@ ishtar-orchestrator = { path = "../../crates/ishtar-orchestrator" }
 ishtar-plugins = { path = "../../crates/ishtar-plugins" }
 ishtar-protocol = { path = "../../crates/ishtar-protocol" }
 ishtar-scheduler = { path = "../../crates/ishtar-scheduler" }
+ishtar-security = { path = "../../crates/ishtar-security" }
 ishtar-tools = { path = "../../crates/ishtar-tools" }
 serde_json.workspace = true
 sqlx.workspace = true

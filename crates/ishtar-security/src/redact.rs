@@ -1,0 +1,63 @@
+//! Redaction helpers (EXT-05): recursive secret scrubbing for
+//! values headed to logs, events, prompts, or API responses.
+//!
+//! [`redact_value`] is stronger than
+//! `ishtar_core::services::sanitize_config_value`: it also drops
+//! ciphertext/nonce/master-key keys and `secret_ref` references
+//! (events and health payloads must carry neither). Known secret
+//! values can additionally be scrubbed out of free text with
+//! [`scrub_sentinels`].
+
+use ishtar_core::services::is_secret_config_key;
+use serde_json::Value;
+
+const EXTRA_SECRET_KEYS: &[&str] = &["ciphertext", "nonce", "master_key", "ishtar_master_key"];
+
+fn is_secret_ref_key(lower: &str) -> bool {
+    lower == "secret_ref"
+        || lower == "secret_refs"
+        || lower.ends_with("_secret_ref")
+        || lower.ends_with("_secret_refs")
+}
+
+fn is_redacted_key(key: &str) -> bool {
+    let lower = key.trim().to_ascii_lowercase();
+    is_secret_config_key(key)
+        || EXTRA_SECRET_KEYS.contains(&lower.as_str())
+        || is_secret_ref_key(&lower)
+}
+
+/// Recursively remove secret-valued keys (including ciphertext,
+/// nonce, and secret references) from a JSON value.
+pub fn redact_value(value: &Value) -> Value {
+    match value {
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .filter(|(key, _)| !is_redacted_key(key))
+                .map(|(key, entry)| (key.clone(), redact_value(entry)))
+                .collect(),
+        ),
+        Value::Array(items) => Value::Array(items.iter().map(redact_value).collect()),
+        other => other.clone(),
+    }
+}
+
+/// Replace every occurrence of each known secret value in `text`
+/// with `[redacted]` (sentinel scrubbing for logs/errors).
+pub fn scrub_sentinels(text: &str, sentinels: &[&str]) -> String {
+    let mut cleaned = text.to_owned();
+    for sentinel in sentinels {
+        if !sentinel.is_empty() {
+            cleaned = cleaned.replace(sentinel, "[redacted]");
+        }
+    }
+    cleaned
+}
+
+/// Sentinel-scrub then bound to at most `limit` characters.
+pub fn bound_scrub(text: &str, sentinels: &[&str], limit: usize) -> String {
+    scrub_sentinels(text, sentinels)
+        .chars()
+        .take(limit.max(1))
+        .collect()
+}

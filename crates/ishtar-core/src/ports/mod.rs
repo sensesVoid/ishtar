@@ -8,6 +8,7 @@ pub mod artifact_repository;
 pub mod audit_repository;
 pub mod blob_store;
 pub mod config_version_repository;
+pub mod connection_repository;
 pub mod event_store;
 pub mod generative_ui;
 pub mod improvement_repository;
@@ -35,6 +36,10 @@ pub use blob_store::{BlobError, BlobRef, BlobStore, MAX_BLOB_BYTES, PutBlobReque
 pub use config_version_repository::{
     ConfigRepoError, ConfigVersion, ConfigVersionRepository, ScheduleConfigRestore,
     WorkflowConfigRestore,
+};
+pub use connection_repository::{
+    Connection, ConnectionRepository, ConnectionStatus, Credential, CredentialRepository,
+    NewConnection, NewCredential,
 };
 pub use event_store::{EventError, EventStore, NewEvent};
 pub use generative_ui::{

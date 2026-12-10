@@ -147,6 +147,16 @@ pub(crate) enum ResolvedConfig {
 /// Resolves a `secret_ref` name to its value (env or injected).
 type SecretResolver = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
 
+/// Async `secret_ref` resolver (EXT-05): backed by the encrypted
+/// credential store (`ishtar-security::CredentialService`), whose
+/// lookup is a database read. Consulted before the synchronous
+/// env resolver; a `None` falls through to it.
+type AsyncSecretResolver = Arc<
+    dyn Fn(String) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<String>> + Send>>
+        + Send
+        + Sync,
+>;
+
 #[derive(Clone)]
 struct ExternalTool {
     descriptor: ToolDescriptor,
@@ -166,6 +176,7 @@ pub struct McpManager {
     data_dir: PathBuf,
     preapproved_dirs: Vec<PathBuf>,
     secret_resolver: SecretResolver,
+    async_secret_resolver: Option<AsyncSecretResolver>,
     clients: Arc<RwLock<HashMap<Uuid, Arc<McpClient>>>>,
     externals: Arc<RwLock<HashMap<String, ExternalTool>>>,
 }
@@ -184,6 +195,7 @@ impl McpManager {
             data_dir,
             preapproved_dirs: Vec::new(),
             secret_resolver: Arc::new(env_secret_resolver),
+            async_secret_resolver: None,
             clients: Arc::new(RwLock::new(HashMap::new())),
             externals: Arc::new(RwLock::new(HashMap::new())),
         }
@@ -210,6 +222,38 @@ impl McpManager {
     {
         self.secret_resolver = Arc::new(resolver);
         self
+    }
+
+    /// Wire an async secret resolver (EXT-05 encrypted
+    /// credentials). It is consulted before the synchronous env
+    /// resolver on every connect; unresolved references fall
+    /// through to the sync resolver exactly as before. Resolved
+    /// values are used only to build the child env / HTTP auth
+    /// inside the connect call — never stored, logged, or
+    /// serialized.
+    pub fn with_async_secret_resolver<F>(mut self, resolver: F) -> Self
+    where
+        F: Fn(
+                String,
+            )
+                -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<String>> + Send>>
+            + Send
+            + Sync
+            + 'static,
+    {
+        self.async_secret_resolver = Some(Arc::new(resolver));
+        self
+    }
+
+    /// Resolve one `secret_ref`: async (encrypted-store) resolver
+    /// first, then the synchronous env resolver.
+    async fn resolve_secret(&self, reference: &str) -> Option<String> {
+        if let Some(resolver) = &self.async_secret_resolver
+            && let Some(value) = resolver(reference.to_owned()).await
+        {
+            return Some(value);
+        }
+        (self.secret_resolver)(reference)
     }
 
     /// Additional explicitly pre-approved stdio working-directory
@@ -1062,7 +1106,7 @@ impl McpManager {
                 let dir = self.resolve_working_dir(&slug, working_dir.as_deref())?;
                 let mut pairs: Vec<(String, String)> = Vec::with_capacity(env.len());
                 for (key, reference) in &env {
-                    if let Some(value) = (self.secret_resolver)(reference) {
+                    if let Some(value) = self.resolve_secret(reference).await {
                         pairs.push((key.clone(), value));
                     }
                 }
@@ -1078,7 +1122,7 @@ impl McpManager {
             } => {
                 validate_http_url(&url).await?;
                 let auth = match &auth_secret_ref {
-                    Some(reference) => match (self.secret_resolver)(reference) {
+                    Some(reference) => match self.resolve_secret(reference).await {
                         Some(value) => Some(value),
                         None => {
                             return Err(GateError::new(
@@ -1091,7 +1135,7 @@ impl McpManager {
                 };
                 let mut resolved_headers: Vec<(String, String)> = Vec::new();
                 for (name, reference) in &headers {
-                    if let Some(value) = (self.secret_resolver)(reference) {
+                    if let Some(value) = self.resolve_secret(reference).await {
                         resolved_headers.push((name.clone(), value));
                     }
                 }

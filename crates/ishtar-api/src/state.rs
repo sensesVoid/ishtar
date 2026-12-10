@@ -184,6 +184,15 @@ pub struct AppState {
     /// lifecycle + sandboxed WASM tool dispatch through the
     /// gateway). `None` makes the `/plugins` routes return 503.
     plugins: Option<Arc<ishtar_plugins::PluginManager>>,
+    /// EXT-05: encrypted credential service (ChaCha20-Poly1305
+    /// under the master keyring). `None` (no master key configured)
+    /// makes the credential routes return 503 — fails closed,
+    /// never a plaintext fallback.
+    credentials: Option<Arc<ishtar_security::CredentialService>>,
+    /// EXT-05: connections over encrypted credentials (scrubbed
+    /// config, health probes). Wired together with `credentials`
+    /// by [`AppState::with_connections`].
+    connections: Option<Arc<ishtar_security::ConnectionService>>,
 }
 
 impl AppState {
@@ -231,6 +240,8 @@ impl AppState {
             config_versions: None,
             mcp_manager: None,
             plugins: None,
+            credentials: None,
+            connections: None,
         }
     }
 
@@ -341,6 +352,20 @@ impl AppState {
     /// and also hands it to the MCP gateway.
     pub fn with_plugins(mut self, manager: Arc<ishtar_plugins::PluginManager>) -> Self {
         self.plugins = Some(manager);
+        self
+    }
+
+    /// Wire the EXT-05 encrypted credential + connection
+    /// services. The composition root builds them only when a
+    /// master key is available (env or OS keyring); without one
+    /// both stay `None` and the routes return 503.
+    pub fn with_connections(
+        mut self,
+        credentials: Arc<ishtar_security::CredentialService>,
+        connections: Arc<ishtar_security::ConnectionService>,
+    ) -> Self {
+        self.credentials = Some(credentials);
+        self.connections = Some(connections);
         self
     }
 
@@ -532,6 +557,16 @@ impl AppState {
     /// The EXT-04 plugin manager, when wired.
     pub fn plugins(&self) -> Option<Arc<ishtar_plugins::PluginManager>> {
         self.plugins.clone()
+    }
+
+    /// The EXT-05 credential service, when wired.
+    pub fn credentials(&self) -> Option<Arc<ishtar_security::CredentialService>> {
+        self.credentials.clone()
+    }
+
+    /// The EXT-05 connection service, when wired.
+    pub fn connections(&self) -> Option<Arc<ishtar_security::ConnectionService>> {
+        self.connections.clone()
     }
 
     /// The artifact upload/version/read use case (COR-06).

@@ -1,0 +1,28 @@
+[package]
+name = "ishtar-security"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+base64.workspace = true
+chacha20poly1305 = "0.10"
+chrono.workspace = true
+getrandom = "0.3"
+ishtar-core = { path = "../ishtar-core" }
+ishtar-protocol = { path = "../ishtar-protocol" }
+ishtar-tools = { path = "../ishtar-tools" }
+keyring = "3"
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+zeroize = "1"
+
+[dev-dependencies]
+base64.workspace = true

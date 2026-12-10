@@ -126,13 +126,13 @@ fn tool_ctx(agent_id: Uuid, task_id: Uuid, execution_id: Uuid) -> ToolContext {
 // ======================= real-Postgres lifecycle =======================
 
 #[sqlx::test]
-async fn migration_tail_is_19_and_mcp_schema_exists(pool: PgPool) {
+async fn migration_tail_is_20_and_mcp_schema_exists(pool: PgPool) {
     MIGRATOR.run(&pool).await.unwrap();
     let max: i64 = sqlx::query_scalar("SELECT MAX(version) FROM _sqlx_migrations")
         .fetch_one(&pool)
         .await
         .unwrap();
-    assert_eq!(max, 19);
+    assert_eq!(max, 20);
     let table: Option<String> =
         sqlx::query_scalar("SELECT to_regclass('public.mcp_servers')::text")
             .fetch_one(&pool)
@@ -1506,4 +1506,56 @@ fn public_config_hides_secret_refs() {
     assert!(text.contains("has_secret_ref"), "{text}");
     assert!(!text.contains("\"secret_ref\":"), "{text}");
     assert_eq!(public["command"], "node");
+}
+
+#[sqlx::test]
+async fn async_secret_resolver_reads_encrypted_store_refs(pool: PgPool) {
+    // EXT-05: the async resolver stands in for
+    // `CredentialService::get_decrypted_by_name` (encrypted
+    // credentials table). It resolves the stdio env ref into the
+    // child process; the value and the ref name never appear in
+    // calls, events, or tool-call rows.
+    MIGRATOR.run(&pool).await.unwrap();
+    let (agent_id, task_id, execution_id) = seed_execution(&pool).await;
+    let tools = Arc::new(PgToolRepository::new(pool.clone()));
+    let repo: Arc<dyn McpServerRepository> = Arc::new(PgMcpServerRepository::new(pool.clone()));
+    let manager = McpManager::new(
+        repo,
+        tools.clone() as Arc<dyn ToolRepository>,
+        scratch_dir("async-secret"),
+    )
+    .with_async_secret_resolver(|reference: String| {
+        Box::pin(async move {
+            if reference == "FAKE_KEY" {
+                Some("async-resolved-secret".to_owned())
+            } else {
+                None
+            }
+        })
+    });
+    let server = manager
+        .create("Fake Server", McpTransport::Stdio, stdio_config())
+        .await
+        .unwrap();
+    let connected = manager.connect(server.id).await.unwrap();
+    assert_eq!(connected.status, McpServerStatus::Connected);
+    manager.discover(server.id).await.unwrap();
+    let ctx = tool_ctx(agent_id, task_id, execution_id);
+    let env_out = manager
+        .call("mcp.fake-server.env-report", json!({}), &ctx)
+        .await
+        .unwrap();
+    let keys: Vec<&str> = env_out.value["untrusted_data"]["keys"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        keys.contains(&"MY_SECRET"),
+        "async-resolved env present: {keys:?}"
+    );
+    let text = env_out.value.to_string();
+    assert!(!text.contains("async-resolved-secret"), "{text}");
+    assert!(!text.contains("FAKE_KEY"), "{text}");
 }
