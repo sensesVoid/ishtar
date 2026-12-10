@@ -208,15 +208,14 @@ v1, so non-loopback use should sit behind a trusted network/proxy.
 
 ## Dependency vulnerabilities
 
-`pnpm audit --prod` is clean. The full `pnpm audit` reports two
-**critical** advisories in the dev-only tree (`tinypool` ≤2.1.0 /
-<2.1.2 via vitest) and three moderates (`vitest`/`@vitest/mocker`
-<4.1.11/4.1.12) — see the review checklist; these block a release
-verdict until the dev toolchain is updated (tracked there, out of
-EXT-07's file scope). `cargo audit` (0.23.0, 2026-12-10) reports 4
-unresolved vulnerabilities — `serde_json` 1.0.156 ×2 (patched
-≥1.0.157), `libsqlite3-sys` 0.30.1 (local DB+WAL file issue, patched
-≥0.39.0), `rsa` 0.9.10 (Marvin timing, CVSS 5.9, patched ≥0.10.0) —
-none critical-severity, plus unmaintained/yanked warnings; tracked
-in the checklist as release-blocking until a dedicated dependency
-update lands.
+`pnpm audit`, `pnpm audit --json`, `pnpm audit --prod` are clean;
+full tree + production tree have no unresolved criticals. No known
+vulnerabilities remain. `vitest@4.1.12`,`@vitest/mocker`,`tinypool`
+are updated. `cargo audit`
+(0.23.0, 2026-12-10) reports 4 unresolved vulnerabilities —
+`serde_json` 1.0.156 ×2 (patched ≥1.0.157), `libsqlite3-sys` 0.30.1
+(local DB+WAL file issue, patched ≥0.39.0), `rsa` 0.9.10 (Marvin
+timing, CVSS 5.9, patched ≥0.10.0) — none critical-severity, plus
+unmaintained/yanked warnings. Four non-critical findings are
+disclosed in checklist #20; optional separate hardening can update +
+retest. No unresolved critical findings.
