@@ -27,13 +27,21 @@ use chrono::SecondsFormat;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
-use super::config_version_service::is_secret_config_key;
+use super::config_version_service::{is_secret_config_key, normalize_secret_key};
 use crate::ports::{AuditLogRow, AuditMismatch, AuditVerifyReport};
 
 /// Keys dropped from audit payloads in addition to the secret-key
 /// predicate in `config_version_service` (ciphertext/nonce material
-/// and master-key references must never enter an audit row).
-const EXTRA_SECRET_KEYS: &[&str] = &["ciphertext", "nonce", "master_key", "ishtar_master_key"];
+/// and master-key references must never enter an audit row), in
+/// normalized form (see `normalize_secret_key`): `master_key`,
+/// `master-key`, and `masterKey` all normalize to `masterkey`.
+const EXTRA_SECRET_KEYS: &[&str] = &[
+    "ciphertext",
+    "nonce",
+    "masterkey",
+    "ishtarmasterkey",
+    "passphrase",
+];
 
 /// Serialize a JSON value canonically: object keys sorted
 /// recursively, no whitespace, strings/numbers via `serde_json`
@@ -110,8 +118,8 @@ pub fn compute_hash(prev_hash: &str, row: &AuditLogRow) -> String {
 }
 
 fn is_audit_secret_key(key: &str) -> bool {
-    let lower = key.trim().to_ascii_lowercase();
-    is_secret_config_key(key) || EXTRA_SECRET_KEYS.contains(&lower.as_str())
+    let normalized = normalize_secret_key(key);
+    is_secret_config_key(key) || EXTRA_SECRET_KEYS.contains(&normalized.as_str())
 }
 
 /// Scrub a value before it is stored as an audit payload: drop
@@ -211,23 +219,45 @@ pub fn verify_chain(rows: &[AuditLogRow]) -> AuditVerifyReport {
 // ---------------------------------------------------------------------------
 
 /// Word-ish secret markers searched case-insensitively. Longest
-/// markers win ties at the same position.
+/// markers win ties at the same position. Hyphenated, spaced, and
+/// concatenated (camelCase-flattened) spellings are listed alongside
+/// snake_case (EXT-06 re-review finding 1), so `x-api-key`,
+/// `api key`, `accessToken`, `masterKey`, and `passphrase` mask
+/// exactly like their snake_case forms.
 const SECRET_MARKERS: &[&str] = &[
     "_execution_token",
     "execution_token",
+    "executiontoken",
     "ishtar_master_key",
+    "x-api-key",
+    "x_api_key",
+    "api-key",
+    "api key",
     "bearer_token",
+    "bearertoken",
     "access_token",
+    "accesstoken",
     "refresh_token",
+    "refreshtoken",
     "client_secret",
+    "clientsecret",
     "private_key",
+    "private-key",
+    "privatekey",
     "connection_string",
+    "connectionstring",
     "database_url",
+    "databaseurl",
     "master_key",
+    "master-key",
+    "masterkey",
     "auth_token",
+    "authtoken",
+    "idtoken",
     "authorization",
     "credential",
     "password",
+    "passphrase",
     "api_key",
     "apikey",
     "bearer",

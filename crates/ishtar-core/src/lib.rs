@@ -48,6 +48,6 @@ pub use services::{
     UpdateSession, augment_prompt, build_augmented_prompt, build_config_diff,
     cleared_project_context_entries, escape_memory_text, is_secret_config_key, item_label,
     memory_budget_for_context, new_action_rate_registry, new_in_flight_registry, normalize_actor,
-    project_context_entries, render_memory_block, retrieval_scope_label, sanitize_config_value,
-    suspected_secret_class,
+    normalize_secret_key, project_context_entries, render_memory_block, retrieval_scope_label,
+    sanitize_config_value, suspected_secret_class,
 };

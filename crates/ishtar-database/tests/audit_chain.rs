@@ -179,6 +179,58 @@ async fn stored_payloads_are_secret_scrubbed(pool: PgPool) {
     assert!(report.ok, "{report:?}");
 }
 
+#[sqlx::test]
+async fn stored_payloads_scrub_variant_keys_before_hashing(pool: PgPool) {
+    // EXT-06 re-review finding 1: hyphenated/camelCase/spaced secret
+    // keys must never persist (append_audit_log scrubs before hash),
+    // while refs and lookalike limits survive, and the chain verifies.
+    MIGRATOR.run(&pool).await.unwrap();
+    let repo = audit_repo(&pool);
+    let (record, event) = record_for(
+        "t",
+        json!({
+            "x-api-key": "DBVAR-XAPIKEY",
+            "accessToken": "DBVAR-ACCESS",
+            "masterKey": "DBVAR-MASTER",
+            "passphrase": "DBVAR-PASS",
+            "api key": "DBVAR-SPACE",
+            "nested": {"privateKey": "DBVAR-PRIVATE", "ok": "keep"},
+            "secret_ref": "ref-1",
+            "max_tokens": 40,
+            "token_count": 3,
+            "theme": "dark"
+        }),
+    );
+    repo.record(record, event).await.unwrap();
+    let payload: Value = sqlx::query_scalar("SELECT payload FROM audit_logs LIMIT 1")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let encoded = payload.to_string();
+    for leaked in [
+        "DBVAR-XAPIKEY",
+        "DBVAR-ACCESS",
+        "DBVAR-MASTER",
+        "DBVAR-PASS",
+        "DBVAR-SPACE",
+        "DBVAR-PRIVATE",
+        "x-api-key",
+        "accessToken",
+        "masterKey",
+        "passphrase",
+        "privateKey",
+    ] {
+        assert!(!encoded.contains(leaked), "{leaked} persisted: {encoded}");
+    }
+    assert_eq!(payload["secret_ref"], "ref-1");
+    assert_eq!(payload["max_tokens"], 40);
+    assert_eq!(payload["token_count"], 3);
+    assert_eq!(payload["theme"], "dark");
+    assert_eq!(payload["nested"]["ok"], "keep");
+    let report = repo.verify().await.unwrap();
+    assert!(report.ok, "{report:?}");
+}
+
 async fn setup_approval(pool: &PgPool) -> (Uuid, Uuid) {
     MIGRATOR.run(pool).await.unwrap();
     let agent_id = Uuid::now_v7();

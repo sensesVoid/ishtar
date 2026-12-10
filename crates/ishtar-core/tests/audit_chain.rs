@@ -194,6 +194,102 @@ fn scrub_audit_payload_removes_secret_keys_and_masks_secret_text() {
 }
 
 #[test]
+fn scrub_audit_payload_drops_hyphenated_camelcase_and_spaced_secret_keys() {
+    // EXT-06 re-review finding 1: variant spellings of secret keys
+    // must be dropped from persisted audit payloads just like
+    // snake_case, while references and lookalikes survive.
+    let payload = json!({
+        "x-api-key": "VARIANT-XAPIKEY",
+        "api-key": "VARIANT-APIKEY",
+        "api key": "VARIANT-SPACEAPIKEY",
+        "x_api_key": "VARIANT-X_APIKEY",
+        "accessToken": "VARIANT-ACCESS",
+        "executionToken": "VARIANT-EXEC",
+        "masterKey": "VARIANT-MASTER",
+        "master-key": "VARIANT-MASTER-HYPHEN",
+        "privateKey": "VARIANT-PRIVATE",
+        "bearerToken": "VARIANT-BEARER",
+        "passphrase": "VARIANT-PASS",
+        "nested": {"clientSecret": "VARIANT-CLIENT", "keep": "yes"},
+        "secret_ref": "ref-1",
+        "secret_refs": ["ref-2"],
+        "secretRef": "ref-3",
+        "max_tokens": 40,
+        "token_count": 3,
+        "maxTokens": 41,
+        "tokenCount": 4,
+        "theme": "dark",
+        "name": "innocent"
+    });
+    let scrubbed = scrub_audit_payload(&payload);
+    let encoded = serde_json::to_string(&scrubbed).unwrap();
+    for leaked in [
+        "VARIANT-XAPIKEY",
+        "VARIANT-APIKEY",
+        "VARIANT-SPACEAPIKEY",
+        "VARIANT-X_APIKEY",
+        "VARIANT-ACCESS",
+        "VARIANT-EXEC",
+        "VARIANT-MASTER",
+        "VARIANT-MASTER-HYPHEN",
+        "VARIANT-PRIVATE",
+        "VARIANT-BEARER",
+        "VARIANT-PASS",
+        "VARIANT-CLIENT",
+        "x-api-key",
+        "accessToken",
+        "executionToken",
+        "masterKey",
+        "privateKey",
+        "bearerToken",
+        "passphrase",
+        "clientSecret",
+    ] {
+        assert!(!encoded.contains(leaked), "{leaked} leaked in {encoded}");
+    }
+    // References, lookalikes, and innocent keys/values survive.
+    assert_eq!(scrubbed["secret_ref"], "ref-1");
+    assert_eq!(scrubbed["secret_refs"], json!(["ref-2"]));
+    assert_eq!(scrubbed["secretRef"], "ref-3");
+    assert_eq!(scrubbed["max_tokens"], 40);
+    assert_eq!(scrubbed["token_count"], 3);
+    assert_eq!(scrubbed["maxTokens"], 41);
+    assert_eq!(scrubbed["tokenCount"], 4);
+    assert_eq!(scrubbed["theme"], "dark");
+    assert_eq!(scrubbed["name"], "innocent");
+    assert_eq!(scrubbed["nested"]["keep"], "yes");
+}
+
+#[test]
+fn scrub_sensitive_text_masks_hyphenated_camelcase_and_spaced_variants() {
+    let cases: &[(&str, &str)] = &[
+        ("x-api-key=TEXTVAR1", "TEXTVAR1"),
+        ("api-key: TEXTVAR2", "TEXTVAR2"),
+        ("api key=TEXTVAR3", "TEXTVAR3"),
+        ("x_api_key=TEXTVAR4", "TEXTVAR4"),
+        ("accessToken=TEXTVAR5", "TEXTVAR5"),
+        ("executionToken=TEXTVAR6", "TEXTVAR6"),
+        ("masterKey=TEXTVAR7", "TEXTVAR7"),
+        ("privateKey=TEXTVAR8", "TEXTVAR8"),
+        ("bearerToken=TEXTVAR9", "TEXTVAR9"),
+        ("passphrase=TEXTVAR10", "TEXTVAR10"),
+        ("\"accessToken\": \"TEXTVAR11\"", "TEXTVAR11"),
+        ("X-API-KEY=TEXTVAR12", "TEXTVAR12"),
+    ];
+    for (case, sentinel) in cases {
+        let scrubbed = scrub_sensitive_text(case);
+        assert!(
+            !scrubbed.contains(sentinel),
+            "{sentinel} leaked: {case} -> {scrubbed}"
+        );
+        assert!(
+            scrubbed.contains("[redacted]"),
+            "expected redaction marker: {case} -> {scrubbed}"
+        );
+    }
+}
+
+#[test]
 fn scrub_sensitive_text_masks_all_sentinel_shapes() {
     let cases = [
         "Bearer abc.def.ghi",

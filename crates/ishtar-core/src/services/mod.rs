@@ -22,7 +22,7 @@ pub use config_version_service::{
     CONFIG_ACTOR_LOCAL_USER, CONFIG_ACTOR_SYSTEM, CONFIG_ACTOR_UNKNOWN, ConfigDiff,
     ConfigEntityType, ConfigVersionService, ConfigVersionServiceError, ConfigVersionServiceResult,
     SETTINGS_ENTITY_ID, build_config_diff, is_secret_config_key, normalize_actor,
-    sanitize_config_value,
+    normalize_secret_key, sanitize_config_value,
 };
 pub use generative_action_service::{
     ACTION_RATE_WINDOW, ActionContext, ActionRateRegistry, EventOnlyAuditRepository,

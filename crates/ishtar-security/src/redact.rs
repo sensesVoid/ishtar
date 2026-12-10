@@ -8,7 +8,7 @@
 //! values can additionally be scrubbed out of free text with
 //! [`scrub_sentinels`].
 
-use ishtar_core::services::is_secret_config_key;
+use ishtar_core::services::{is_secret_config_key, normalize_secret_key};
 use serde_json::Value;
 
 /// EXT-06: free-text secret masking (`Bearer …`, `key=value`, URL
@@ -17,20 +17,28 @@ use serde_json::Value;
 /// module's helpers get one masking implementation.
 pub use ishtar_core::services::audit_chain::scrub_sensitive_text;
 
-const EXTRA_SECRET_KEYS: &[&str] = &["ciphertext", "nonce", "master_key", "ishtar_master_key"];
+/// Normalized forms (see `normalize_secret_key`): `master_key`,
+/// `master-key`, and `masterKey` all normalize to `masterkey`.
+const EXTRA_SECRET_KEYS: &[&str] = &[
+    "ciphertext",
+    "nonce",
+    "masterkey",
+    "ishtarmasterkey",
+    "passphrase",
+];
 
-fn is_secret_ref_key(lower: &str) -> bool {
-    lower == "secret_ref"
-        || lower == "secret_refs"
-        || lower.ends_with("_secret_ref")
-        || lower.ends_with("_secret_refs")
+fn is_secret_ref_key(normalized: &str) -> bool {
+    normalized == "secretref"
+        || normalized == "secretrefs"
+        || normalized.ends_with("secretref")
+        || normalized.ends_with("secretrefs")
 }
 
 fn is_redacted_key(key: &str) -> bool {
-    let lower = key.trim().to_ascii_lowercase();
+    let normalized = normalize_secret_key(key);
     is_secret_config_key(key)
-        || EXTRA_SECRET_KEYS.contains(&lower.as_str())
-        || is_secret_ref_key(&lower)
+        || EXTRA_SECRET_KEYS.contains(&normalized.as_str())
+        || is_secret_ref_key(&normalized)
 }
 
 /// Recursively remove secret-valued keys (including ciphertext,
