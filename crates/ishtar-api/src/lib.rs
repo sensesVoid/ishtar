@@ -19,7 +19,7 @@ use tracing_subscriber::prelude::*;
 
 use crate::routes::{
     agents, approvals, artifacts, config_versions, events, generative, health, improvements, mcp,
-    memories, messages, models, projects, schedules, sessions, tasks, tools, workflows,
+    memories, messages, models, plugins, projects, schedules, sessions, tasks, tools, workflows,
 };
 
 /// Build the API router.
@@ -293,6 +293,30 @@ pub fn router(state: AppState) -> Router {
             get(mcp::get_capabilities),
         )
         .route("/api/v1/mcp/servers/{id}/assign", post(mcp::assign_tool))
+        // EXT-04: plugin lifecycle + capabilities (allowlisted
+        // views; assignment only via the ToolRepository port).
+        .route("/api/v1/plugins", get(plugins::list_plugins))
+        .route("/api/v1/plugins/discover", post(plugins::discover_plugin))
+        .route("/api/v1/plugins/install", post(plugins::install_plugin))
+        .route("/api/v1/plugins/{id}", get(plugins::get_plugin))
+        .route(
+            "/api/v1/plugins/{id}/capabilities",
+            get(plugins::get_capabilities),
+        )
+        .route("/api/v1/plugins/{id}/versions", get(plugins::list_versions))
+        .route(
+            "/api/v1/plugins/{id}/configure",
+            post(plugins::configure_plugin),
+        )
+        .route("/api/v1/plugins/{id}/enable", post(plugins::enable_plugin))
+        .route(
+            "/api/v1/plugins/{id}/disable",
+            post(plugins::disable_plugin),
+        )
+        .route(
+            "/api/v1/plugins/{id}/uninstall",
+            post(plugins::uninstall_plugin),
+        )
         .route("/api/v1/history", get(tasks::history))
         .route("/api/v1/workflow-runs/{id}", get(workflows::get_run))
         .route(

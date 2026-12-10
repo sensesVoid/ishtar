@@ -1,0 +1,43 @@
+[package]
+name = "ishtar-plugins"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+chrono.workspace = true
+ishtar-core = { path = "../ishtar-core" }
+ishtar-protocol = { path = "../ishtar-protocol" }
+ishtar-tools = { path = "../ishtar-tools" }
+jsonschema.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+# Component-model embedding only: no `wasmtime-wasi`, no host
+# filesystem/network imports are ever registered (the linker used
+# for plugins is always empty).
+wasmtime = { version = "51", default-features = false, features = [
+  "runtime",
+  "component-model",
+  "cranelift",
+  "std",
+] }
+
+[dev-dependencies]
+ishtar-database = { path = "../ishtar-database" }
+ishtar-domain = { path = "../ishtar-domain" }
+ishtar-events = { path = "../ishtar-events" }
+ishtar-mcp = { path = "../ishtar-mcp" }
+ishtar-tools = { path = "../ishtar-tools" }
+sha2.workspace = true
+sqlx.workspace = true
+tokio.workspace = true
+uuid.workspace = true
+# Test-only: assemble guest component fixtures from WAT text.
+wat = "1"

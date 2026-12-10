@@ -180,6 +180,10 @@ pub struct AppState {
     /// lifecycle + discovery + proxied calls through the gateway).
     /// `None` makes the `/mcp/servers` routes return 503.
     mcp_manager: Option<Arc<McpManager>>,
+    /// EXT-04: plugin lifecycle manager (Postgres-backed
+    /// lifecycle + sandboxed WASM tool dispatch through the
+    /// gateway). `None` makes the `/plugins` routes return 503.
+    plugins: Option<Arc<ishtar_plugins::PluginManager>>,
 }
 
 impl AppState {
@@ -226,6 +230,7 @@ impl AppState {
             improvements: None,
             config_versions: None,
             mcp_manager: None,
+            plugins: None,
         }
     }
 
@@ -328,6 +333,14 @@ impl AppState {
     /// `PgToolRepository` and also hands it to the MCP gateway.
     pub fn with_mcp_manager(mut self, manager: Arc<McpManager>) -> Self {
         self.mcp_manager = Some(manager);
+        self
+    }
+
+    /// Wire the EXT-04 plugin manager. The composition root
+    /// builds it from `PgPluginRepository` + `PgToolRepository`
+    /// and also hands it to the MCP gateway.
+    pub fn with_plugins(mut self, manager: Arc<ishtar_plugins::PluginManager>) -> Self {
+        self.plugins = Some(manager);
         self
     }
 
@@ -514,6 +527,11 @@ impl AppState {
     /// The EXT-03 external MCP server manager, when wired.
     pub fn mcp_manager(&self) -> Option<Arc<McpManager>> {
         self.mcp_manager.clone()
+    }
+
+    /// The EXT-04 plugin manager, when wired.
+    pub fn plugins(&self) -> Option<Arc<ishtar_plugins::PluginManager>> {
+        self.plugins.clone()
     }
 
     /// The artifact upload/version/read use case (COR-06).

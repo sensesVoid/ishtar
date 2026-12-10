@@ -10,17 +10,17 @@ use ishtar_core::config::{Environment, Settings};
 use ishtar_core::permission::InstancePolicy;
 use ishtar_core::ports::{
     AgentRepository, ApprovedMemoryWriter, ArtifactCreator, McpServerRepository, MemoryPort,
-    MemoryRetrievalRepository, MemoryWritePort, ModelGateway, ProjectRepository, Readiness,
-    SkillRepository, ToolRepository,
+    MemoryRetrievalRepository, MemoryWritePort, ModelGateway, PluginRepository, ProjectRepository,
+    Readiness, SkillRepository, ToolRepository,
 };
 use ishtar_core::services::{ConfigVersionService, MemoryAdminService};
 use ishtar_database::{
     PgAgentRepository, PgApprovalRepository, PgApprovalTaskPort, PgArtifactRepository,
     PgAuditRepository, PgConfigVersionRepository, PgExecutionRepository, PgImprovementRepository,
     PgMcpServerRepository, PgMemoryAdminRepository, PgMemoryRetrievalRepository,
-    PgMemoryScopeRepository, PgMessageRepository, PgPermissionRepository, PgProjectRepository,
-    PgReadiness, PgSessionRepository, PgTaskRepository, PgTaskStatusPort, PgToolCallRepository,
-    PgToolRepository, migrate,
+    PgMemoryScopeRepository, PgMessageRepository, PgPermissionRepository, PgPluginRepository,
+    PgProjectRepository, PgReadiness, PgSessionRepository, PgTaskRepository, PgTaskStatusPort,
+    PgToolCallRepository, PgToolRepository, migrate,
 };
 use ishtar_events::{EventBus, PgEventStore};
 use ishtar_memory::{
@@ -292,6 +292,30 @@ async fn main() -> anyhow::Result<()> {
         tracing::warn!(error = %error, "failed to load discovered MCP tools; discovery can rebuild them");
     }
     ishtar_mcp::health::spawn_health_loop(mcp_manager.clone());
+    // EXT-04: plugin lifecycle + sandboxed WASM tools. Bundle
+    // sources are restricted to ISHTAR_DATA_DIR plus any
+    // ISHTAR_PLUGIN_INSTALL_ROOTS; components run with an empty
+    // linker (no WASI/filesystem/network) under fuel/epoch/memory
+    // limits, and dispatch only after the gateway's identical
+    // assignment + permission + approval + budget gate.
+    let plugin_install_roots: Vec<std::path::PathBuf> =
+        std::env::var("ISHTAR_PLUGIN_INSTALL_ROOTS")
+            .unwrap_or_default()
+            .split([';', ','])
+            .map(str::trim)
+            .filter(|dir| !dir.is_empty())
+            .map(std::path::PathBuf::from)
+            .collect();
+    let plugin_repo: Arc<dyn PluginRepository> = Arc::new(PgPluginRepository::new(pool.clone()));
+    let plugin_manager = Arc::new(
+        ishtar_plugins::PluginManager::new(plugin_repo, tool_repo.clone(), data_dir.clone())
+            .with_events(events.clone())
+            .with_audit(Arc::new(PgAuditRepository::new(pool.clone(), bus.clone())))
+            .with_install_roots(plugin_install_roots),
+    );
+    if let Err(error) = plugin_manager.init().await {
+        tracing::warn!(error = %error, "failed to load enabled plugins; re-enable to repair");
+    }
     let mcp_gateway = Arc::new(
         ishtar_mcp::McpToolGateway::new(
             tool_registry.clone(),
@@ -302,9 +326,11 @@ async fn main() -> anyhow::Result<()> {
         .with_approvals(approvals_repo.clone(), approval_tasks.clone())
         .with_permissions(permissions_repo.clone())
         .with_instance_policy(instance_policy.clone())
-        .with_mcp(mcp_manager.clone()),
+        .with_mcp(mcp_manager.clone())
+        .with_plugins(plugin_manager.clone()),
     );
     state = state.with_mcp_manager(mcp_manager);
+    state = state.with_plugins(plugin_manager);
     state = state.with_approvals(approvals_repo.clone());
     // AUT-03: workflow definitions + runs over Postgres. Executor
     // deps are wired so definition-time tool policy (registered /

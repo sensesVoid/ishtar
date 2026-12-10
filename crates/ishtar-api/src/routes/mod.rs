@@ -12,6 +12,7 @@ pub mod mcp;
 pub mod memories;
 pub mod messages;
 pub mod models;
+pub mod plugins;
 pub mod projects;
 pub mod schedules;
 pub mod sessions;

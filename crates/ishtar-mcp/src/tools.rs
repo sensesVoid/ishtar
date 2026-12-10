@@ -145,6 +145,11 @@ pub struct McpToolGateway {
     /// through the manager **after** the same assignment +
     /// permission + approval + budget evaluation below.
     mcp: Option<Arc<crate::manager::McpManager>>,
+    /// EXT-04: plugin manager. When wired, plugin tools
+    /// (`plugin.<slug>.<tool>`) resolve through the plugin
+    /// runtime catalog and dispatch into the sandboxed WASM
+    /// runtime **after** the identical gate evaluation.
+    plugins: Option<Arc<ishtar_plugins::PluginManager>>,
 }
 
 impl McpToolGateway {
@@ -165,6 +170,7 @@ impl McpToolGateway {
             waiters: Arc::new(Mutex::new(HashMap::new())),
             claimed: Arc::new(Mutex::new(HashSet::new())),
             mcp: None,
+            plugins: None,
         }
     }
 
@@ -173,6 +179,15 @@ impl McpToolGateway {
     /// Registration/discovery grants nothing by itself.
     pub fn with_mcp(mut self, manager: Arc<crate::manager::McpManager>) -> Self {
         self.mcp = Some(manager);
+        self
+    }
+
+    /// Wire the EXT-04 plugin manager: enabled plugin tools join
+    /// the catalog and dispatch into the WASM sandbox after the
+    /// identical gate checks. Registration grants nothing by
+    /// itself (no auto-assignment, no permission).
+    pub fn with_plugins(mut self, manager: Arc<ishtar_plugins::PluginManager>) -> Self {
+        self.plugins = Some(manager);
         self
     }
 
@@ -220,7 +235,8 @@ impl McpToolGateway {
     }
 
     /// The full catalog: built-in registry first (key order), then
-    /// discovered external tools not shadowed by a built-in key.
+    /// discovered external tools, then enabled plugin tools — each
+    /// not shadowed by an earlier key.
     pub fn catalog(&self) -> Vec<ToolDescriptor> {
         let mut out: Vec<ToolDescriptor> =
             self.registry.list().iter().map(|d| (*d).clone()).collect();
@@ -231,16 +247,30 @@ impl McpToolGateway {
                 }
             }
         }
+        if let Some(manager) = &self.plugins {
+            for descriptor in manager.catalog() {
+                if !out.iter().any(|d| d.key == descriptor.key) {
+                    out.push(descriptor);
+                }
+            }
+        }
         out
     }
 
-    /// Resolve a callable descriptor: built-in registry first, then
-    /// the external manager's discovered catalog.
+    /// Resolve a callable descriptor: built-in registry first,
+    /// then external MCP, then plugins.
     fn resolve_descriptor(&self, name: &str) -> Option<ToolDescriptor> {
         if let Some(descriptor) = self.registry.find(name) {
             return Some(descriptor.clone());
         }
-        self.mcp
+        if let Some(descriptor) = self
+            .mcp
+            .as_ref()
+            .and_then(|manager| manager.descriptor(name))
+        {
+            return Some(descriptor);
+        }
+        self.plugins
             .as_ref()
             .and_then(|manager| manager.descriptor(name))
     }
@@ -689,13 +719,29 @@ impl McpToolGateway {
         ctx: ToolContext,
         args: Value,
     ) -> Result<ToolOutput, GateError> {
-        // External tools dispatch through the manager only after
-        // the full gate above (assignment, permission evaluation,
-        // approval when required) has allowed this exact call.
-        if self.registry.find(name).is_none()
-            && let Some(manager) = &self.mcp
-        {
-            return manager.call(name, args, &ctx).await;
+        // External/plugin tools dispatch through their managers
+        // only after the full gate above (assignment, permission
+        // evaluation, approval when required) has allowed this
+        // exact call.
+        if self.registry.find(name).is_none() {
+            let is_external = self
+                .mcp
+                .as_ref()
+                .is_some_and(|manager| manager.descriptor(name).is_some());
+            if is_external && let Some(manager) = &self.mcp {
+                return manager.call(name, args, &ctx).await;
+            }
+            if let Some(manager) = &self.plugins
+                && manager.descriptor(name).is_some()
+            {
+                return manager
+                    .call(name, args, &ctx)
+                    .await
+                    .map_err(|error| GateError::new(&error.code, error.message));
+            }
+            if let Some(manager) = &self.mcp {
+                return manager.call(name, args, &ctx).await;
+            }
         }
         self.registry
             .execute(name, ctx, args)
