@@ -32,7 +32,6 @@ use ishtar_core::ports::{
     CredentialRepository, EventStore, NewAuditRecord, NewConnection, NewCredential, NewEvent,
     RepoError,
 };
-use ishtar_core::services::sanitize_config_value;
 use ishtar_protocol::AggregateRef;
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -146,9 +145,16 @@ fn validate_config(config: &Value) -> Result<Value, ConnectionError> {
 }
 
 /// Scrub a connection config for storage/rendering: execution
-/// tokens and secret-valued keys removed recursively.
+/// tokens and *all* secret-shaped keys removed recursively —
+/// `redact_value` (not just `sanitize_config_value`, which
+/// preserves `secret_ref` references) drops secret-valued keys
+/// plus `ciphertext`, `nonce`, master-key keys, and
+/// `secret_ref`/`*_secret_ref` keys. There is no user-supplied
+/// `secret_ref` config field: the only secret reference is the
+/// generated credential FK populated from the transient
+/// `secret` field, never from config.
 fn scrub_config(config: &Value) -> Value {
-    sanitize_config_value(&scrub_execution_token(config))
+    redact_value(&scrub_execution_token(config))
 }
 
 /// Safe credential metadata (never ciphertext/nonce/plaintext).

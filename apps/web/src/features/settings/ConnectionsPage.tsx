@@ -31,11 +31,100 @@ import { describeApiError } from "@/lib/errors";
  * checkbox deletes it server-side.
  */
 
+// Mirror of the server-side redaction (ishtar-security
+// `redact_value`): secret-shaped config keys are dropped before
+// display or edit-draft prefill so a hostile/compromised payload
+// can never render secret_ref/ciphertext/nonce/master-key
+// values. There is no user `secret_ref` config field — the only
+// secret indicator is the top-level `secret_configured` flag.
+const EXTRA_REDACTED_KEYS = new Set([
+  "ciphertext",
+  "nonce",
+  "master_key",
+  "ishtar_master_key",
+]);
+const SECRET_KEY_EXACT = new Set([
+  "_execution_token",
+  "execution_token",
+  "password",
+  "passwd",
+  "pwd",
+  "secret",
+  "api_key",
+  "apikey",
+  "authorization",
+  "auth_token",
+  "access_token",
+  "refresh_token",
+  "id_token",
+  "client_secret",
+  "private_key",
+  "connection_string",
+  "database_url",
+  "db_url",
+  "credential",
+  "credentials",
+  "bearer",
+  "bearer_token",
+  "token",
+]);
+const SECRET_KEY_MARKERS = [
+  "password",
+  "passwd",
+  "api_key",
+  "apikey",
+  "secret",
+  "credential",
+  "authorization",
+  "private_key",
+  "access_token",
+  "refresh_token",
+  "client_secret",
+  "connection_string",
+  "database_url",
+  "execution_token",
+  "bearer_token",
+];
+
+function isRedactedConfigKey(key: string): boolean {
+  const lower = key.trim().toLowerCase();
+  if (!lower) return false;
+  if (EXTRA_REDACTED_KEYS.has(lower)) return true;
+  if (
+    lower === "secret_ref" ||
+    lower === "secret_refs" ||
+    lower.endsWith("_secret_ref") ||
+    lower.endsWith("_secret_refs")
+  ) {
+    return true;
+  }
+  if (SECRET_KEY_EXACT.has(lower) || lower.endsWith("_token")) return true;
+  return SECRET_KEY_MARKERS.some((marker) => lower.includes(marker));
+}
+
+function scrubConfigValue(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(scrubConfigValue);
+  if (value !== null && typeof value === "object") {
+    return Object.fromEntries(
+      Object.entries(value as Record<string, unknown>)
+        .filter(([key]) => !isRedactedConfigKey(key))
+        .map(([key, entry]) => [key, scrubConfigValue(entry)]),
+    );
+  }
+  return value;
+}
+
 const connectionSchema = z.object({
   id: z.string(),
   provider: z.string(),
   name: z.string(),
-  config: z.record(z.string(), z.unknown()).default({}),
+  config: z
+    .record(z.string(), z.unknown())
+    .default({})
+    .transform(
+      (config) =>
+        scrubConfigValue(config) as Record<string, unknown>,
+    ),
   secret_configured: z.boolean().default(false),
   status: z.string(),
   health: z.record(z.string(), z.unknown()).default({}),

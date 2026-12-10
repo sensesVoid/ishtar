@@ -161,4 +161,52 @@ describe("ConnectionsPage", () => {
     await userEvent.click(screen.getByRole("button", { name: /remove/i }));
     await waitFor(() => expect(harness.removed).toEqual([CONN_ID]));
   });
+
+  it("never renders secret-shaped config keys, even in the edit draft", async () => {
+    // Important-1 regression: config keys secret_ref / ciphertext /
+    // nonce / master_key (and nested variants) must be scrubbed
+    // before rendering, including the edit-form JSON draft.
+    server.use(
+      http.get("/api/v1/connections", () =>
+        HttpResponse.json({
+          items: [
+            connectionRow({
+              config: {
+                url: "https://example.com/hook",
+                secret_ref: "SREF-SENTINEL",
+                ciphertext: "CT-SENTINEL",
+                nonce: "NONCE-SENTINEL",
+                master_key: "MK-SENTINEL",
+                nested: { ciphertext: "NESTED-CT-SENTINEL", keep: 1 },
+              },
+            }),
+          ],
+        }),
+      ),
+    );
+    renderWithProviders(<ConnectionsPage />);
+    await screen.findByText("hook");
+
+    await userEvent.click(screen.getByRole("button", { name: /^edit$/i }));
+    const draft = await screen.findByLabelText(/edit config/i);
+    const draftText = (draft as HTMLTextAreaElement).value;
+    expect(draftText).toContain("https://example.com/hook");
+    expect(draftText).toContain('"keep": 1');
+    for (const leaked of [
+      "SREF-SENTINEL",
+      "CT-SENTINEL",
+      "NONCE-SENTINEL",
+      "MK-SENTINEL",
+      "NESTED-CT-SENTINEL",
+      "secret_ref",
+      "ciphertext",
+      "nonce",
+      "master_key",
+    ]) {
+      expect(draftText).not.toContain(leaked);
+      expect(document.body.textContent ?? "").not.toContain(leaked);
+    }
+    // The configured-secret indicator is unaffected by scrubbing.
+    expect(screen.getByText(/secret configured/i)).toBeInTheDocument();
+  });
 });

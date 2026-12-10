@@ -20,10 +20,9 @@ use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use ishtar_core::ports::{Connection, ConnectionStatus};
-use ishtar_core::services::sanitize_config_value;
 use ishtar_security::{
     ConnectionError, ConnectionPatch, ConnectionService, CredentialMeta, CredentialService,
-    MasterKey, NewConnectionInput, SecretString,
+    MasterKey, NewConnectionInput, SecretString, redact_value,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -353,16 +352,21 @@ fn map_error(error: ConnectionError) -> ApiError {
 }
 
 /// Allowlisted connection view: `secret_configured` only — never
-/// `secret_ref`, ciphertext, nonce, or plaintext.
+/// `secret_ref`, ciphertext, nonce, or plaintext. Config/health
+/// go through `redact_value` (stronger than
+/// `sanitize_config_value`): secret-shaped keys such as
+/// `secret_ref`/`ciphertext`/`nonce`/`master_key` are dropped
+/// even if a stored row somehow carried them (defense in depth
+/// on top of the service+DB scrubbing).
 fn public_connection(conn: &Connection) -> Value {
     json!({
         "id": conn.id,
         "provider": conn.provider,
         "name": conn.name,
-        "config": sanitize_config_value(&conn.config),
+        "config": redact_value(&conn.config),
         "secret_configured": conn.secret_ref.is_some(),
         "status": conn.status.as_str(),
-        "health": sanitize_config_value(&conn.health),
+        "health": redact_value(&conn.health),
         "created_at": conn.created_at.to_rfc3339(),
         "updated_at": conn.updated_at.to_rfc3339(),
     })

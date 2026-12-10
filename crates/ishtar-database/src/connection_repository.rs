@@ -14,7 +14,7 @@ use ishtar_core::ports::{
     Connection, ConnectionRepository, ConnectionStatus, Credential, CredentialRepository,
     NewConnection, NewCredential, RepoError,
 };
-use ishtar_core::services::sanitize_config_value;
+use ishtar_core::services::is_secret_config_key;
 use serde_json::Value;
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -67,14 +67,52 @@ impl ConnectionRow {
             id: self.id,
             provider: self.provider,
             name: self.name,
-            config: sanitize_config_value(&self.config),
+            config: redact(&self.config),
             secret_ref: self.secret_ref,
             // Unknown statuses fail closed to `disabled`.
             status: ConnectionStatus::parse(&self.status).unwrap_or(ConnectionStatus::Disabled),
-            health: sanitize_config_value(&self.health),
+            health: redact(&self.health),
             created_at: self.created_at,
             updated_at: self.updated_at,
         }
+    }
+}
+
+/// Recursively drop secret-shaped keys — the same semantics as
+/// `ishtar_security::redact::redact_value`, mirrored locally so
+/// this adapter crate does not depend on the security service
+/// crate (which sits above the core ports this crate
+/// implements): secret-valued keys (incl. execution tokens) via
+/// `is_secret_config_key`, plus `ciphertext`, `nonce`,
+/// master-key keys, and every `secret_ref`/`*_secret_ref` key.
+/// Defense in depth on top of the service-layer scrub: a
+/// config-supplied `secret_ref` value is never persisted — the
+/// only secret reference in a row is the generated FK column.
+fn redact(value: &Value) -> Value {
+    fn is_secret_ref_key(lower: &str) -> bool {
+        lower == "secret_ref"
+            || lower == "secret_refs"
+            || lower.ends_with("_secret_ref")
+            || lower.ends_with("_secret_refs")
+    }
+    fn is_redacted_key(key: &str) -> bool {
+        let lower = key.trim().to_ascii_lowercase();
+        is_secret_config_key(key)
+            || matches!(
+                lower.as_str(),
+                "ciphertext" | "nonce" | "master_key" | "ishtar_master_key"
+            )
+            || is_secret_ref_key(&lower)
+    }
+    match value {
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .filter(|(key, _)| !is_redacted_key(key))
+                .map(|(key, entry)| (key.clone(), redact(entry)))
+                .collect(),
+        ),
+        Value::Array(items) => Value::Array(items.iter().map(redact).collect()),
+        other => other.clone(),
     }
 }
 
@@ -231,10 +269,10 @@ impl ConnectionRepository for PgConnectionRepository {
         .bind(Uuid::now_v7())
         .bind(&new.provider)
         .bind(&new.name)
-        .bind(sanitize_config_value(&new.config))
+        .bind(redact(&new.config))
         .bind(new.secret_ref)
         .bind(new.status.as_str())
-        .bind(sanitize_config_value(&new.health))
+        .bind(redact(&new.health))
         .fetch_one(&self.pool)
         .await
         .map_err(db_err)?;
@@ -277,7 +315,7 @@ impl ConnectionRepository for PgConnectionRepository {
         .bind(id)
         .bind(provider)
         .bind(name)
-        .bind(sanitize_config_value(config))
+        .bind(redact(config))
         .bind(secret_ref)
         .bind(status.as_str())
         .fetch_optional(&self.pool)
@@ -307,7 +345,7 @@ impl ConnectionRepository for PgConnectionRepository {
         ))
         .bind(id)
         .bind(status.as_str())
-        .bind(sanitize_config_value(health))
+        .bind(redact(health))
         .fetch_optional(&self.pool)
         .await
         .map_err(db_err)?;

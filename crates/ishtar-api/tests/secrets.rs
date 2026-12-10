@@ -639,3 +639,139 @@ async fn connections_lifecycle_rotation_and_hygiene(pool: PgPool) {
         .unwrap();
     assert_eq!(remaining, 0);
 }
+
+#[sqlx::test]
+async fn secret_shaped_config_keys_scrubbed_from_persisted_public_and_events(pool: PgPool) {
+    // Important-1 regression (dedicated): `secret_ref`,
+    // `ciphertext`, `nonce`, and `master_key` sentinels supplied
+    // inside connection config must be absent from the persisted
+    // config, every public API response, events, and audit rows —
+    // on create and on update. The real FK stays populated only
+    // from the generated `secret` credential.
+    MIGRATOR.run(&pool).await.unwrap();
+    let boot = boot(pool.clone(), true);
+    let credentials = boot.credentials.clone().unwrap();
+    const LEAKED: &[&str] = &[
+        "SREF-SENTINEL",
+        "CT-SENTINEL",
+        "NONCE-SENTINEL",
+        "MK-SENTINEL",
+        "IMK-SENTINEL",
+        "secret_ref",
+        "ciphertext",
+        "\"nonce\"",
+        "master_key",
+    ];
+    let dirty = || {
+        json!({
+            "url": "https://example.com/hook",
+            "secret_ref": "SREF-SENTINEL",
+            "ciphertext": "CT-SENTINEL",
+            "nonce": "NONCE-SENTINEL",
+            "master_key": "MK-SENTINEL",
+            "ishtar_master_key": "IMK-SENTINEL",
+            "nested": { "keep": 1, "nonce": "NESTED-NONCE-SENTINEL" }
+        })
+    };
+    let assert_clean = |text: &str, where_: &str| {
+        for leaked in LEAKED {
+            assert!(!text.contains(leaked), "{where_} leaked {leaked}: {text}");
+        }
+        assert!(!text.contains("NESTED-NONCE-SENTINEL"), "{where_}: {text}");
+    };
+
+    let (status, body) = send_json(
+        &boot.app,
+        "POST",
+        "/api/v1/connections",
+        &json!({
+            "provider": "http",
+            "name": "scrubhook",
+            "config": dirty(),
+            "secret": SENTINEL
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_clean(&body.to_string(), "create response");
+    assert_eq!(body["secret_configured"], json!(true));
+    assert_eq!(body["config"]["url"], "https://example.com/hook");
+    assert_eq!(body["config"]["nested"]["keep"], json!(1));
+    let conn_id = body["id"].as_str().unwrap().to_owned();
+
+    // Persisted config clean; FK populated from generated secret.
+    let (config_text, secret_ref): (String, Option<Uuid>) =
+        sqlx::query_as("SELECT config::text, secret_ref FROM connections WHERE id = $1")
+            .bind(conn_id.parse::<Uuid>().unwrap())
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_clean(&config_text, "persisted config");
+    let cred_id = secret_ref.expect("FK populated from generated secret");
+    assert_eq!(
+        credentials
+            .get_decrypted_by_id(cred_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .expose(),
+        SENTINEL
+    );
+
+    // Update with dirty config: still scrubbed everywhere.
+    let (status, body) = send_json(
+        &boot.app,
+        "PUT",
+        &format!("/api/v1/connections/{conn_id}"),
+        &json!({ "config": dirty() }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_clean(&body.to_string(), "update response");
+    assert_eq!(body["secret_configured"], json!(true));
+    let config_text: String =
+        sqlx::query_scalar("SELECT config::text FROM connections WHERE id = $1")
+            .bind(conn_id.parse::<Uuid>().unwrap())
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_clean(&config_text, "persisted config after update");
+    let secret_ref_after: Option<Uuid> =
+        sqlx::query_scalar("SELECT secret_ref FROM connections WHERE id = $1")
+            .bind(conn_id.parse::<Uuid>().unwrap())
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        secret_ref_after,
+        Some(cred_id),
+        "FK unchanged by config update"
+    );
+
+    // GET one + list clean.
+    let (status, body) =
+        send_empty(&boot.app, "GET", &format!("/api/v1/connections/{conn_id}")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_clean(&body.to_string(), "get response");
+    let (status, body) = send_empty(&boot.app, "GET", "/api/v1/connections").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_clean(&body.to_string(), "list response");
+
+    // Events + audit clean.
+    let event_text: String = sqlx::query_scalar(
+        "SELECT COALESCE(string_agg(payload::text, ' '), '') FROM events \
+         WHERE aggregate_type IN ('connection', 'credential')",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_clean(&event_text, "events");
+    let audit_text: String = sqlx::query_scalar(
+        "SELECT COALESCE(string_agg(payload::text, ' '), '') FROM audit_logs \
+         WHERE target_type IN ('connection', 'credential')",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_clean(&audit_text, "audit");
+}

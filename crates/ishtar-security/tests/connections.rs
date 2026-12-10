@@ -805,6 +805,121 @@ async fn remove_connection_deletes_its_credential() {
     assert_events_clean(&h);
 }
 
+#[tokio::test]
+async fn secret_shaped_config_keys_are_scrubbed_on_create_and_update() {
+    // Important-1 regression: `secret_ref`, `ciphertext`, `nonce`,
+    // and `master_key` keys in connection config must never be
+    // persisted or rendered — only the generated credential's FK
+    // (`connections.secret_ref`, populated from the `secret` field)
+    // may reference a secret, never raw config values.
+    let h = harness();
+    let dirty = json!({
+        "url": "https://example.com/hook",
+        "secret_ref": "SREF-SENTINEL",
+        "ciphertext": "CT-SENTINEL",
+        "nonce": "NONCE-SENTINEL",
+        "master_key": "MK-SENTINEL",
+        "ishtar_master_key": "IMK-SENTINEL",
+        "nested": {
+            "db_secret_ref": "DB-SREF-SENTINEL",
+            "ciphertext": "NESTED-CT-SENTINEL",
+            "keep": 1
+        }
+    });
+    let conn = h
+        .connections
+        .create(NewConnectionInput {
+            provider: "http".into(),
+            name: "hook".into(),
+            config: dirty.clone(),
+            secret: Some(SecretString::from(SENTINEL)),
+            status: None,
+        })
+        .await
+        .unwrap();
+
+    // The real FK is populated from the generated secret field…
+    let cred_id = conn.secret_ref.expect("generated credential ref");
+    assert_eq!(
+        h.credentials
+            .get_decrypted_by_id(cred_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .expose(),
+        SENTINEL
+    );
+    // …while every secret-shaped config key/value is gone.
+    for text in [
+        conn.config.to_string(),
+        h.conn_repo
+            .rows
+            .lock()
+            .unwrap()
+            .get(&conn.id)
+            .unwrap()
+            .config
+            .to_string(),
+    ] {
+        for leaked in [
+            "SREF-SENTINEL",
+            "CT-SENTINEL",
+            "NONCE-SENTINEL",
+            "MK-SENTINEL",
+            "IMK-SENTINEL",
+            "DB-SREF-SENTINEL",
+            "NESTED-CT-SENTINEL",
+            "secret_ref",
+            "ciphertext",
+            "nonce",
+            "master_key",
+        ] {
+            assert!(!text.contains(leaked), "config leaked {leaked}: {text}");
+        }
+        assert!(
+            text.contains("https://example.com/hook"),
+            "keep url: {text}"
+        );
+    }
+
+    // Update path scrubs the same way.
+    let updated = h
+        .connections
+        .update(
+            conn.id,
+            ConnectionPatch {
+                config: Some(dirty),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let text = updated.config.to_string();
+    for leaked in [
+        "SREF-SENTINEL",
+        "CT-SENTINEL",
+        "NONCE-SENTINEL",
+        "MK-SENTINEL",
+        "secret_ref",
+        "ciphertext",
+        "nonce",
+        "master_key",
+    ] {
+        assert!(
+            !text.contains(leaked),
+            "updated config leaked {leaked}: {text}"
+        );
+    }
+    assert_eq!(
+        updated.secret_ref,
+        Some(cred_id),
+        "FK preserved across update"
+    );
+    assert_events_clean(&h);
+    assert!(!h.events.text().contains("SREF-SENTINEL"));
+    assert!(!h.events.text().contains("MK-SENTINEL"));
+}
+
 // Keep AggregateRef referenced (fake events mirror production shape).
 #[allow(dead_code)]
 fn _agg(id: Uuid) -> AggregateRef {
