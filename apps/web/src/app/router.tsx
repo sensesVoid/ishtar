@@ -11,6 +11,7 @@ import { HistoryPage } from "@/features/executions/HistoryPage";
 import { McpPage } from "@/features/integrations/McpPage";
 import { PluginsPage } from "@/features/integrations/PluginsPage";
 import { MemoryPage } from "@/features/memory/MemoryPage";
+import { ConnectionsPage } from "@/features/settings/ConnectionsPage";
 import { SchedulesPage } from "@/features/schedules/SchedulesPage";
 import { WorkflowRunPage } from "@/features/workflows/WorkflowRunPage";
 import { WorkflowsPage } from "@/features/workflows/WorkflowsPage";
@@ -52,6 +53,7 @@ export const router = createBrowserRouter([
       { path: "artifacts", element: <ArtifactsPage /> },
       { path: "integrations/mcp", element: <McpPage /> },
       { path: "integrations/plugins", element: <PluginsPage /> },
+      { path: "settings/connections", element: <ConnectionsPage /> },
     ],
   },
 ]);

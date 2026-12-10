@@ -9,18 +9,20 @@ use ishtar_artifacts::{ArtifactService, FsBlobStore};
 use ishtar_core::config::{Environment, Settings};
 use ishtar_core::permission::InstancePolicy;
 use ishtar_core::ports::{
-    AgentRepository, ApprovedMemoryWriter, ArtifactCreator, McpServerRepository, MemoryPort,
-    MemoryRetrievalRepository, MemoryWritePort, ModelGateway, PluginRepository, ProjectRepository,
-    Readiness, SkillRepository, ToolRepository,
+    AgentRepository, ApprovedMemoryWriter, ArtifactCreator, ConnectionRepository,
+    CredentialRepository, McpServerRepository, MemoryPort, MemoryRetrievalRepository,
+    MemoryWritePort, ModelGateway, PluginRepository, ProjectRepository, Readiness, SkillRepository,
+    ToolRepository,
 };
 use ishtar_core::services::{ConfigVersionService, MemoryAdminService};
 use ishtar_database::{
     PgAgentRepository, PgApprovalRepository, PgApprovalTaskPort, PgArtifactRepository,
-    PgAuditRepository, PgConfigVersionRepository, PgExecutionRepository, PgImprovementRepository,
-    PgMcpServerRepository, PgMemoryAdminRepository, PgMemoryRetrievalRepository,
-    PgMemoryScopeRepository, PgMessageRepository, PgPermissionRepository, PgPluginRepository,
-    PgProjectRepository, PgReadiness, PgSessionRepository, PgTaskRepository, PgTaskStatusPort,
-    PgToolCallRepository, PgToolRepository, migrate,
+    PgAuditRepository, PgConfigVersionRepository, PgConnectionRepository, PgCredentialRepository,
+    PgExecutionRepository, PgImprovementRepository, PgMcpServerRepository, PgMemoryAdminRepository,
+    PgMemoryRetrievalRepository, PgMemoryScopeRepository, PgMessageRepository,
+    PgPermissionRepository, PgPluginRepository, PgProjectRepository, PgReadiness,
+    PgSessionRepository, PgTaskRepository, PgTaskStatusPort, PgToolCallRepository,
+    PgToolRepository, migrate,
 };
 use ishtar_events::{EventBus, PgEventStore};
 use ishtar_memory::{
@@ -282,12 +284,73 @@ async fn main() -> anyhow::Result<()> {
             .collect();
     let mcp_server_repo: Arc<dyn McpServerRepository> =
         Arc::new(PgMcpServerRepository::new(pool.clone()));
-    let mcp_manager = Arc::new(
+    // EXT-05: encrypted credentials + connections. The master key
+    // comes from ISHTAR_MASTER_KEY* env or the OS keyring
+    // (service `ishtar`, user `master-key`); when unavailable the
+    // services stay unwired and their routes return 503 — fails
+    // closed, never a generated/plaintext fallback. Key material
+    // is never logged (only the current version number).
+    let (credential_service, connection_service) =
+        match ishtar_security::KeyRing::from_env_or_keyring(&ishtar_security::OsKeyringStore) {
+            Ok(keys) => {
+                tracing::info!(
+                    current_key_version = keys.current_version(),
+                    "encrypted credential store enabled"
+                );
+                let credentials = Arc::new(
+                    ishtar_security::CredentialService::new(
+                        Arc::new(PgCredentialRepository::new(pool.clone()))
+                            as Arc<dyn CredentialRepository>,
+                        keys,
+                    )
+                    .with_events(events.clone())
+                    .with_audit(Arc::new(PgAuditRepository::new(pool.clone(), bus.clone()))),
+                );
+                let connections = Arc::new(
+                    ishtar_security::ConnectionService::new(
+                        Arc::new(PgConnectionRepository::new(pool.clone()))
+                            as Arc<dyn ConnectionRepository>,
+                        credentials.clone(),
+                    )
+                    .with_events(events.clone())
+                    .with_audit(Arc::new(PgAuditRepository::new(pool.clone(), bus.clone()))),
+                );
+                (Some(credentials), Some(connections))
+            }
+            Err(error) => {
+                tracing::warn!(
+                    code = error.code(),
+                    "master key unavailable; connections/credentials routes disabled (fail closed)"
+                );
+                (None, None)
+            }
+        };
+    if let (Some(credentials), Some(connections)) = (&credential_service, &connection_service) {
+        state = state.with_connections(credentials.clone(), connections.clone());
+    }
+    let mut mcp_manager =
         ishtar_mcp::McpManager::new(mcp_server_repo, tool_repo.clone(), data_dir.clone())
             .with_events(events.clone())
             .with_audit(Arc::new(PgAuditRepository::new(pool.clone(), bus.clone())))
-            .with_preapproved_dirs(mcp_preapproved_dirs),
-    );
+            .with_preapproved_dirs(mcp_preapproved_dirs);
+    // EXT-05 → EXT-03: MCP `secret_ref` names resolve against the
+    // encrypted credentials table first (decrypted only inside
+    // this resolver), falling back to ISHTAR_MCP_SECRET_* env.
+    if let Some(credentials) = &credential_service {
+        let credentials = credentials.clone();
+        mcp_manager = mcp_manager.with_async_secret_resolver(move |reference: String| {
+            let credentials = credentials.clone();
+            Box::pin(async move {
+                credentials
+                    .get_decrypted_by_name(&reference)
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|secret| secret.expose().to_owned())
+            })
+        });
+    }
+    let mcp_manager = Arc::new(mcp_manager);
     if let Err(error) = mcp_manager.init().await {
         tracing::warn!(error = %error, "failed to load discovered MCP tools; discovery can rebuild them");
     }

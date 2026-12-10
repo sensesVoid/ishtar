@@ -1,4 +1,4 @@
-import { Activity, Archive, Bot, Brain, CalendarClock, FolderKanban, History, LayoutDashboard, MessageSquare, PlayCircle, Plug, Puzzle, Workflow } from "lucide-react";
+import { Activity, Archive, Bot, Brain, CalendarClock, FolderKanban, History, KeyRound, LayoutDashboard, MessageSquare, PlayCircle, Plug, Puzzle, Workflow } from "lucide-react";
 import { useQuery } from "@tanstack/react-query";
 import { NavLink, Outlet } from "react-router-dom";
 
@@ -23,6 +23,7 @@ const NAV = [
   { to: "/artifacts", label: "Artifacts", icon: Archive, end: false },
   { to: "/integrations/mcp", label: "MCP servers", icon: Plug, end: false },
   { to: "/integrations/plugins", label: "Plugins", icon: Puzzle, end: false },
+  { to: "/settings/connections", label: "Connections", icon: KeyRound, end: false },
 ];
 
 const STREAM_LABEL: Record<string, string> = {

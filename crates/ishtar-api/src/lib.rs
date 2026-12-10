@@ -18,8 +18,9 @@ use tracing_subscriber::EnvFilter;
 use tracing_subscriber::prelude::*;
 
 use crate::routes::{
-    agents, approvals, artifacts, config_versions, events, generative, health, improvements, mcp,
-    memories, messages, models, plugins, projects, schedules, sessions, tasks, tools, workflows,
+    agents, approvals, artifacts, config_versions, connections, events, generative, health,
+    improvements, mcp, memories, messages, models, plugins, projects, schedules, sessions, tasks,
+    tools, workflows,
 };
 
 /// Build the API router.
@@ -316,6 +317,44 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/api/v1/plugins/{id}/uninstall",
             post(plugins::uninstall_plugin),
+        )
+        // EXT-05: encrypted credentials + connections (public views
+        // expose `secret_configured` only; key rotation reads the
+        // next key from env, never a request body).
+        .route(
+            "/api/v1/connections",
+            get(connections::list_connections).post(connections::create_connection),
+        )
+        .route(
+            "/api/v1/connections/{id}",
+            get(connections::get_connection)
+                .put(connections::update_connection)
+                .patch(connections::update_connection)
+                .delete(connections::delete_connection),
+        )
+        .route(
+            "/api/v1/connections/{id}/test",
+            post(connections::test_connection),
+        )
+        .route(
+            "/api/v1/credentials",
+            get(connections::list_credentials).post(connections::create_credential),
+        )
+        .route(
+            "/api/v1/credentials/rotate-key",
+            post(connections::rotate_key),
+        )
+        .route(
+            "/api/v1/credentials/retire-key-version",
+            post(connections::retire_key_version),
+        )
+        .route(
+            "/api/v1/credentials/{id}",
+            axum::routing::delete(connections::delete_credential),
+        )
+        .route(
+            "/api/v1/credentials/{id}/rotate-secret",
+            post(connections::rotate_secret),
         )
         .route("/api/v1/history", get(tasks::history))
         .route("/api/v1/workflow-runs/{id}", get(workflows::get_run))
