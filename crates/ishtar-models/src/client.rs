@@ -15,6 +15,7 @@
 //! port's UUID idempotency key is sent as `msg_<simple-uuid>`.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -30,6 +31,7 @@ use tokio::sync::broadcast;
 use crate::dto;
 use crate::error::{map_status_error, map_status_error_with_retry_after, map_transport_error};
 use crate::events::{EVENT_TYPES, normalize, parse_frame};
+use crate::metrics::OpenCodeMetrics;
 
 const DEFAULT_BASE_URL: &str = "http://127.0.0.1:4096";
 const DEFAULT_TIMEOUT_MS: u64 = 30_000;
@@ -108,6 +110,8 @@ pub struct OpenCodeGateway {
     client: reqwest::Client,
     event_client: reqwest::Client,
     sender: broadcast::Sender<GatewayEvent>,
+    /// EXT-06: request counters fed by `GET /api/v1/metrics`.
+    metrics: Arc<OpenCodeMetrics>,
 }
 
 impl OpenCodeGateway {
@@ -139,6 +143,7 @@ impl OpenCodeGateway {
             client,
             event_client,
             sender,
+            metrics: Arc::new(OpenCodeMetrics::new()),
         };
         if spawn_events {
             // The live server (2.4.3) rejects a comma-joined `types=`
@@ -163,6 +168,12 @@ impl OpenCodeGateway {
     /// The configured OpenCode base URL.
     pub fn base_url(&self) -> &str {
         &self.base_url
+    }
+
+    /// Shared request counters (EXT-06): clone the `Arc` to read
+    /// snapshots from outside the gateway.
+    pub fn metrics(&self) -> Arc<OpenCodeMetrics> {
+        Arc::clone(&self.metrics)
     }
 
     /// Reply to an OpenCode permission request. This is an inherent helper,
@@ -197,7 +208,22 @@ impl OpenCodeGateway {
     }
 
     /// Send a request and return the parsed JSON body on success.
+    /// EXT-06: records latency/outcome in the gateway metrics exactly
+    /// once per call (success/failure = transport, status, or parse).
     async fn send_json(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&Value>,
+    ) -> Result<Value, GatewayError> {
+        let started = Instant::now();
+        let result = self.send_json_inner(method, path, body).await;
+        self.metrics
+            .record_request(started.elapsed(), result.is_err());
+        result
+    }
+
+    async fn send_json_inner(
         &self,
         method: Method,
         path: &str,
@@ -426,6 +452,10 @@ impl ModelGateway for OpenCodeGateway {
 
     fn subscribe(&self) -> broadcast::Receiver<GatewayEvent> {
         self.sender.subscribe()
+    }
+
+    fn opencode_metrics(&self) -> Option<ishtar_core::metrics::RequestMetricsSnapshot> {
+        Some(self.metrics.snapshot())
     }
 }
 

@@ -1,6 +1,7 @@
 //! Use-case services: orchestrate ports (repositories, the model gateway)
 //! into ISHTAR behaviours. No adapter types appear here.
 
+pub mod audit_chain;
 pub mod chat_service;
 pub mod config_version_service;
 pub mod generative_action_service;
@@ -9,6 +10,10 @@ pub mod memory_context;
 pub mod project_service;
 pub mod session_service;
 
+pub use audit_chain::{
+    canonical_json, canonical_row_json, compute_hash, scrub_audit_payload, scrub_sensitive_text,
+    verify_chain,
+};
 pub use chat_service::{
     ChatService, ChatServiceError, InFlightRegistry, PromptOutcome, PromptRequest,
     new_in_flight_registry,

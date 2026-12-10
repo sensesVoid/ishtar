@@ -15,11 +15,14 @@ use std::time::Duration;
 use ishtar_agents::{AgentService, ImprovementService};
 use ishtar_artifacts::ArtifactService;
 use ishtar_core::config::Settings;
+use ishtar_core::metrics::MemoryMetrics;
 use ishtar_core::ports::{
     ApprovalRepository, ArtifactCreator, AuditRepository, EventStore, GenerativeUi, MemoryPort,
-    MemoryRetrievalRepository, MessageRepository, ModelGateway, ProjectRepository,
+    MemoryRetrievalRepository, MessageRepository, MetricsSource, ModelGateway, ProjectRepository,
     SessionRepository, ToolRepository,
 };
+
+use crate::metrics::MetricsRegistry;
 use ishtar_core::services::{
     ActionRateRegistry, ChatService, ConfigVersionService, EventOnlyAuditRepository,
     GenerativeActionService, InFlightRegistry, MemoryAdminService, MemoryContextService,
@@ -30,7 +33,9 @@ use ishtar_mcp::{McpManager, McpToolGateway};
 use ishtar_openui::OpenUiContract;
 use ishtar_tools::ToolRegistry;
 
-pub use ishtar_core::ports::{MemoryReadiness, Readiness, WorkerReadiness};
+pub use ishtar_core::ports::{
+    ArtifactReadiness, MemoryReadiness, OpenCodeReadiness, Readiness, WorkerReadiness,
+};
 
 /// Default SSE heartbeat comment interval.
 pub const DEFAULT_SSE_HEARTBEAT: Duration = Duration::from_secs(15);
@@ -58,17 +63,99 @@ impl Readiness for StaticReadiness {
 pub struct CompositeReadiness {
     primary: Arc<dyn Readiness>,
     memory: Option<Arc<dyn Readiness>>,
+    /// EXT-06: optional OpenCode component (reported via
+    /// `opencode_status`); falls back to the primary's own status.
+    opencode: Option<Arc<dyn Readiness>>,
+    /// EXT-06: optional artifact-store component (reported via
+    /// `artifact_status`); falls back to the primary's own status.
+    artifact: Option<Arc<dyn Readiness>>,
 }
 
 impl CompositeReadiness {
     /// Wrap `primary` (hard gate) plus the memory component to report.
     pub fn new(primary: Arc<dyn Readiness>, memory: Option<Arc<dyn Readiness>>) -> Self {
-        Self { primary, memory }
+        Self {
+            primary,
+            memory,
+            opencode: None,
+            artifact: None,
+        }
     }
 
     /// Wrap `primary` plus a required memory component.
     pub fn with_memory(primary: Arc<dyn Readiness>, memory: Arc<dyn Readiness>) -> Self {
         Self::new(primary, Some(memory))
+    }
+
+    /// EXT-06: also report the OpenCode component wired here.
+    pub fn with_opencode(mut self, opencode: Arc<dyn Readiness>) -> Self {
+        self.opencode = Some(opencode);
+        self
+    }
+
+    /// EXT-06: also report the artifact-store component wired here.
+    pub fn with_artifact(mut self, artifact: Arc<dyn Readiness>) -> Self {
+        self.artifact = Some(artifact);
+        self
+    }
+}
+
+/// EXT-06 readiness adapter over the artifact service: probes the
+/// blob store (root present + writable probe file).
+pub struct ArtifactReadinessAdapter {
+    artifacts: Arc<ArtifactService>,
+}
+
+impl ArtifactReadinessAdapter {
+    pub fn new(artifacts: Arc<ArtifactService>) -> Self {
+        Self { artifacts }
+    }
+}
+
+#[async_trait::async_trait]
+impl Readiness for ArtifactReadinessAdapter {
+    async fn check(&self) -> Result<(), String> {
+        self.artifacts
+            .check()
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    async fn artifact_status(&self) -> Option<ArtifactReadiness> {
+        Some(match self.artifacts.check().await {
+            Ok(()) => ArtifactReadiness::Ok,
+            Err(_) => ArtifactReadiness::Degraded,
+        })
+    }
+}
+
+/// EXT-06 readiness adapter over the OpenCode gateway: calls the
+/// gateway health endpoint (the `/ready` handler bounds it to 2 s).
+pub struct OpenCodeReadinessAdapter {
+    gateway: Arc<dyn ModelGateway>,
+}
+
+impl OpenCodeReadinessAdapter {
+    pub fn new(gateway: Arc<dyn ModelGateway>) -> Self {
+        Self { gateway }
+    }
+}
+
+#[async_trait::async_trait]
+impl Readiness for OpenCodeReadinessAdapter {
+    async fn check(&self) -> Result<(), String> {
+        self.gateway
+            .health()
+            .await
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+    }
+
+    async fn opencode_status(&self) -> Option<OpenCodeReadiness> {
+        Some(match self.gateway.health().await {
+            Ok(_) => OpenCodeReadiness::Ok,
+            Err(_) => OpenCodeReadiness::Degraded,
+        })
     }
 }
 
@@ -89,6 +176,20 @@ impl Readiness for CompositeReadiness {
         // Worker freshness is a property of the primary (Postgres)
         // check, never of the memory component.
         self.primary.worker_status().await
+    }
+
+    async fn artifact_status(&self) -> Option<ArtifactReadiness> {
+        match &self.artifact {
+            Some(artifact) => artifact.artifact_status().await,
+            None => self.primary.artifact_status().await,
+        }
+    }
+
+    async fn opencode_status(&self) -> Option<OpenCodeReadiness> {
+        match &self.opencode {
+            Some(opencode) => opencode.opencode_status().await,
+            None => self.primary.opencode_status().await,
+        }
     }
 }
 
@@ -193,6 +294,16 @@ pub struct AppState {
     /// config, health probes). Wired together with `credentials`
     /// by [`AppState::with_connections`].
     connections: Option<Arc<ishtar_security::ConnectionService>>,
+    /// EXT-06: HTTP metrics registry fed by the metrics middleware
+    /// and rendered by `GET /api/v1/metrics`. Always present.
+    http_metrics: Arc<MetricsRegistry>,
+    /// EXT-06: memory-recall counters shared by every per-request
+    /// `MemoryContextService` built in [`AppState::chat_service`].
+    memory_metrics: Arc<MemoryMetrics>,
+    /// EXT-06: database aggregates for the metrics endpoint
+    /// (`PgMetricsRepository` in production). `None` omits the DB
+    /// series instead of faking them.
+    metrics_source: Option<Arc<dyn MetricsSource>>,
 }
 
 impl AppState {
@@ -242,7 +353,36 @@ impl AppState {
             plugins: None,
             credentials: None,
             connections: None,
+            http_metrics: Arc::new(MetricsRegistry::new()),
+            memory_metrics: Arc::new(MemoryMetrics::new()),
+            metrics_source: None,
         }
+    }
+
+    /// EXT-06: wire the database metrics snapshot source.
+    pub fn with_metrics_source(mut self, source: Arc<dyn MetricsSource>) -> Self {
+        self.metrics_source = Some(source);
+        self
+    }
+
+    /// EXT-06: the HTTP metrics registry (middleware + handler).
+    pub fn http_metrics(&self) -> Arc<MetricsRegistry> {
+        Arc::clone(&self.http_metrics)
+    }
+
+    /// EXT-06: shared memory-recall counters.
+    pub fn memory_metrics(&self) -> Arc<MemoryMetrics> {
+        Arc::clone(&self.memory_metrics)
+    }
+
+    /// EXT-06: the database metrics source, when wired.
+    pub fn metrics_source(&self) -> Option<Arc<dyn MetricsSource>> {
+        self.metrics_source.clone()
+    }
+
+    /// The audit repository, when wired (`GET /api/v1/audit/verify`).
+    pub fn audit(&self) -> Option<Arc<dyn AuditRepository>> {
+        self.audit.clone()
     }
 
     /// Override the generative-UI contract (GUI-04). The default is
@@ -455,11 +595,15 @@ impl AppState {
         // MEM-03: wire recall + provenance when the composition root
         // provided memory; without it chat behaves exactly as pre-MEM-03.
         if let Some(memory) = &self.memory {
-            service = service.with_memory_context(MemoryContextService::new(
-                Arc::clone(memory),
-                self.memory_retrievals.clone(),
-                Some(Arc::clone(&self.events)),
-            ));
+            service = service.with_memory_context(
+                MemoryContextService::new(
+                    Arc::clone(memory),
+                    self.memory_retrievals.clone(),
+                    Some(Arc::clone(&self.events)),
+                )
+                // EXT-06: shared recall counters for /metrics.
+                .with_metrics(Arc::clone(&self.memory_metrics)),
+            );
         }
         service
     }

@@ -17,6 +17,7 @@ pub mod plugins;
 pub mod projects;
 pub mod schedules;
 pub mod sessions;
+pub mod system;
 pub mod tasks;
 pub mod tools;
 pub mod workflows;

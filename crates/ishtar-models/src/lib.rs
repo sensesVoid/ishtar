@@ -13,6 +13,8 @@ pub mod client;
 pub mod dto;
 pub mod error;
 pub mod events;
+pub mod metrics;
 
 pub use client::{OpenCodeGateway, OpenCodeGatewayConfig};
 pub use events::EVENT_TYPES;
+pub use metrics::OpenCodeMetrics;

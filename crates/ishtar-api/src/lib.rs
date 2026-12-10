@@ -1,12 +1,14 @@
 //! ISHTAR Axum router, handlers, auth extractor, error mapping, and SSE.
 
 pub mod error;
+pub mod metrics;
 pub mod routes;
 pub mod state;
 
 pub use error::{ApiError, request_id_middleware};
 pub use state::{
-    AppState, CompositeReadiness, MemoryReadiness, Readiness, StaticReadiness, WorkerReadiness,
+    AppState, ArtifactReadinessAdapter, CompositeReadiness, MemoryReadiness, OpenCodeReadiness,
+    OpenCodeReadinessAdapter, Readiness, StaticReadiness, WorkerReadiness,
 };
 
 use axum::Router;
@@ -19,8 +21,8 @@ use tracing_subscriber::prelude::*;
 
 use crate::routes::{
     agents, approvals, artifacts, config_versions, connections, events, generative, health,
-    improvements, mcp, memories, messages, models, plugins, projects, schedules, sessions, tasks,
-    tools, workflows,
+    improvements, mcp, memories, messages, models, plugins, projects, schedules, sessions, system,
+    tasks, tools, workflows,
 };
 
 /// Build the API router.
@@ -37,6 +39,10 @@ pub fn router(state: AppState) -> Router {
     let api_router = Router::new()
         .route("/api/v1/health", get(health::health))
         .route("/api/v1/ready", get(health::ready))
+        // EXT-06: Prometheus metrics + audit-chain verification
+        // (bearer-authenticated like every other /api/v1 route).
+        .route("/api/v1/metrics", get(system::metrics))
+        .route("/api/v1/audit/verify", get(system::audit_verify))
         .route("/api/v1/events", get(events::stream))
         .route("/api/v1/providers", get(models::list_providers))
         .route("/api/v1/models", get(models::list_models))
@@ -373,6 +379,11 @@ pub fn router(state: AppState) -> Router {
             auth_middleware,
         ))
         .layer(middleware::from_fn(request_id_middleware))
+        // EXT-06: outermost so auth rejections are counted too.
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            metrics::metrics_middleware,
+        ))
         .with_state(state);
     match mcp_gateway {
         Some(gateway) => api_router.merge(ishtar_mcp::mcp_router(gateway, mcp_bearer)),
@@ -445,8 +456,43 @@ fn constant_time_eq(provided: &[u8], expected: &[u8]) -> bool {
     diff == 0
 }
 
+/// EXT-06 log scrubbing: every formatted chunk passes through
+/// [`scrub_sensitive_text`](ishtar_core::services::audit_chain::scrub_sensitive_text)
+/// before reaching stdout, so sentinel secrets (bearer tokens,
+/// `api_key=…`, passwords, execution tokens, …) can never reach logs
+/// even when a call site logs an error string that echoes one.
+pub struct RedactingMakeWriter;
+
+pub struct RedactingWriter<W: std::io::Write> {
+    inner: W,
+}
+
+impl<W: std::io::Write> std::io::Write for RedactingWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let text = String::from_utf8_lossy(buf);
+        let scrubbed = ishtar_core::services::audit_chain::scrub_sensitive_text(&text);
+        self.inner.write_all(scrubbed.as_bytes())?;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::writer::MakeWriter<'a> for RedactingMakeWriter {
+    type Writer = RedactingWriter<std::io::Stdout>;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        RedactingWriter {
+            inner: std::io::stdout(),
+        }
+    }
+}
+
 /// Install the tracing subscriber: JSON in `prod`, pretty elsewhere.
-/// `RUST_LOG` overrides the default filter.
+/// `RUST_LOG` overrides the default filter. Output is secret-scrubbed
+/// (see [`RedactingMakeWriter`]).
 pub fn init_tracing(settings: &Settings) {
     let filter =
         EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info,ishtar=debug"));
@@ -454,16 +500,56 @@ pub fn init_tracing(settings: &Settings) {
     let result = if settings.env == Environment::Prod {
         tracing_subscriber::registry()
             .with(filter)
-            .with(tracing_subscriber::fmt::layer().json())
+            .with(
+                tracing_subscriber::fmt::layer()
+                    .json()
+                    .with_writer(RedactingMakeWriter),
+            )
             .try_init()
     } else {
         tracing_subscriber::registry()
             .with(filter)
-            .with(tracing_subscriber::fmt::layer().pretty())
+            .with(
+                tracing_subscriber::fmt::layer()
+                    .pretty()
+                    .with_writer(RedactingMakeWriter),
+            )
             .try_init()
     };
 
     if let Err(error) = result {
         eprintln!("tracing subscriber already installed: {error}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write as _;
+
+    use super::RedactingWriter;
+
+    #[test]
+    fn redacting_writer_scrubs_sentinel_secrets() {
+        let mut writer = RedactingWriter { inner: Vec::new() };
+        writer
+            .write_all(
+                b"failed Authorization: Bearer SENTINEL-BEARER api_key=SENTINEL-KEY \
+                  _execution_token=SENTINEL-TOK password=SENTINEL-PW ok",
+            )
+            .unwrap();
+        let out = String::from_utf8(writer.inner).unwrap();
+        for sentinel in [
+            "SENTINEL-BEARER",
+            "SENTINEL-KEY",
+            "SENTINEL-TOK",
+            "SENTINEL-PW",
+        ] {
+            assert!(
+                !out.contains(sentinel),
+                "{sentinel} leaked into log output: {out}"
+            );
+        }
+        assert!(out.contains("[redacted]"), "{out}");
+        assert!(out.contains("ok"), "{out}");
     }
 }

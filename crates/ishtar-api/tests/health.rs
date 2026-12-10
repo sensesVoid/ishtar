@@ -301,6 +301,14 @@ impl ModelGateway for StubGateway {
     fn subscribe(&self) -> tokio::sync::broadcast::Receiver<GatewayEvent> {
         self.sender.subscribe()
     }
+
+    fn opencode_metrics(&self) -> Option<RequestMetricsSnapshot> {
+        Some(RequestMetricsSnapshot {
+            total: 3,
+            failures: 1,
+            sum_seconds: 0.3,
+        })
+    }
 }
 
 /// Artifacts are irrelevant to health/readiness; this stub keeps
@@ -533,4 +541,282 @@ async fn protected_route_requires_bearer_token() {
     assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
     let body = body_json(response).await;
     assert_eq!(body["error"]["code"], "unauthorized");
+}
+
+// ---------- EXT-06: metrics, audit verify, readiness components ----------
+
+use ishtar_core::metrics::RequestMetricsSnapshot;
+use ishtar_core::ports::{
+    ArtifactReadiness, AuditMismatch, AuditVerifyReport, DbMetrics, MetricsSource,
+    OpenCodeReadiness,
+};
+
+struct SystemReadiness {
+    artifact: ArtifactReadiness,
+    opencode: OpenCodeReadiness,
+}
+
+#[async_trait::async_trait]
+impl Readiness for SystemReadiness {
+    async fn check(&self) -> Result<(), String> {
+        Ok(())
+    }
+    async fn artifact_status(&self) -> Option<ArtifactReadiness> {
+        Some(self.artifact)
+    }
+    async fn opencode_status(&self) -> Option<OpenCodeReadiness> {
+        Some(self.opencode)
+    }
+}
+
+#[tokio::test]
+async fn ready_reports_artifact_store_and_opencode() {
+    let app = router(state(Arc::new(SystemReadiness {
+        artifact: ArtifactReadiness::Ok,
+        opencode: OpenCodeReadiness::Ok,
+    })));
+    let response = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/ready")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_json(response).await;
+    assert_eq!(body["status"], "ok");
+    assert_eq!(body["artifact_store"], "ok");
+    assert_eq!(body["opencode"], "ok");
+
+    let app = router(state(Arc::new(SystemReadiness {
+        artifact: ArtifactReadiness::Degraded,
+        opencode: OpenCodeReadiness::Degraded,
+    })));
+    let response = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/ready")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_json(response).await;
+    assert_eq!(body["status"], "degraded");
+    assert_eq!(body["artifact_store"], "degraded");
+    assert_eq!(body["opencode"], "degraded");
+}
+
+struct FakeMetricsSource;
+
+#[async_trait::async_trait]
+impl MetricsSource for FakeMetricsSource {
+    async fn snapshot(&self) -> Result<DbMetrics, String> {
+        Ok(DbMetrics {
+            tasks: vec![("RUNNING".to_owned(), 2)],
+            tool_calls: vec![(
+                "web.search".to_owned(),
+                "succeeded".to_owned(),
+                "low".to_owned(),
+                5,
+            )],
+            job_runs: vec![("failed".to_owned(), 1)],
+            scheduler_due: 4,
+            scheduler_claimed: 2,
+            scheduler_failed: 1,
+            artifact_bytes: 123,
+            artifact_count: 2,
+            worker_heartbeat_age_seconds: Some(7.5),
+        })
+    }
+}
+
+async fn body_text(response: axum::response::Response) -> String {
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    String::from_utf8(bytes.to_vec()).unwrap()
+}
+
+fn authed(uri: &str) -> Request<Body> {
+    Request::builder()
+        .uri(uri)
+        .header("Authorization", "Bearer test-token")
+        .body(Body::empty())
+        .unwrap()
+}
+
+#[tokio::test]
+async fn metrics_endpoint_requires_auth_and_exposes_expected_series() {
+    let state = state(Arc::new(StaticReadiness)).with_metrics_source(Arc::new(FakeMetricsSource));
+    let app = router(state);
+
+    // Unauthenticated: metrics never bypasses the bearer check.
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/metrics")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+    // Record an HTTP series through a normalized route (uuid path id).
+    let probe_id = Uuid::now_v7();
+    let response = app
+        .clone()
+        .oneshot(authed(&format!("/api/v1/projects/{probe_id}")))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+
+    let response = app
+        .clone()
+        .oneshot(authed("/api/v1/metrics"))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let content_type = response
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default()
+        .to_owned();
+    assert!(
+        content_type.starts_with("text/plain; version=0.0.4"),
+        "content-type: {content_type}"
+    );
+    let text = body_text(response).await;
+
+    // HTTP series by normalized route/status (no raw ids, no query).
+    assert!(
+        text.contains("route=\"/api/v1/projects/{id}\""),
+        "normalized route missing:\n{text}"
+    );
+    assert!(text.contains("ishtar_http_requests_total"), "{text}");
+    assert!(
+        text.contains("ishtar_http_request_duration_seconds_bucket"),
+        "{text}"
+    );
+    assert!(
+        !text.contains(&probe_id.to_string()),
+        "raw id leaked:\n{text}"
+    );
+
+    // DB snapshot series.
+    assert!(
+        text.contains("ishtar_tasks{status=\"RUNNING\"} 2"),
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            "ishtar_tool_calls_total{tool_key=\"web.search\",status=\"succeeded\",risk=\"low\"} 5"
+        ),
+        "{text}"
+    );
+    assert!(text.contains("ishtar_scheduler_due 4"), "{text}");
+    assert!(text.contains("ishtar_scheduler_claimed 2"), "{text}");
+    assert!(text.contains("ishtar_scheduler_failed 1"), "{text}");
+    assert!(text.contains("ishtar_artifact_bytes 123"), "{text}");
+    assert!(text.contains("ishtar_artifact_count 2"), "{text}");
+    assert!(
+        text.contains("ishtar_worker_heartbeat_age_seconds 7.5"),
+        "{text}"
+    );
+
+    // In-process series (memory recall zero-state, stubbed gateway).
+    assert!(text.contains("ishtar_memory_recall_total 0"), "{text}");
+    assert!(
+        text.contains("ishtar_memory_recall_failures_total 0"),
+        "{text}"
+    );
+    assert!(text.contains("ishtar_opencode_requests_total 3"), "{text}");
+    assert!(text.contains("ishtar_opencode_errors_total 1"), "{text}");
+
+    // No secrets or prompt/payload material anywhere.
+    for forbidden in ["test-token", "_execution_token", "Bearer"] {
+        assert!(!text.contains(forbidden), "{forbidden} leaked:\n{text}");
+    }
+}
+
+struct FakeAuditRepository {
+    report: AuditVerifyReport,
+}
+
+#[async_trait::async_trait]
+impl ishtar_core::ports::AuditRepository for FakeAuditRepository {
+    async fn record(
+        &self,
+        _record: ishtar_core::ports::NewAuditRecord,
+        _event: ishtar_core::ports::NewEvent,
+    ) -> Result<ishtar_protocol::EventEnvelope, RepoError> {
+        Err(RepoError::Database("unused in verify tests".to_owned()))
+    }
+
+    async fn verify(&self) -> Result<AuditVerifyReport, RepoError> {
+        Ok(self.report.clone())
+    }
+}
+
+#[tokio::test]
+async fn audit_verify_endpoint_returns_report_without_payload() {
+    let report = AuditVerifyReport {
+        ok: false,
+        checked: 2,
+        legacy_prefix_count: 1,
+        chained_count: 3,
+        total: 4,
+        first_mismatch: Some(AuditMismatch {
+            id: "row-abc".to_owned(),
+            expected_hash: Some("e".repeat(64)),
+            actual_hash: Some("a".repeat(64)),
+            expected_prev_hash: Some("p".repeat(64)),
+            actual_prev_hash: Some("p".repeat(64)),
+            reason: "hash mismatch".to_owned(),
+        }),
+    };
+    let state = state(Arc::new(StaticReadiness))
+        .with_audit_repository(Arc::new(FakeAuditRepository { report }));
+    let app = router(state);
+
+    let unauth = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/audit/verify")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+    let response = app.oneshot(authed("/api/v1/audit/verify")).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_json(response).await;
+    assert_eq!(body["ok"], false);
+    assert_eq!(body["checked"], 2);
+    assert_eq!(body["legacy_prefix_count"], 1);
+    assert_eq!(body["chained_count"], 3);
+    assert_eq!(body["total"], 4);
+    assert_eq!(body["first_mismatch"]["id"], "row-abc");
+    assert_eq!(body["first_mismatch"]["reason"], "hash mismatch");
+    let encoded = body.to_string();
+    assert!(
+        !encoded.contains("\"payload\""),
+        "report leaks payload key: {encoded}"
+    );
+}
+
+#[tokio::test]
+async fn audit_verify_without_repository_is_503() {
+    let app = router(state(Arc::new(StaticReadiness)));
+    let response = app.oneshot(authed("/api/v1/audit/verify")).await.unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
 }

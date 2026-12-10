@@ -307,7 +307,10 @@ impl IntoResponse for ApiError {
 }
 
 /// Assigns a request id (honouring an inbound `x-request-id`) and makes it
-/// available to [`ApiError`] responses.
+/// available to [`ApiError`] responses. EXT-06: the whole downstream
+/// handler runs inside an `http.request` span carrying `request_id`,
+/// so structured logs produced while handling the request correlate
+/// without logging bodies, prompts, or headers.
 pub async fn request_id_middleware(
     request: axum::extract::Request,
     next: axum::middleware::Next,
@@ -320,8 +323,12 @@ pub async fn request_id_middleware(
         .map(str::to_owned)
         .unwrap_or_else(|| Uuid::now_v7().to_string());
 
+    let span = tracing::info_span!("http.request", request_id = %request_id);
     let mut response = REQUEST_ID
-        .scope(request_id.clone(), next.run(request))
+        .scope(
+            request_id.clone(),
+            tracing::Instrument::instrument(next.run(request), span),
+        )
         .await;
     if let Ok(value) = axum::http::HeaderValue::from_str(&request_id) {
         response.headers_mut().insert("x-request-id", value);

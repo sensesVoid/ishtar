@@ -285,7 +285,8 @@ async fn migration_tail_is_20_and_config_versions_exists(pool: PgPool) {
         .fetch_one(&pool)
         .await
         .unwrap();
-    assert_eq!(max, 20);
+    // EXT-06 added 0021_audit_chain after EXT-05's 0020 tail.
+    assert_eq!(max, 21);
     let table: Option<String> =
         sqlx::query_scalar("SELECT to_regclass('public.config_versions')::text")
             .fetch_one(&pool)

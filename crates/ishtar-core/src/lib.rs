@@ -2,33 +2,36 @@
 //! This crate must not depend on any adapter.
 
 pub mod config;
+pub mod metrics;
 pub mod permission;
 pub mod ports;
 pub mod services;
 
 pub use ports::{
     ActionError, AgentPage, AgentRepoError, AgentRepository, AgentToolAssignment,
-    ApprovedMemoryWriter, ArtifactCreator, ArtifactRepository, AuditRepository, BlobError, BlobRef,
-    BlobStore, ConfigRepoError, ConfigVersion, ConfigVersionRepository, Connection,
-    ConnectionRepository, ConnectionStatus, CorrectedFact, CreateGatewaySession, CreatedArtifact,
-    Credential, CredentialRepository, DEFAULT_RECALL_BUDGET_TOKENS, EventError, EventStore,
+    ApprovedMemoryWriter, ArtifactCreator, ArtifactReadiness, ArtifactRepository, AuditLogRow,
+    AuditMismatch, AuditRepository, AuditVerifyReport, BlobError, BlobRef, BlobStore,
+    ConfigRepoError, ConfigVersion, ConfigVersionRepository, Connection, ConnectionRepository,
+    ConnectionStatus, CorrectedFact, CreateGatewaySession, CreatedArtifact, Credential,
+    CredentialRepository, DEFAULT_RECALL_BUDGET_TOKENS, DbMetrics, EventError, EventStore,
     ExtractedColumn, ExtractedField, ExtractedForm, ExtractedTable, FetchResponse, GatewayError,
     GatewayEvent, GatewayEventKind, GatewayHealth, GatewayMessage, GatewayPrompt, GatewaySession,
     GatewaySkillRef, GenerateTextRequest, GenerativeUi, ImprovementRepoError,
     ImprovementRepository, InstructionEntry, MAX_BLOB_BYTES, MAX_RECALL_BUDGET_TOKENS,
     MemoryAdminRepository, MemoryCorrection, MemoryError, MemoryItem, MemoryPort, MemoryReadiness,
     MemoryRetrieval, MemoryRetrievalRepository, MemoryScope, MemoryScopeRepository,
-    MemoryWritePort, MessageRepository, MirroredMessage, MirroredPart, ModelGateway, ModelRef,
-    ModelSummary, NewAuditRecord, NewConnection, NewCredential, NewEvent, NewIdempotencyRecord,
-    NewMemoryCorrection, NewMemoryRetrieval, NewPlugin, NewPluginToolCall, NewToolRecord,
-    OpenUiPartUpdate, Plugin, PluginRepository, PluginStatus, ProjectRepository, PromptReceipt,
-    ProviderSummary, PutBlobRequest, Readiness, RecallPacket, RecallRequest, RecordMemoryWrite,
-    RememberedFact, RepoError, ResolvedSkills, ResponseValidationError, Risk,
-    ScheduleConfigRestore, ScopeRef, SessionRepository, SkillDetail, SkillLookup, SkillRepoError,
-    SkillRepository, SkillSummary, StoredIdempotencyRecord, TaskStatusPort, TaskStatusSnapshot,
-    ToolContext, ToolDescriptor, ToolError, ToolExecutor, ToolOutput, ToolRecord, ToolRepository,
-    UiContext, ValidatedAction, ValidatedResponse, WebFetcher, WebSearchProvider, WebSearchResult,
-    WorkflowConfigRestore, openui_parse_status, plugin_owner,
+    MemoryWritePort, MessageRepository, MetricsSource, MirroredMessage, MirroredPart, ModelGateway,
+    ModelRef, ModelSummary, NewAuditRecord, NewConnection, NewCredential, NewEvent,
+    NewIdempotencyRecord, NewMemoryCorrection, NewMemoryRetrieval, NewPlugin, NewPluginToolCall,
+    NewToolRecord, OpenCodeReadiness, OpenUiPartUpdate, Plugin, PluginRepository, PluginStatus,
+    ProjectRepository, PromptReceipt, ProviderSummary, PutBlobRequest, Readiness, RecallPacket,
+    RecallRequest, RecordMemoryWrite, RememberedFact, RepoError, ResolvedSkills,
+    ResponseValidationError, Risk, ScheduleConfigRestore, ScopeRef, SessionRepository, SkillDetail,
+    SkillLookup, SkillRepoError, SkillRepository, SkillSummary, StoredIdempotencyRecord,
+    TaskStatusPort, TaskStatusSnapshot, ToolContext, ToolDescriptor, ToolError, ToolExecutor,
+    ToolOutput, ToolRecord, ToolRepository, UiContext, ValidatedAction, ValidatedResponse,
+    WebFetcher, WebSearchProvider, WebSearchResult, WorkflowConfigRestore, openui_parse_status,
+    plugin_owner,
 };
 pub use services::{
     ACTION_RATE_WINDOW, ARCHIVE_DEFAULT_REASON, ActionContext, ActionRateRegistry,

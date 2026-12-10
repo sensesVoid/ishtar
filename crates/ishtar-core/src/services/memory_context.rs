@@ -47,11 +47,13 @@
 //!   when the gateway lookup fails.
 
 use std::sync::Arc;
+use std::time::Instant;
 
 use ishtar_protocol::AggregateRef;
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
+use crate::metrics::MemoryMetrics;
 use crate::ports::{
     EventStore, MemoryItem, MemoryPort, MemoryRetrievalRepository, NewEvent, NewMemoryRetrieval,
     RecallPacket, RecallRequest, ScopeRef,
@@ -205,6 +207,10 @@ pub struct MemoryContextService {
     memory: Arc<dyn MemoryPort>,
     retrievals: Option<Arc<dyn MemoryRetrievalRepository>>,
     events: Option<Arc<dyn EventStore>>,
+    /// EXT-06: recall latency/outcome counters. `None` (existing
+    /// callers) records nothing; the API composition root wires the
+    /// shared instance held in `AppState`.
+    metrics: Option<Arc<MemoryMetrics>>,
 }
 
 impl MemoryContextService {
@@ -217,7 +223,16 @@ impl MemoryContextService {
             memory,
             retrievals,
             events,
+            metrics: None,
         }
+    }
+
+    /// Wire recall metrics (EXT-06). Only the recall call itself is
+    /// timed/recorded; provenance persistence failures are not recall
+    /// failures (they degrade the turn the same way, without a metric).
+    pub fn with_metrics(mut self, metrics: Arc<MemoryMetrics>) -> Self {
+        self.metrics = Some(metrics);
+        self
     }
 
     /// Recall memory for one user turn, persist the retrieval row, emit
@@ -231,7 +246,8 @@ impl MemoryContextService {
         query: &str,
         budget_tokens: u64,
     ) -> PreparedMemory {
-        let packet = match self
+        let recall_started = Instant::now();
+        let recall_outcome = self
             .memory
             .recall(RecallRequest {
                 project_id,
@@ -239,8 +255,11 @@ impl MemoryContextService {
                 budget_tokens: Some(budget_tokens),
                 include_skills: true,
             })
-            .await
-        {
+            .await;
+        if let Some(metrics) = &self.metrics {
+            metrics.record_recall(recall_started.elapsed(), recall_outcome.is_err());
+        }
+        let packet = match recall_outcome {
             Ok(packet) => packet,
             Err(error) => {
                 // Includes MemoryError::Unavailable: no retrieval row is
@@ -685,6 +704,38 @@ mod tests {
         assert_eq!(prepared.metadata, expected);
         assert!(retrievals.created.lock().await.is_empty());
         assert!(events.appended.lock().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn prepare_records_recall_metrics_success_and_failure() {
+        use crate::metrics::MemoryMetrics;
+
+        // Success path: one non-failed record.
+        let metrics = Arc::new(MemoryMetrics::new());
+        let memory = Arc::new(FakeMemory {
+            outcome: Ok(sample_packet()),
+            requests: Mutex::new(Vec::new()),
+            skills: Vec::new(),
+        });
+        let service = MemoryContextService::new(memory, None, None).with_metrics(metrics.clone());
+        service.prepare(Uuid::now_v7(), None, "q", 1_200).await;
+        let snap = metrics.snapshot();
+        assert_eq!(snap.total, 1, "{snap:?}");
+        assert_eq!(snap.failures, 0, "{snap:?}");
+        assert!(snap.sum_seconds >= 0.0);
+
+        // Failure path: one failed record.
+        let metrics = Arc::new(MemoryMetrics::new());
+        let memory = Arc::new(FakeMemory {
+            outcome: Err(MemoryError::Unavailable("down".to_owned())),
+            requests: Mutex::new(Vec::new()),
+            skills: Vec::new(),
+        });
+        let service = MemoryContextService::new(memory, None, None).with_metrics(metrics.clone());
+        service.prepare(Uuid::now_v7(), None, "q", 1_200).await;
+        let snap = metrics.snapshot();
+        assert_eq!(snap.total, 1, "{snap:?}");
+        assert_eq!(snap.failures, 1, "{snap:?}");
     }
 
     #[tokio::test]

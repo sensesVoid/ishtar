@@ -194,6 +194,11 @@ impl ArtifactService {
         self.retention_days
     }
 
+    /// EXT-06 readiness probe delegating to the blob store check.
+    pub async fn check(&self) -> Result<(), ArtifactServiceError> {
+        Ok(self.blobs.check().await?)
+    }
+
     /// Reject before writing when the project's stored bytes plus the
     /// incoming blob would exceed the configured quota. Unfiled
     /// artifacts are not charged to any project.

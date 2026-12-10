@@ -11,6 +11,12 @@
 use ishtar_core::services::is_secret_config_key;
 use serde_json::Value;
 
+/// EXT-06: free-text secret masking (`Bearer …`, `key=value`, URL
+/// passwords) shared with the log writer and audit payload scrubber.
+/// Re-exported here so log/event call sites already using this
+/// module's helpers get one masking implementation.
+pub use ishtar_core::services::audit_chain::scrub_sensitive_text;
+
 const EXTRA_SECRET_KEYS: &[&str] = &["ciphertext", "nonce", "master_key", "ishtar_master_key"];
 
 fn is_secret_ref_key(lower: &str) -> bool {
