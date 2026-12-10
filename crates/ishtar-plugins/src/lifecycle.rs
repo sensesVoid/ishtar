@@ -575,6 +575,15 @@ impl PluginManager {
     /// runtime, delete generated tools (assignments cascade),
     /// remove the bundle — but keep the `plugins` row and all
     /// `tool_calls` audit rows.
+    ///
+    /// Tool deletion is ownership-filtered per key (I-1R): a key
+    /// is deleted only when this plugin is its actual owner
+    /// (currently `enabled`/`disabled`, i.e. it registered the
+    /// row), no other actually-enabled plugin owns it, and the
+    /// existing row is plugin-generated WASM. A never-enabled
+    /// colliding plugin, a non-WASM row, or an orphan row is
+    /// never deleted here — uninstalling a collider cannot
+    /// remove the current owner's tool or assignments.
     pub async fn uninstall(&self, id: Uuid) -> Result<Plugin, PluginError> {
         let plugin = self.get(id).await?;
         if plugin.status == PluginStatus::Uninstalled {
@@ -584,11 +593,13 @@ impl PluginManager {
                 "any status except uninstalled",
             ));
         }
+        // Compute the deletable set fully before any mutation, so
+        // a lookup failure aborts with no partial deletion.
+        let deletable = self.deletable_tool_keys_for_uninstall(&plugin).await?;
         self.evict_runtime(id).await;
-        let keys = generated_keys_for(&plugin);
-        if !keys.is_empty() {
+        if !deletable.is_empty() {
             self.repo
-                .delete_tools(&keys)
+                .delete_tools(&deletable)
                 .await
                 .map_err(PluginError::from)?;
         }
@@ -893,6 +904,67 @@ impl PluginManager {
             }
         }
         Ok(())
+    }
+
+    /// Generated keys of `plugin` that its uninstall may delete
+    /// (I-1R): only keys this plugin actually owns — it is
+    /// `enabled`/`disabled` (so it registered the row), no other
+    /// plugin that actually enabled (hence registered a row)
+    /// claims the key, and the existing row is plugin-generated
+    /// WASM. Missing rows are a no-op; foreign (non-WASM),
+    /// orphan, and other-owned rows are skipped. Never-enabled
+    /// colliders (`discovered`/`installed`/`configured`) claim
+    /// nothing here: they registered no row, so they neither
+    /// delete on their own uninstall nor block the actual
+    /// owner's release.
+    async fn deletable_tool_keys_for_uninstall(
+        &self,
+        plugin: &Plugin,
+    ) -> Result<Vec<String>, PluginError> {
+        let keys = generated_keys_for(plugin);
+        if keys.is_empty()
+            || !matches!(
+                plugin.status,
+                PluginStatus::Enabled | PluginStatus::Disabled
+            )
+        {
+            // Never-enabled plugins registered no tools; there is
+            // nothing of theirs to delete (and nothing of anyone
+            // else's may be touched).
+            return Ok(Vec::new());
+        }
+        let others: Vec<Plugin> = self
+            .repo
+            .list()
+            .await
+            .map_err(PluginError::from)?
+            .into_iter()
+            .filter(|p| {
+                p.id != plugin.id
+                    && matches!(p.status, PluginStatus::Enabled | PluginStatus::Disabled)
+            })
+            .collect();
+        let other_claims: Vec<Vec<String>> = others.iter().map(generated_keys_for).collect();
+
+        let mut deletable = Vec::new();
+        for key in &keys {
+            let Some(record) = self
+                .tools
+                .find_by_key(key)
+                .await
+                .map_err(PluginError::from)?
+            else {
+                continue; // no tools row: no-op
+            };
+            if record.handler != "wasm" {
+                continue; // never delete a non-plugin tool
+            }
+            if other_claims.iter().any(|claimed| claimed.contains(key)) {
+                continue; // another enabled plugin owns this key
+            }
+            deletable.push(key.clone());
+        }
+        Ok(deletable)
     }
 
     async fn load_runtime(&self, plugin: &Plugin) -> Result<(), PluginError> {

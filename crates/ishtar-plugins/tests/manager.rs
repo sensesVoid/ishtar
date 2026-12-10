@@ -1020,6 +1020,229 @@ async fn enable_checked_against_plugins_in_every_live_status(pool: PgPool) {
 }
 
 #[sqlx::test]
+async fn uninstall_never_enabled_version_preserves_owner_tool_and_assignment(pool: PgPool) {
+    let (manager, tools, data_dir, incoming) = pg_manager(pool.clone(), "uninstall-ver").await;
+    let (agent_id, task_id, execution_id) = seed_execution(&pool).await;
+    let wasm = guest_bytes("echo.wat");
+
+    let (s1, _s) = write_bundle(&incoming, "v1", &echo_manifest(), &wasm, None);
+    let v1 = manager.install(&s1, None).await.unwrap();
+    manager.enable(v1.id, None).await.unwrap();
+    let record = tools.find_by_key(GENERATED_KEY).await.unwrap().unwrap();
+    tools
+        .assign(agent_id, record.id, json!({}), true)
+        .await
+        .unwrap();
+
+    // v0.2.0 collides on every generated key and can never enable.
+    let mut v2_manifest = echo_manifest();
+    v2_manifest["version"] = json!("0.2.0");
+    let (s2, _s) = write_bundle(&incoming, "v2", &v2_manifest, &wasm, None);
+    let v2 = manager.install(&s2, None).await.unwrap();
+    let err = manager.enable(v2.id, None).await.unwrap_err();
+    assert_eq!(err.code, "conflict", "{err}");
+
+    // Uninstalling the never-enabled collider must not remove the
+    // owner's tool, its assignment, or its runtime.
+    let uninstalled2 = manager.uninstall(v2.id).await.unwrap();
+    assert_eq!(uninstalled2.status, PluginStatus::Uninstalled);
+    assert!(
+        !data_dir
+            .join("plugins")
+            .join("com.example.csv-tools")
+            .join("0.2.0")
+            .exists(),
+        "own bundle still removed"
+    );
+    assert_eq!(
+        manager.get(v1.id).await.unwrap().status,
+        PluginStatus::Enabled
+    );
+    let record = tools.find_by_key(GENERATED_KEY).await.unwrap().unwrap();
+    assert!(record.enabled && record.handler == "wasm");
+    let assignment = tools
+        .agent_tool(agent_id, GENERATED_KEY)
+        .await
+        .unwrap()
+        .expect("assignment intact");
+    assert!(assignment.enabled);
+
+    let ctx = tool_ctx(agent_id, task_id, execution_id);
+    let out = manager
+        .call(GENERATED_KEY, json!({ "text": "alive" }), &ctx)
+        .await
+        .unwrap();
+    assert_eq!(out.value["text"], "alive");
+}
+
+#[sqlx::test]
+async fn uninstall_slug_colliding_plugin_preserves_owner(pool: PgPool) {
+    let (manager, tools, _data, incoming) = pg_manager(pool.clone(), "uninstall-slug").await;
+    let wasm = guest_bytes("echo.wat");
+    let mut a_manifest = manifest_json(
+        "a.b",
+        "0.1.0",
+        "csv.summarize",
+        json!({ "type": "object" }),
+        json!({}),
+        json!({ "type": "object" }),
+    );
+    a_manifest["tools"][0]["name"] = json!("A Summarize");
+    let b_manifest = manifest_json(
+        "a-b",
+        "0.1.0",
+        "csv.summarize",
+        json!({ "type": "object" }),
+        json!({}),
+        json!({ "type": "object" }),
+    );
+
+    let (sa, _s) = write_bundle(&incoming, "pa", &a_manifest, &wasm, None);
+    let pa = manager.install(&sa, None).await.unwrap();
+    manager.enable(pa.id, None).await.unwrap();
+
+    let (sb, _s) = write_bundle(&incoming, "pb", &b_manifest, &wasm, None);
+    let pb = manager.install(&sb, None).await.unwrap();
+    manager.uninstall(pb.id).await.unwrap();
+
+    let record = tools
+        .find_by_key("plugin.a-b.csv-summarize")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(record.handler, "wasm");
+    assert_eq!(record.descriptor.name, "A Summarize");
+    assert!(record.enabled);
+    assert_eq!(
+        manager.get(pa.id).await.unwrap().status,
+        PluginStatus::Enabled
+    );
+}
+
+#[sqlx::test]
+async fn uninstall_never_enabled_preserves_non_wasm_and_orphan_tools(pool: PgPool) {
+    let (manager, tools, _data, incoming) = pg_manager(pool.clone(), "uninstall-foreign").await;
+    let wasm = guest_bytes("echo.wat");
+    // Non-WASM row at the generated key.
+    tools
+        .upsert(NewToolRecord {
+            handler: "custom-handler".to_owned(),
+            enabled: true,
+            descriptor: ToolDescriptor {
+                key: GENERATED_KEY.to_owned(),
+                name: "Pre-existing".to_owned(),
+                description: "seeded".to_owned(),
+                input_schema: json!({ "type": "object" }),
+                output_schema: json!({}),
+                risk: Risk::Medium,
+                timeout: Duration::from_secs(5),
+            },
+        })
+        .await
+        .unwrap();
+
+    let (source, _s) = write_bundle(&incoming, "csv", &echo_manifest(), &wasm, None);
+    let installed = manager.install(&source, None).await.unwrap();
+    manager.uninstall(installed.id).await.unwrap();
+
+    let record = tools.find_by_key(GENERATED_KEY).await.unwrap().unwrap();
+    assert_eq!(record.handler, "custom-handler");
+    assert_eq!(record.descriptor.name, "Pre-existing");
+
+    // Orphan WASM row (no live owner — `upsert` refreshes the
+    // handler on conflict): reinstalling the same plugin (the row
+    // is `uninstalled` now) and uninstalling it while never
+    // enabled must still not delete the orphan row.
+    tools
+        .upsert(NewToolRecord {
+            handler: "wasm".to_owned(),
+            enabled: true,
+            descriptor: ToolDescriptor {
+                key: GENERATED_KEY.to_owned(),
+                name: "Orphan".to_owned(),
+                description: "seeded".to_owned(),
+                input_schema: json!({ "type": "object" }),
+                output_schema: json!({}),
+                risk: Risk::Medium,
+                timeout: Duration::from_secs(5),
+            },
+        })
+        .await
+        .unwrap();
+    let reinstalled = manager.install(&source, None).await.unwrap();
+    manager.uninstall(reinstalled.id).await.unwrap();
+    let record = tools.find_by_key(GENERATED_KEY).await.unwrap().unwrap();
+    assert_eq!(record.handler, "wasm");
+    assert_eq!(record.descriptor.name, "Orphan");
+}
+
+#[sqlx::test]
+async fn uninstall_actual_owner_releases_tool_and_assignments(pool: PgPool) {
+    let (manager, tools, _data, incoming) = pg_manager(pool.clone(), "uninstall-owner").await;
+    let (agent_id, _task_id, _execution_id) = seed_execution(&pool).await;
+    let (source, _s) = write_bundle(
+        &incoming,
+        "csv",
+        &echo_manifest(),
+        &guest_bytes("echo.wat"),
+        None,
+    );
+    let installed = manager.install(&source, None).await.unwrap();
+    manager.enable(installed.id, None).await.unwrap();
+    let record = tools.find_by_key(GENERATED_KEY).await.unwrap().unwrap();
+    tools
+        .assign(agent_id, record.id, json!({}), true)
+        .await
+        .unwrap();
+
+    manager.uninstall(installed.id).await.unwrap();
+    assert!(tools.find_by_key(GENERATED_KEY).await.unwrap().is_none());
+    assert!(
+        tools
+            .agent_tool(agent_id, GENERATED_KEY)
+            .await
+            .unwrap()
+            .is_none(),
+        "assignments cascade away with the owner's tool"
+    );
+    assert_eq!(
+        manager.get(installed.id).await.unwrap().status,
+        PluginStatus::Uninstalled
+    );
+}
+
+#[sqlx::test]
+async fn uninstall_disabled_owner_releases_tool_and_assignments(pool: PgPool) {
+    let (manager, tools, _data, incoming) = pg_manager(pool.clone(), "uninstall-disabled").await;
+    let (agent_id, _task_id, _execution_id) = seed_execution(&pool).await;
+    let (source, _s) = write_bundle(
+        &incoming,
+        "csv",
+        &echo_manifest(),
+        &guest_bytes("echo.wat"),
+        None,
+    );
+    let installed = manager.install(&source, None).await.unwrap();
+    manager.enable(installed.id, None).await.unwrap();
+    let record = tools.find_by_key(GENERATED_KEY).await.unwrap().unwrap();
+    tools
+        .assign(agent_id, record.id, json!({}), true)
+        .await
+        .unwrap();
+    manager.disable(installed.id).await.unwrap();
+
+    manager.uninstall(installed.id).await.unwrap();
+    assert!(tools.find_by_key(GENERATED_KEY).await.unwrap().is_none());
+    assert!(
+        tools
+            .agent_tool(agent_id, GENERATED_KEY)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[sqlx::test]
 async fn discover_idempotent_versions_and_reinstall(pool: PgPool) {
     let (manager, _tools, _data, incoming) = pg_manager(pool.clone(), "versions").await;
     let wasm = guest_bytes("echo.wat");
