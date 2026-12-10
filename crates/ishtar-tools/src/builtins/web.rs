@@ -2,8 +2,14 @@
 //!
 //! `web.search` goes through the injected [`WebSearchProvider`]:
 //! no verified OpenCode web-search method exists on `ModelGateway`
-//! (checked in AGT-02), so the shipped provider is explicitly
-//! unavailable instead of an invented backend or scraper.
+//! (checked in AGT-02), so the shipped default provider is explicitly
+//! unavailable; an operator may opt in to the self-hosted
+//! [`SearXNGWebSearchProvider`] (F2) via `SEARXNG_BASE_URL` in
+//! `apps/api`. Search results are untrusted data: titles/snippets are
+//! bounded, control-scrubbed and secret-scrubbed, snippet HTML is
+//! stripped, and result URLs must be credential-free http/https.
+//! The full public-network (SSRF) check remains `web.fetch`'s job at
+//! follow-up fetch time — the search provider does not claim it.
 //!
 //! `web.fetch` guards SSRF itself: http/https only, no URL
 //! credentials, host resolved and every resolved address checked
@@ -18,7 +24,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use ishtar_core::ports::{
     FetchResponse, Risk, ToolContext, ToolDescriptor, ToolError, ToolExecutor, ToolOutput,
-    WebFetcher, WebSearchProvider,
+    WebFetcher, WebSearchProvider, WebSearchResult,
 };
 use reqwest::Url;
 use serde::Deserialize;
@@ -44,13 +50,574 @@ pub struct UnavailableWebSearchProvider;
 
 #[async_trait]
 impl WebSearchProvider for UnavailableWebSearchProvider {
-    async fn search(
-        &self,
-        _query: &str,
-        _limit: usize,
-    ) -> Result<Vec<ishtar_core::ports::WebSearchResult>, String> {
+    async fn search(&self, _query: &str, _limit: usize) -> Result<Vec<WebSearchResult>, String> {
         Err("no web search provider is configured".to_owned())
     }
+}
+
+// ---------------------------------------------------------------------
+// SearXNG provider (F2)
+// ---------------------------------------------------------------------
+
+/// Default `SEARXNG_TIMEOUT_MS` when unset/blank.
+pub const DEFAULT_SEARXNG_TIMEOUT_MS: u64 = 10_000;
+/// Maximum characters kept from a SearXNG result title.
+pub const MAX_SEARXNG_TITLE_CHARS: usize = 500;
+/// Maximum characters kept from a SearXNG result snippet.
+pub const MAX_SEARXNG_SNIPPET_CHARS: usize = 1_000;
+/// Maximum characters kept in a SearXNG result URL; longer URLs drop.
+pub const MAX_SEARXNG_URL_CHARS: usize = 2_048;
+/// Maximum SearXNG response body read into memory (2 MiB).
+pub const MAX_SEARXNG_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+
+/// `WebSearchProvider` backed by a self-hosted SearXNG instance:
+/// `GET {base}/search?q=…&format=json`, redirects never followed.
+/// Every failure is a fixed code (`searxng_*`) — the query, the base
+/// URL and the upstream body are never echoed into errors or logs.
+/// Results are untrusted data and are scrubbed/bounded before use.
+pub struct SearXNGWebSearchProvider {
+    endpoint: Url,
+    client: reqwest::Client,
+}
+
+/// Never prints the endpoint URL (operator config stays out of logs).
+impl std::fmt::Debug for SearXNGWebSearchProvider {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SearXNGWebSearchProvider")
+            .finish_non_exhaustive()
+    }
+}
+
+impl SearXNGWebSearchProvider {
+    /// Build from a base URL with the default timeout. Rejects
+    /// non-http(s) schemes, embedded credentials, query/fragment,
+    /// and missing hosts with `searxng_invalid_config`.
+    pub fn new(base_url: &str) -> Result<Self, String> {
+        Self::with_timeout_ms(base_url, DEFAULT_SEARXNG_TIMEOUT_MS)
+    }
+
+    /// Build with an explicit timeout in milliseconds (must be > 0).
+    pub fn with_timeout_ms(base_url: &str, timeout_ms: u64) -> Result<Self, String> {
+        Self::with_timeout(base_url, Duration::from_millis(timeout_ms))
+    }
+
+    /// Build with an explicit timeout (must be non-zero).
+    pub fn with_timeout(base_url: &str, timeout: Duration) -> Result<Self, String> {
+        if timeout.is_zero() {
+            return Err("searxng_invalid_config".to_owned());
+        }
+        let base = parse_searxng_base_url(base_url)?;
+        let endpoint = searxng_endpoint(&base)?;
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(timeout)
+            .user_agent("ISHTAR web.search (SearXNG)")
+            .build()
+            .map_err(|_| "searxng_unavailable".to_owned())?;
+        Ok(Self { endpoint, client })
+    }
+}
+
+/// Parse a trusted operator base URL: http/https only, no embedded
+/// credentials, no query/fragment, host required.
+fn parse_searxng_base_url(raw: &str) -> Result<Url, String> {
+    let invalid = || "searxng_invalid_config".to_owned();
+    let url = Url::parse(raw.trim()).map_err(|_| invalid())?;
+    if url.scheme() != "http" && url.scheme() != "https" {
+        return Err(invalid());
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(invalid());
+    }
+    if url.host_str().is_none_or(|host| host.is_empty()) {
+        return Err(invalid());
+    }
+    if url.query().is_some() || url.fragment().is_some() {
+        return Err(invalid());
+    }
+    Ok(url)
+}
+
+/// Append the SearXNG `search` path to a validated base URL
+/// (`http://host` → `http://host/search`,
+/// `http://host/prefix/` → `http://host/prefix/search`).
+fn searxng_endpoint(base: &Url) -> Result<Url, String> {
+    let mut endpoint = base.clone();
+    let mut segments = endpoint
+        .path_segments_mut()
+        .map_err(|_| "searxng_invalid_config".to_owned())?;
+    segments.pop_if_empty();
+    segments.push("search");
+    drop(segments);
+    Ok(endpoint)
+}
+
+/// Parse `SEARXNG_TIMEOUT_MS`: unset/blank keeps the default; any
+/// other value must be a positive integer.
+pub fn parse_searxng_timeout_ms(raw: Option<&str>) -> Result<Duration, String> {
+    match raw {
+        None => Ok(Duration::from_millis(DEFAULT_SEARXNG_TIMEOUT_MS)),
+        Some(value) if value.trim().is_empty() => {
+            Ok(Duration::from_millis(DEFAULT_SEARXNG_TIMEOUT_MS))
+        }
+        Some(value) => value
+            .trim()
+            .parse::<u64>()
+            .ok()
+            .filter(|ms| *ms > 0)
+            .map(Duration::from_millis)
+            .ok_or_else(|| "searxng_invalid_config".to_owned()),
+    }
+}
+
+/// apps/api opt-in wiring (values read from the environment by the
+/// caller): a nonempty `SEARXNG_BASE_URL` wires SearXNG, anything
+/// absent/blank/invalid leaves the honest unavailable provider —
+/// never an insecure fallback. Invalid config is logged with a fixed
+/// code only; the raw URL is never logged.
+pub fn web_search_provider_from_values(
+    base_url: Option<&str>,
+    timeout_ms: Option<&str>,
+) -> Arc<dyn WebSearchProvider> {
+    let Some(raw) = base_url.map(str::trim).filter(|v| !v.is_empty()) else {
+        return Arc::new(UnavailableWebSearchProvider);
+    };
+    let timeout = match parse_searxng_timeout_ms(timeout_ms) {
+        Ok(timeout) => timeout,
+        Err(code) => {
+            tracing::warn!(code = %code, "SEARXNG configuration invalid; web search disabled");
+            return Arc::new(UnavailableWebSearchProvider);
+        }
+    };
+    match SearXNGWebSearchProvider::with_timeout(raw, timeout) {
+        Ok(provider) => Arc::new(provider),
+        Err(code) => {
+            tracing::warn!(code = %code, "SEARXNG provider unavailable; web search disabled");
+            Arc::new(UnavailableWebSearchProvider)
+        }
+    }
+}
+
+#[async_trait]
+impl WebSearchProvider for SearXNGWebSearchProvider {
+    async fn search(&self, query: &str, limit: usize) -> Result<Vec<WebSearchResult>, String> {
+        let limit = limit.clamp(1, MAX_WEB_SEARCH_RESULTS);
+        let query = query.trim();
+        if query.is_empty() {
+            // A query-less request cannot be served by SearXNG.
+            return Err("searxng_unavailable".to_owned());
+        }
+        let mut response = self
+            .client
+            .get(self.endpoint.clone())
+            .query(&[("q", query), ("format", "json")])
+            .send()
+            .await
+            .map_err(|_| "searxng_request_failed".to_owned())?;
+        if !response.status().is_success() {
+            return Err("searxng_http_error".to_owned());
+        }
+        let mut body = Vec::new();
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|_| "searxng_request_failed".to_owned())?
+        {
+            if body.len() + chunk.len() > MAX_SEARXNG_RESPONSE_BYTES {
+                return Err("searxng_invalid_response".to_owned());
+            }
+            body.extend_from_slice(&chunk);
+        }
+        let value: Value =
+            serde_json::from_slice(&body).map_err(|_| "searxng_invalid_json".to_owned())?;
+        let entries = value
+            .get("results")
+            .and_then(Value::as_array)
+            .ok_or_else(|| "searxng_invalid_response".to_owned())?;
+        Ok(entries
+            .iter()
+            .filter_map(map_searxng_entry)
+            .take(limit)
+            .collect())
+    }
+}
+
+/// Map one raw SearXNG result (`title`/`url`/`content`) or drop it
+/// when anything required is missing/invalid. The result URL must be
+/// credential-free http/https with a host; no private-network check
+/// is claimed here (that remains `web.fetch`'s SSRF guard).
+fn map_searxng_entry(entry: &Value) -> Option<WebSearchResult> {
+    let object = entry.as_object()?;
+    let title = clean_title(object.get("title")?.as_str()?);
+    let url = valid_result_url(object.get("url")?.as_str()?)?;
+    let snippet = clean_snippet(object.get("content")?.as_str()?);
+    if title.is_empty() || snippet.is_empty() {
+        return None;
+    }
+    Some(WebSearchResult {
+        title,
+        url,
+        snippet,
+    })
+}
+
+fn valid_result_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().count() > MAX_SEARXNG_URL_CHARS {
+        return None;
+    }
+    let url = Url::parse(trimmed).ok()?;
+    if url.scheme() != "http" && url.scheme() != "https" {
+        return None;
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return None;
+    }
+    if url.host_str().is_none_or(|host| host.is_empty()) {
+        return None;
+    }
+    let scrubbed = scrub_sensitive(url.as_str());
+    if scrubbed.chars().count() > MAX_SEARXNG_URL_CHARS {
+        return None;
+    }
+    Some(scrubbed)
+}
+
+fn clean_title(raw: &str) -> String {
+    let controlled = scrub_control_chars(raw);
+    let scrubbed = scrub_sensitive(&controlled);
+    bound_chars(scrubbed.trim(), MAX_SEARXNG_TITLE_CHARS)
+}
+
+fn clean_snippet(raw: &str) -> String {
+    let stripped = strip_html(raw);
+    let controlled = scrub_control_chars(&stripped);
+    let scrubbed = scrub_sensitive(&controlled);
+    bound_chars(scrubbed.trim(), MAX_SEARXNG_SNIPPET_CHARS)
+}
+
+/// Replace control characters with a space so upstream text cannot
+/// smuggle terminal/log escapes into titles or snippets.
+fn scrub_control_chars(text: &str) -> String {
+    text.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect()
+}
+
+fn bound_chars(text: &str, max_chars: usize) -> String {
+    text.chars().take(max_chars).collect()
+}
+
+/// Strip HTML tags (script/style bodies dropped entirely), then
+/// decode HTML entities in a single left-to-right pass.
+fn strip_html(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = String::with_capacity(raw.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let Some(rel) = bytes[i..].iter().position(|&b| b == b'<') else {
+            out.push_str(&raw[i..]);
+            break;
+        };
+        let start = i + rel;
+        out.push_str(&raw[i..start]);
+        let Some(end_rel) = bytes[start..].iter().position(|&b| b == b'>') else {
+            break; // unterminated tag: drop the rest
+        };
+        let tag = &raw[start + 1..start + end_rel];
+        let name = html_tag_name(tag);
+        let closing = tag.trim_start().starts_with('/');
+        let after_tag = start + end_rel + 1;
+        if !closing && (name == "script" || name == "style") {
+            let needle = format!("</{name}");
+            let rest = &raw[after_tag..];
+            let Some(close_at) = rest.to_ascii_lowercase().find(&needle) else {
+                break; // unterminated script/style: drop the rest
+            };
+            let close_start = after_tag + close_at;
+            let Some(gt) = bytes[close_start..].iter().position(|&b| b == b'>') else {
+                break;
+            };
+            i = close_start + gt + 1;
+        } else {
+            i = after_tag;
+        }
+    }
+    decode_html_entities(&out)
+}
+
+fn html_tag_name(tag: &str) -> String {
+    tag.trim_start()
+        .chars()
+        .take_while(|c| c.is_ascii_alphabetic())
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
+fn decode_html_entities(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = String::with_capacity(raw.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'&' {
+            let rel = bytes[i..]
+                .iter()
+                .position(|&b| b == b';')
+                .filter(|r| *r <= 12);
+            match rel.and_then(|rel| {
+                decode_html_entity(&raw[i + 1..i + rel]).map(|text| (text, i + rel + 1))
+            }) {
+                Some((text, next)) => {
+                    out.push_str(&text);
+                    i = next;
+                }
+                None => {
+                    out.push('&');
+                    i += 1;
+                }
+            }
+        } else {
+            let ch = raw[i..].chars().next().unwrap_or(' ');
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
+}
+
+fn decode_html_entity(entity: &str) -> Option<String> {
+    let named: Option<&str> = match entity {
+        "amp" => Some("&"),
+        "lt" => Some("<"),
+        "gt" => Some(">"),
+        "quot" => Some("\""),
+        "apos" => Some("'"),
+        "nbsp" => Some(" "),
+        _ => None,
+    };
+    if let Some(named) = named {
+        return Some(named.to_owned());
+    }
+    let codepoint = if let Some(hex) = entity
+        .strip_prefix("#x")
+        .or_else(|| entity.strip_prefix("#X"))
+    {
+        u32::from_str_radix(hex, 16).ok()?
+    } else {
+        entity.strip_prefix('#')?.parse::<u32>().ok()?
+    };
+    char::from_u32(codepoint).map(|c| c.to_string())
+}
+
+/// Secret-shaped markers masked by [`scrub_sensitive`] (the brief's
+/// conservative list; `ishtar-tools` cannot depend on
+/// `ishtar-security`, which itself depends on this crate).
+const SCRUB_SENSITIVE_MARKERS: &[&str] = &[
+    "_execution_token",
+    "execution_token",
+    "executiontoken",
+    "access_token",
+    "accesstoken",
+    "refresh_token",
+    "refreshtoken",
+    "master_key",
+    "masterkey",
+    "private_key",
+    "privatekey",
+    "authorization",
+    "passphrase",
+    "password",
+    "api_key",
+    "api-key",
+    "api key",
+    "apikey",
+    "bearer",
+    "secret",
+    "token",
+];
+
+/// True when a full identifier is secret-shaped: it is exactly a
+/// marker, or it ends with `_<marker>` (`authorization_token`,
+/// `my_api_key`). Lookalikes such as `token_count`, `secrets` or
+/// `api_key_id` are not secret-shaped and stay untouched.
+fn scrub_is_secret_ident(ident_lower: &str) -> bool {
+    SCRUB_SENSITIVE_MARKERS.iter().any(|marker| {
+        ident_lower == *marker
+            || ident_lower
+                .strip_suffix(marker)
+                .is_some_and(|prefix| prefix.ends_with('_'))
+    })
+}
+
+fn scrub_is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+/// Mask the value token starting at `start`; quoted values stop at
+/// the closing quote. Returns the index just past the masked value.
+fn scrub_mask_value(text: &str, start: usize) -> usize {
+    let bytes = text.as_bytes();
+    if start >= bytes.len() {
+        return start;
+    }
+    if bytes[start] == b'"' || bytes[start] == b'\'' {
+        let quote = bytes[start];
+        let mut end = start + 1;
+        while end < bytes.len() && bytes[end] != quote {
+            end += 1;
+        }
+        end.min(bytes.len())
+    } else {
+        let mut end = start;
+        while end < bytes.len()
+            && !matches!(
+                bytes[end],
+                b' ' | b'\t'
+                    | b'\n'
+                    | b'\r'
+                    | b'"'
+                    | b'\''
+                    | b','
+                    | b';'
+                    | b'&'
+                    | b')'
+                    | b']'
+                    | b'}'
+            )
+        {
+            end += 1;
+        }
+        end
+    }
+}
+
+/// Mask URL passwords (`scheme://user:password@host`).
+fn scrub_url_passwords_in_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if let Some(rel) = text[i..].find("://") {
+            let scheme_end = i + rel + 3;
+            let rest = &text[scheme_end..];
+            if let Some(at) = rest.find('@') {
+                let authority = &rest[..at];
+                if let Some(colon) = authority.find(':') {
+                    out.push_str(&text[i..scheme_end + colon + 1]);
+                    out.push_str("[redacted]");
+                    i = scheme_end + at;
+                    continue;
+                }
+            }
+            out.push_str(&text[i..scheme_end]);
+            i = scheme_end;
+        } else {
+            out.push_str(&text[i..]);
+            break;
+        }
+    }
+    out
+}
+
+/// Replace secret values in free text with `[redacted]`: `Bearer …`,
+/// `Authorization: Bearer …`, quoted or separator (`=`/`:`) pairs for
+/// the known markers, bare keywords, and URL passwords. Longest-identifier
+/// lookalikes such as `token_count` are left alone.
+fn scrub_sensitive(text: &str) -> String {
+    let with_urls_masked = scrub_url_passwords_in_text(text);
+    let lower = with_urls_masked.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let mut out = String::with_capacity(with_urls_masked.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let mut best: Option<(usize, &'static str)> = None;
+        for marker in SCRUB_SENSITIVE_MARKERS {
+            let mut from = i;
+            while let Some(rel) = lower[from..].find(marker) {
+                let at = from + rel;
+                let boundary = at == 0 || !bytes[at - 1].is_ascii_alphanumeric();
+                if boundary {
+                    let better = match best {
+                        None => true,
+                        Some((best_at, best_marker)) => {
+                            at < best_at || (at == best_at && marker.len() > best_marker.len())
+                        }
+                    };
+                    if better {
+                        best = Some((at, marker));
+                    }
+                    break;
+                }
+                from = at + 1;
+            }
+        }
+        let Some((at, marker)) = best else {
+            out.push_str(&with_urls_masked[i..]);
+            break;
+        };
+        out.push_str(&with_urls_masked[i..at]);
+
+        let mut ident_end = at + marker.len();
+        while ident_end < bytes.len() && scrub_is_ident_byte(bytes[ident_end]) {
+            ident_end += 1;
+        }
+        let ident_is_exact = ident_end == at + marker.len();
+
+        let mut after = ident_end;
+        while after < bytes.len() && matches!(bytes[after], b' ' | b'\t' | b'"' | b'\'') {
+            after += 1;
+        }
+        let has_separator = after < bytes.len() && matches!(bytes[after], b':' | b'=');
+        let ident_lower = &lower[at..ident_end];
+        let secret_ident = ident_is_exact || scrub_is_secret_ident(ident_lower);
+        let bare_bearer = ident_lower == "bearer" && after > ident_end;
+        let bare_keyword =
+            secret_ident && after > ident_end && !has_separator && ident_lower != "bearer";
+
+        if secret_ident && (has_separator || bare_bearer || bare_keyword) {
+            let value_start_raw = if has_separator { after + 1 } else { ident_end };
+            let mut value_start = value_start_raw;
+            while value_start < bytes.len()
+                && matches!(bytes[value_start], b' ' | b'\t' | b'"' | b'\'')
+            {
+                value_start += 1;
+            }
+            out.push_str(&with_urls_masked[at..value_start]);
+            let quoted =
+                value_start > value_start_raw && matches!(bytes[value_start - 1], b'"' | b'\'');
+            let value_end = scrub_mask_value(&with_urls_masked, value_start);
+            let first_token = &lower[value_start..value_end.min(lower.len())];
+            let auth_scheme = ident_lower == "authorization"
+                && (first_token == "bearer" || first_token == "basic");
+            if quoted {
+                out.push_str("[redacted]");
+                if value_end < bytes.len() {
+                    out.push(bytes[value_end] as char);
+                }
+                i = (value_end + 1).min(bytes.len());
+            } else if auth_scheme {
+                out.push_str(&with_urls_masked[value_start..value_end]);
+                let mut second = value_end;
+                while second < bytes.len() && matches!(bytes[second], b' ' | b'\t') {
+                    second += 1;
+                }
+                out.push_str(&with_urls_masked[value_end..second]);
+                let second_end = scrub_mask_value(&with_urls_masked, second);
+                out.push_str("[redacted]");
+                i = second_end;
+            } else {
+                out.push_str("[redacted]");
+                i = value_end;
+            }
+            if i <= at {
+                i = at + marker.len();
+            }
+        } else {
+            out.push_str(&with_urls_masked[at..ident_end]);
+            i = ident_end;
+        }
+    }
+    out
 }
 
 pub struct SearchTool {
@@ -485,6 +1052,85 @@ mod tests {
         for allowed in ["93.184.216.34", "1.1.1.1", "2606:4700:4700::1111"] {
             let ip: IpAddr = allowed.parse().unwrap();
             assert!(!is_blocked_ip(ip), "{allowed} must be allowed");
+        }
+    }
+
+    #[test]
+    fn scrub_sensitive_masks_secret_shapes_and_spares_lookalikes() {
+        for (case, sentinel) in [
+            ("api_key=SENT", "SENT"),
+            ("apikey=SENT", "SENT"),
+            ("Bearer SENT", "SENT"),
+            ("password: SENT", "SENT"),
+            ("secret=SENT", "SENT"),
+            ("token=SENT", "SENT"),
+            ("AUTHORIZATION=Bearer SENT", "SENT"),
+            ("Authorization: Bearer SENT", "SENT"),
+            ("private_key=SENT", "SENT"),
+            ("access_token=SENT", "SENT"),
+            ("refresh_token=SENT", "SENT"),
+            ("master_key=SENT", "SENT"),
+            ("passphrase=SENT", "SENT"),
+            ("_execution_token=SENT", "SENT"),
+            ("execution_token: SENT", "SENT"),
+            ("\"password\": \"SENT\"", "SENT"),
+            ("https://user:SENT@example.com/x", "SENT"),
+        ] {
+            let scrubbed = scrub_sensitive(case);
+            assert!(!scrubbed.contains(sentinel), "{case} -> {scrubbed}");
+            assert!(scrubbed.contains("[redacted]"), "{case} -> {scrubbed}");
+        }
+        assert_eq!(scrub_sensitive("created project 42"), "created project 42");
+        assert_eq!(scrub_sensitive("token_count=42"), "token_count=42");
+        assert_eq!(scrub_sensitive("secrets of the sea"), "secrets of the sea");
+        for (case, sentinel) in [
+            ("accessToken=SENT", "SENT"),
+            ("api-key=SENT", "SENT"),
+            ("authorization_token=SENT", "SENT"),
+        ] {
+            let scrubbed = scrub_sensitive(case);
+            assert!(!scrubbed.contains(sentinel), "{case} -> {scrubbed}");
+        }
+    }
+
+    #[test]
+    fn strip_html_removes_tags_scripts_styles_and_decodes_entities() {
+        assert_eq!(strip_html("A <b>bold</b> result"), "A bold result");
+        assert_eq!(
+            strip_html("x &lt; y &amp; z &gt; w &quot;q&quot; &#39;s&#39; &#65;&#x42;"),
+            "x < y & z > w \"q\" 's' AB"
+        );
+        assert_eq!(strip_html("<script>alert(1)</script>keep"), "keep");
+        assert_eq!(strip_html("<style>.a{color:red}</style>keep"), "keep");
+        assert_eq!(strip_html("a<!-- comment -->b"), "ab");
+        assert_eq!(strip_html("unterminated <b"), "unterminated ");
+        // Single pass: &amp;lt; decodes to &lt;, not <.
+        assert_eq!(strip_html("&amp;lt;"), "&lt;");
+    }
+
+    #[test]
+    fn parse_searxng_base_url_accepts_only_clean_http_bases() {
+        for raw in [
+            "http://127.0.0.1:8888",
+            "https://example.com",
+            "https://example.com/searxng/",
+        ] {
+            assert!(parse_searxng_base_url(raw).is_ok(), "{raw}");
+        }
+        for raw in [
+            "ftp://example.com",
+            "http://user@example.com",
+            "http://user:pass@example.com",
+            "https://example.com/?q=1",
+            "https://example.com/#frag",
+            "",
+            "example.com",
+        ] {
+            assert_eq!(
+                parse_searxng_base_url(raw).unwrap_err(),
+                "searxng_invalid_config",
+                "{raw}"
+            );
         }
     }
 }

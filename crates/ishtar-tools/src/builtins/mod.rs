@@ -31,7 +31,10 @@ use ishtar_core::ports::{
 pub use memory::AuditedMemoryRemember;
 pub use task::UnavailableTaskStatusPort;
 pub use web::{
-    MAX_WEB_FETCH_BYTES, ReqwestWebFetcher, UnavailableWebSearchProvider, validate_public_url,
+    DEFAULT_SEARXNG_TIMEOUT_MS, MAX_SEARXNG_RESPONSE_BYTES, MAX_SEARXNG_SNIPPET_CHARS,
+    MAX_SEARXNG_TITLE_CHARS, MAX_SEARXNG_URL_CHARS, MAX_WEB_FETCH_BYTES, ReqwestWebFetcher,
+    SearXNGWebSearchProvider, UnavailableWebSearchProvider, parse_searxng_timeout_ms,
+    validate_public_url, web_search_provider_from_values,
 };
 
 /// Stable keys of the twelve built-in tools, in registry (key) order.

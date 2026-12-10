@@ -34,8 +34,8 @@ use ishtar_memory::{
 use ishtar_models::{OpenCodeGateway, OpenCodeGatewayConfig};
 use ishtar_orchestrator::TaskService;
 use ishtar_tools::{
-    AuditedMemoryRemember, ReqwestWebFetcher, ToolDeps, UnavailableWebSearchProvider,
-    build_registry, sync_registry,
+    AuditedMemoryRemember, ReqwestWebFetcher, ToolDeps, build_registry, sync_registry,
+    web_search_provider_from_values,
 };
 use sqlx::postgres::PgPoolOptions;
 
@@ -232,7 +232,13 @@ async fn main() -> anyhow::Result<()> {
             memory: tool_memory,
             memory_writer: tool_memory_writer,
             skills: Some(skill_resolver.clone()),
-            web_search: Arc::new(UnavailableWebSearchProvider),
+            // F2: opt-in self-hosted SearXNG when SEARXNG_BASE_URL is
+            // set (SEARXNG_TIMEOUT_MS positive integer, default
+            // 10000); absent/invalid stays honestly unavailable.
+            web_search: web_search_provider_from_values(
+                std::env::var("SEARXNG_BASE_URL").ok().as_deref(),
+                std::env::var("SEARXNG_TIMEOUT_MS").ok().as_deref(),
+            ),
             web_fetcher: Arc::new(ReqwestWebFetcher::new().map_err(|error| {
                 anyhow::anyhow!("failed to create the web fetch client: {error}")
             })?),
