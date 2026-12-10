@@ -15,6 +15,7 @@ pub mod improvement_repository;
 pub mod mcp_server_repository;
 pub mod memory;
 pub mod message_repository;
+pub mod metrics;
 pub mod model_gateway;
 pub mod plugin_repository;
 pub mod project_repository;
@@ -31,7 +32,9 @@ pub use approvals::{
 };
 pub use artifact_creator::{ArtifactCreator, CreatedArtifact};
 pub use artifact_repository::ArtifactRepository;
-pub use audit_repository::{AuditRepository, NewAuditRecord};
+pub use audit_repository::{
+    AuditLogRow, AuditMismatch, AuditRepository, AuditVerifyReport, NewAuditRecord,
+};
 pub use blob_store::{BlobError, BlobRef, BlobStore, MAX_BLOB_BYTES, PutBlobRequest};
 pub use config_version_repository::{
     ConfigRepoError, ConfigVersion, ConfigVersionRepository, ScheduleConfigRestore,
@@ -61,6 +64,7 @@ pub use memory::{
 pub use message_repository::{
     MessageRepository, MirroredMessage, MirroredPart, OpenUiPartUpdate, openui_parse_status,
 };
+pub use metrics::{DbMetrics, MetricsSource};
 pub use model_gateway::{
     CreateGatewaySession, GatewayError, GatewayEvent, GatewayEventKind, GatewayHealth,
     GatewayMessage, GatewayPrompt, GatewaySession, GatewaySkillRef, GenerateTextRequest,
@@ -70,7 +74,9 @@ pub use plugin_repository::{
     NewPlugin, NewPluginToolCall, Plugin, PluginRepository, PluginStatus, plugin_owner,
 };
 pub use project_repository::ProjectRepository;
-pub use readiness::{MemoryReadiness, Readiness, WorkerReadiness};
+pub use readiness::{
+    ArtifactReadiness, MemoryReadiness, OpenCodeReadiness, Readiness, WorkerReadiness,
+};
 pub use session_repository::SessionRepository;
 pub use skill_repository::{ResolvedSkills, SkillLookup, SkillRepoError, SkillRepository};
 pub use tool::{

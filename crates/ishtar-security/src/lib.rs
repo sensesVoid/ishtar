@@ -7,6 +7,9 @@
 //!   never render (no Debug/Display/Serialize of contents,
 //!   zeroized on drop) and the [`KeyringStore`] port.
 //! - [`redact`]: recursive secret scrubbing for logs/events/API.
+//! - [`audit`]: EXT-06 audit hash-chain verification primitives
+//!   (canonical JSON + sha256 chain + payload scrubbing), re-exported
+//!   from `ishtar_core::services::audit_chain`.
 //! - [`connections`]: [`CredentialService`] (encrypt/decrypt only
 //!   inside the service, secret + key rotation, retire check) and
 //!   [`ConnectionService`] (scrubbed config, encrypted secret
@@ -17,6 +20,7 @@
 //! prompts, or generated UI; API views expose `secret_configured`
 //! only.
 
+pub mod audit;
 pub mod connections;
 pub mod crypto;
 pub mod redact;

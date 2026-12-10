@@ -204,6 +204,38 @@ impl BlobStore for FsBlobStore {
         }
     }
 
+    /// EXT-06: the root exists (created if needed), is a directory
+    /// inside itself after canonicalisation, and accepts a probe
+    /// file create+remove. No blob contents are touched.
+    async fn check(&self) -> Result<(), BlobError> {
+        let root = self.canonical_root().await?;
+        let artifacts = root.join("artifacts");
+        tokio::fs::create_dir_all(&artifacts)
+            .await
+            .map_err(io_err)?;
+        let canonical = tokio::fs::canonicalize(&artifacts).await.map_err(io_err)?;
+        if !canonical.starts_with(&root) {
+            return Err(BlobError::InvalidPath(
+                "artifact root escapes the data directory".to_owned(),
+            ));
+        }
+        let probe = artifacts.join(format!(".readiness-probe-{}", Uuid::now_v7()));
+        let created = async {
+            let mut file = tokio::fs::File::create(&probe).await.map_err(io_err)?;
+            use tokio::io::AsyncWriteExt;
+            file.write_all(b"ok").await.map_err(io_err)?;
+            file.flush().await.map_err(io_err)?;
+            drop(file);
+            tokio::fs::remove_file(&probe).await.map_err(io_err)?;
+            Ok::<(), BlobError>(())
+        }
+        .await;
+        if created.is_err() {
+            let _ = tokio::fs::remove_file(&probe).await;
+        }
+        created
+    }
+
     async fn list_paths(&self) -> Result<Vec<String>, BlobError> {
         let root = self.canonical_root().await?;
         let artifacts_root = root.join("artifacts");

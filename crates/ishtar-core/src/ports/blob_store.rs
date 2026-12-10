@@ -80,4 +80,11 @@ pub trait BlobStore: Send + Sync {
     async fn exists(&self, storage_path: &str) -> bool {
         self.resolve(storage_path).await.is_ok()
     }
+    /// EXT-06 readiness probe: `Ok` when the store is usable for
+    /// writes. The default is optimistic for adapters without a
+    /// meaningful probe; the filesystem store overrides it with a
+    /// real create/remove check under its root.
+    async fn check(&self) -> Result<(), BlobError> {
+        Ok(())
+    }
 }

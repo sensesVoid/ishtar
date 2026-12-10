@@ -4,7 +4,10 @@ use std::sync::Arc;
 
 use anyhow::Context;
 use ishtar_agents::{AgentService, ImprovementService, MemorySkillResolver};
-use ishtar_api::{AppState, CompositeReadiness, init_tracing, router};
+use ishtar_api::{
+    AppState, ArtifactReadinessAdapter, CompositeReadiness, OpenCodeReadinessAdapter, init_tracing,
+    router,
+};
 use ishtar_artifacts::{ArtifactService, FsBlobStore};
 use ishtar_core::config::{Environment, Settings};
 use ishtar_core::permission::InstancePolicy;
@@ -19,7 +22,7 @@ use ishtar_database::{
     PgAgentRepository, PgApprovalRepository, PgApprovalTaskPort, PgArtifactRepository,
     PgAuditRepository, PgConfigVersionRepository, PgConnectionRepository, PgCredentialRepository,
     PgExecutionRepository, PgImprovementRepository, PgMcpServerRepository, PgMemoryAdminRepository,
-    PgMemoryRetrievalRepository, PgMemoryScopeRepository, PgMessageRepository,
+    PgMemoryRetrievalRepository, PgMemoryScopeRepository, PgMessageRepository, PgMetricsRepository,
     PgPermissionRepository, PgPluginRepository, PgProjectRepository, PgReadiness,
     PgSessionRepository, PgTaskRepository, PgTaskStatusPort, PgToolCallRepository,
     PgToolRepository, migrate,
@@ -133,12 +136,28 @@ async fn main() -> anyhow::Result<()> {
     // MEM-06: Postgres gates /ready; the memory adapter is reported
     // alongside it (degraded memory -> overall "degraded", never
     // "unavailable", because chat keeps working without recall).
-    let readiness: Arc<dyn Readiness> = match &memory_sidecar {
-        Some((_, adapter, _, _)) => Arc::new(CompositeReadiness::with_memory(
-            Arc::new(PgReadiness::new(pool.clone())),
-            adapter.clone(),
-        )),
-        None => Arc::new(PgReadiness::new(pool.clone())),
+    // EXT-06: OpenCode health and the artifact store are reported
+    // alongside (degraded -> overall "degraded", still 200).
+    let readiness: Arc<dyn Readiness> = {
+        let opencode_adapter: Arc<dyn Readiness> =
+            Arc::new(OpenCodeReadinessAdapter::new(gateway.clone()));
+        let artifact_adapter: Arc<dyn Readiness> =
+            Arc::new(ArtifactReadinessAdapter::new(artifacts.clone()));
+        match &memory_sidecar {
+            Some((_, adapter, _, _)) => Arc::new(
+                CompositeReadiness::with_memory(
+                    Arc::new(PgReadiness::new(pool.clone())),
+                    adapter.clone(),
+                )
+                .with_opencode(opencode_adapter)
+                .with_artifact(artifact_adapter),
+            ),
+            None => Arc::new(
+                CompositeReadiness::new(Arc::new(PgReadiness::new(pool.clone())), None)
+                    .with_opencode(opencode_adapter)
+                    .with_artifact(artifact_adapter),
+            ),
+        }
     };
 
     // EXT-01 additionally holds the gateway for proposal generation
@@ -157,7 +176,9 @@ async fn main() -> anyhow::Result<()> {
     )
     // GUI-04: dispatched generative actions write audit_logs rows
     // plus the openui.action event in one transaction.
-    .with_audit_repository(Arc::new(PgAuditRepository::new(pool.clone(), bus.clone())));
+    .with_audit_repository(Arc::new(PgAuditRepository::new(pool.clone(), bus.clone())))
+    // EXT-06: database aggregates behind GET /api/v1/metrics.
+    .with_metrics_source(Arc::new(PgMetricsRepository::new(pool.clone())));
 
     // AGT-01: versioned agents over Postgres; skill references resolve
     // through the sidecar-backed resolver. Without a memory port the

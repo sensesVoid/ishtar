@@ -128,20 +128,17 @@ impl MemoryAdminRepository for PgMemoryAdminRepository {
         .await
         .map_err(db_err)?;
 
-        sqlx::query(
-            "INSERT INTO audit_logs (id, actor_type, actor_id, action, target_type, target_id, payload) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7)",
+        // EXT-06: chained append (advisory lock + hash, scrubbed).
+        crate::audit_repository::append_audit_log(
+            &mut tx,
+            &write.audit.actor_type,
+            write.audit.actor_id.as_deref(),
+            &write.audit.action,
+            &write.audit.target_type,
+            write.audit.target_id.as_deref(),
+            &write.audit.payload,
         )
-        .bind(Uuid::now_v7())
-        .bind(&write.audit.actor_type)
-        .bind(&write.audit.actor_id)
-        .bind(&write.audit.action)
-        .bind(&write.audit.target_type)
-        .bind(&write.audit.target_id)
-        .bind(&write.audit.payload)
-        .execute(&mut *tx)
-        .await
-        .map_err(db_err)?;
+        .await?;
 
         let event_row = NewEventRow {
             id: Uuid::now_v7(),

@@ -132,7 +132,8 @@ async fn migration_tail_is_20_and_mcp_schema_exists(pool: PgPool) {
         .fetch_one(&pool)
         .await
         .unwrap();
-    assert_eq!(max, 20);
+    // EXT-06 added 0021_audit_chain after EXT-03's tail.
+    assert_eq!(max, 21);
     let table: Option<String> =
         sqlx::query_scalar("SELECT to_regclass('public.mcp_servers')::text")
             .fetch_one(&pool)

@@ -123,68 +123,89 @@ pub fn normalize_actor(raw: Option<&str>) -> String {
     trimmed.chars().take(120).collect()
 }
 
-fn is_secret_ref_key(lower: &str) -> bool {
-    lower == "secret_ref"
-        || lower == "secret_refs"
-        || lower.ends_with("_secret_ref")
-        || lower.ends_with("_secret_refs")
+/// Normalize a key for secret matching (EXT-06 re-review finding 1):
+/// lowercase, with camelCase word boundaries flattened and every
+/// `-`, `_`, space, and other separator dropped, so `x-api-key`,
+/// `api key`, `x_api_key`, `ApiKey`, and `api_key` all normalize to
+/// the same form (`xapikey` / `apikey`) and match identically.
+/// Matching happens in this normalized space; lookalikes keep their
+/// normalized spelling too (`max_tokens`/`maxTokens` → `maxtokens`,
+/// `token_count`/`tokenCount` → `tokencount`), which never collide
+/// with the secret markers below.
+pub fn normalize_secret_key(key: &str) -> String {
+    key.trim()
+        .chars()
+        .flat_map(char::to_lowercase)
+        .filter(|ch| ch.is_alphanumeric())
+        .collect()
 }
 
-/// True when a JSON object key names a secret value (case-insensitive).
-/// Mirrors the predicate in migration `0017_config_versions.sql` used
-/// for backfill scrubbing. `secret_ref`/`secret_refs` references are
-/// explicitly preserved, as are lookalikes such as `max_tokens`.
+fn is_secret_ref_key_normalized(normalized: &str) -> bool {
+    normalized == "secretref"
+        || normalized == "secretrefs"
+        || normalized.ends_with("secretref")
+        || normalized.ends_with("secretrefs")
+}
+
+/// True when a JSON object key names a secret value. Matching is
+/// done on the [`normalize_secret_key`] form, so snake_case,
+/// hyphenated, spaced, and camelCase spellings (`x-api-key`,
+/// `api key`, `accessToken`, `executionToken`, `passphrase`, …)
+/// match exactly like `api_key`/`access_token`. Superset of the
+/// predicate in migration `0017_config_versions.sql` (which only
+/// sees the snake_case spellings written back then).
+/// `secret_ref`/`secret_refs` references are explicitly preserved,
+/// as are lookalikes such as `max_tokens` and `token_count`.
 pub fn is_secret_config_key(key: &str) -> bool {
-    let lower = key.trim().to_ascii_lowercase();
-    if lower.is_empty() || is_secret_ref_key(&lower) {
+    let normalized = normalize_secret_key(key);
+    if normalized.is_empty() || is_secret_ref_key_normalized(&normalized) {
         return false;
     }
     const EXACT: &[&str] = &[
-        "_execution_token",
-        "execution_token",
+        "executiontoken",
         "password",
         "passwd",
         "pwd",
         "secret",
-        "api_key",
         "apikey",
         "authorization",
-        "auth_token",
-        "access_token",
-        "refresh_token",
-        "id_token",
-        "client_secret",
-        "private_key",
-        "connection_string",
-        "database_url",
-        "db_url",
+        "authtoken",
+        "accesstoken",
+        "refreshtoken",
+        "idtoken",
+        "clientsecret",
+        "privatekey",
+        "connectionstring",
+        "databaseurl",
+        "dburl",
         "credential",
         "credentials",
         "bearer",
-        "bearer_token",
+        "bearertoken",
         "token",
+        "passphrase",
     ];
-    if EXACT.contains(&lower.as_str()) || lower.ends_with("_token") {
+    if EXACT.contains(&normalized.as_str()) || normalized.ends_with("token") {
         return true;
     }
     const CONTAINS: &[&str] = &[
         "password",
         "passwd",
-        "api_key",
         "apikey",
         "secret",
         "credential",
         "authorization",
-        "private_key",
-        "access_token",
-        "refresh_token",
-        "client_secret",
-        "connection_string",
-        "database_url",
-        "execution_token",
-        "bearer_token",
+        "privatekey",
+        "accesstoken",
+        "refreshtoken",
+        "clientsecret",
+        "connectionstring",
+        "databaseurl",
+        "executiontoken",
+        "bearertoken",
+        "passphrase",
     ];
-    CONTAINS.iter().any(|marker| lower.contains(marker))
+    CONTAINS.iter().any(|marker| normalized.contains(marker))
 }
 
 /// Recursively remove secret-valued keys from a JSON value. Values
@@ -596,6 +617,45 @@ mod tests {
         assert!(!is_secret_config_key("max_tokens"));
         assert!(!is_secret_config_key("token_count"));
         assert!(!is_secret_config_key("theme"));
+    }
+
+    #[test]
+    fn secret_key_matching_covers_hyphenated_camelcase_and_spaced_variants() {
+        // EXT-06 re-review finding 1: hyphenated, camelCase, and
+        // space-separated spellings of the same secret keys must
+        // match exactly like snake_case, without weakening the
+        // lookalike preservations above.
+        for key in [
+            "x-api-key",
+            "X-API-KEY",
+            "api-key",
+            "api key",
+            "x_api_key",
+            "accessToken",
+            "AccessToken",
+            "executionToken",
+            "privateKey",
+            "bearerToken",
+            "refreshToken",
+            "clientSecret",
+            "passphrase",
+            "Passphrase",
+        ] {
+            assert!(is_secret_config_key(key), "{key} must be a secret key");
+        }
+        for key in [
+            "secret_ref",
+            "secret_refs",
+            "secretRef",
+            "connections_secret_refs",
+            "max_tokens",
+            "maxTokens",
+            "token_count",
+            "tokenCount",
+            "theme",
+        ] {
+            assert!(!is_secret_config_key(key), "{key} must not be a secret key");
+        }
     }
 
     #[test]

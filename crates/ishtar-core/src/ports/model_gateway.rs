@@ -6,6 +6,8 @@
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
+
+use crate::metrics::RequestMetricsSnapshot;
 use serde_json::{Value, json};
 use tokio::sync::broadcast;
 use uuid::Uuid;
@@ -315,6 +317,14 @@ pub trait ModelGateway: Send + Sync {
         entries: Vec<InstructionEntry>,
     ) -> Result<(), GatewayError>;
     fn subscribe(&self) -> broadcast::Receiver<GatewayEvent>;
+
+    /// EXT-06: cumulative request counters for `GET /api/v1/metrics`,
+    /// when the adapter records them (the pinned OpenCode adapter
+    /// does). `None` for adapters/fakes that do not; the metrics
+    /// endpoint then omits the OpenCode series instead of faking them.
+    fn opencode_metrics(&self) -> Option<RequestMetricsSnapshot> {
+        None
+    }
 }
 
 #[cfg(test)]

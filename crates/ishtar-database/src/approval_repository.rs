@@ -166,19 +166,18 @@ impl PgApprovalRepository {
         actor_id: Option<String>,
         payload: Value,
     ) -> Result<(), RepoError> {
-        sqlx::query(
-            "INSERT INTO audit_logs (id, actor_type, actor_id, action, target_type, target_id, payload) \
-             VALUES ($1, $2, $3, $4, 'approval', $5, $6)",
+        // EXT-06: chained append (advisory lock + hash) with the
+        // payload scrubbed again inside the helper.
+        crate::audit_repository::append_audit_log(
+            tx,
+            actor_type,
+            actor_id.as_deref(),
+            action,
+            "approval",
+            Some(&approval_id.to_string()),
+            &scrub_execution_token(&payload),
         )
-        .bind(Uuid::now_v7())
-        .bind(actor_type)
-        .bind(actor_id)
-        .bind(action)
-        .bind(approval_id.to_string())
-        .bind(scrub_execution_token(&payload))
-        .execute(&mut **tx)
-        .await
-        .map_err(db_err)?;
+        .await?;
         Ok(())
     }
 }

@@ -67,6 +67,48 @@ impl WorkerReadiness {
     }
 }
 
+/// Health of the artifact blob store as reported by `GET /api/v1/ready`
+/// (EXT-06): `Ok` when the store root is present and writable,
+/// otherwise `Degraded`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ArtifactReadiness {
+    /// The artifact store answered its probe.
+    Ok,
+    /// The artifact store is unavailable/unwritable.
+    Degraded,
+}
+
+impl ArtifactReadiness {
+    /// Stable wire label used in the `/ready` response.
+    pub fn label(&self) -> &'static str {
+        match self {
+            ArtifactReadiness::Ok => "ok",
+            ArtifactReadiness::Degraded => "degraded",
+        }
+    }
+}
+
+/// Health of the pinned OpenCode server as reported by
+/// `GET /api/v1/ready` (EXT-06): `Ok` when its health endpoint
+/// answers, otherwise `Degraded`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OpenCodeReadiness {
+    /// The OpenCode server answered.
+    Ok,
+    /// The OpenCode server did not answer (unreachable/timeout/error).
+    Degraded,
+}
+
+impl OpenCodeReadiness {
+    /// Stable wire label used in the `/ready` response.
+    pub fn label(&self) -> &'static str {
+        match self {
+            OpenCodeReadiness::Ok => "ok",
+            OpenCodeReadiness::Degraded => "degraded",
+        }
+    }
+}
+
 /// Dependency health check. Implementations must return promptly; the caller
 /// enforces the timeout.
 #[async_trait::async_trait]
@@ -86,6 +128,22 @@ pub trait Readiness: Send + Sync {
     /// is wired behind this check; the `/ready` route then omits the
     /// worker field exactly as before AUT-02.
     async fn worker_status(&self) -> Option<WorkerReadiness> {
+        None
+    }
+
+    /// Artifact-store health for reporting (EXT-06), when this
+    /// readiness source knows about one. `None` (the default) means no
+    /// artifact component is wired behind this check; the `/ready`
+    /// route then omits the `artifact_store` field.
+    async fn artifact_status(&self) -> Option<ArtifactReadiness> {
+        None
+    }
+
+    /// OpenCode-server health for reporting (EXT-06), when this
+    /// readiness source knows about one. `None` (the default) means no
+    /// OpenCode component is wired behind this check; the `/ready`
+    /// route then omits the `opencode` field.
+    async fn opencode_status(&self) -> Option<OpenCodeReadiness> {
         None
     }
 }
