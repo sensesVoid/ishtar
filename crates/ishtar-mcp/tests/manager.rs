@@ -126,13 +126,13 @@ fn tool_ctx(agent_id: Uuid, task_id: Uuid, execution_id: Uuid) -> ToolContext {
 // ======================= real-Postgres lifecycle =======================
 
 #[sqlx::test]
-async fn migration_tail_is_18_and_mcp_schema_exists(pool: PgPool) {
+async fn migration_tail_is_19_and_mcp_schema_exists(pool: PgPool) {
     MIGRATOR.run(&pool).await.unwrap();
     let max: i64 = sqlx::query_scalar("SELECT MAX(version) FROM _sqlx_migrations")
         .fetch_one(&pool)
         .await
         .unwrap();
-    assert_eq!(max, 18);
+    assert_eq!(max, 19);
     let table: Option<String> =
         sqlx::query_scalar("SELECT to_regclass('public.mcp_servers')::text")
             .fetch_one(&pool)

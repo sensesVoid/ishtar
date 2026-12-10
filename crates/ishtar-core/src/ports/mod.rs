@@ -15,6 +15,7 @@ pub mod mcp_server_repository;
 pub mod memory;
 pub mod message_repository;
 pub mod model_gateway;
+pub mod plugin_repository;
 pub mod project_repository;
 pub mod readiness;
 pub mod session_repository;
@@ -59,6 +60,9 @@ pub use model_gateway::{
     CreateGatewaySession, GatewayError, GatewayEvent, GatewayEventKind, GatewayHealth,
     GatewayMessage, GatewayPrompt, GatewaySession, GatewaySkillRef, GenerateTextRequest,
     InstructionEntry, ModelGateway, ModelRef, ModelSummary, PromptReceipt, ProviderSummary,
+};
+pub use plugin_repository::{
+    NewPlugin, NewPluginToolCall, Plugin, PluginRepository, PluginStatus, plugin_owner,
 };
 pub use project_repository::ProjectRepository;
 pub use readiness::{MemoryReadiness, Readiness, WorkerReadiness};

@@ -24,6 +24,7 @@ ishtar-mcp = { path = "../../crates/ishtar-mcp" }
 ishtar-memory = { path = "../../crates/ishtar-memory" }
 ishtar-models = { path = "../../crates/ishtar-models" }
 ishtar-orchestrator = { path = "../../crates/ishtar-orchestrator" }
+ishtar-plugins = { path = "../../crates/ishtar-plugins" }
 ishtar-protocol = { path = "../../crates/ishtar-protocol" }
 ishtar-scheduler = { path = "../../crates/ishtar-scheduler" }
 ishtar-tools = { path = "../../crates/ishtar-tools" }
