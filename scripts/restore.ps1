@@ -14,10 +14,17 @@
          BEFORE any deletion or database change.
       2. Require the API+worker stopped (-RequireStopped; or the
          documented -AllowRunning -MaintenanceConfirm risk path).
-      3. Wipe/create target dirs (-Wipe required for non-empty
+      3. Preflight BEFORE any wipe: resolve and validate the
+         PostgreSQL tool path (explicit -Container wins and is
+         validated incl. in-container pg_restore/psql; otherwise
+         local psql+pg_restore must exist), and when the API will
+         start (-RunMigrations or smoke) validate the server binary,
+         Mem_Gods sidecar, and smoke script. Any failure throws with
+         targets and database untouched.
+      4. Wipe/create target dirs (-Wipe required for non-empty
          targets), drop+recreate the target database, pg_restore the
          custom-format dump, copy data-dir/ and mem-gods-db-root/.
-      4. Optionally start the API (-RunMigrations): migrations run to
+      5. Optionally start the API (-RunMigrations): migrations run to
          the current/latest schema and the recorded schema_version is
          verified afterwards (restoring an older backup with a newer
          binary migrates FORWARD past the recording and fails the
@@ -25,7 +32,7 @@
          version). Starting the API also runs restart recovery:
          WAITING_APPROVAL tasks get their pending approvals expired
          (approval_expired), never left actionable.
-      5. Smoke (-Smoke, default; -SkipSmoke to skip) runs
+      6. Smoke (-Smoke, default; -SkipSmoke to skip) runs
          scripts/smoke-restore.ps1 against the started API.
 
     Safety: -ScratchOnly is the default. Targets must sit under
@@ -36,8 +43,9 @@
     kills processes it did not start and never prints the database
     URL or auth token.
 
-    PostgreSQL tools: local psql/pg_restore when present, otherwise
-    -Container <postgres:16 container> via docker exec/docker cp.
+    PostgreSQL tools: explicit -Container <postgres:16 container>
+    (validated in preflight, run via docker exec/docker cp) wins;
+    otherwise local psql+pg_restore are required.
 
     Exit behaviour: throws on failure (non-zero when run via -File);
     never calls `exit` so it is safe to invoke with `&` from a drill.
@@ -300,6 +308,37 @@ Write-Host "manifest verified: version=1 schema_version=$($manifest.schema_versi
 # --- 2. stopped check ---------------------------------------------------------
 if ($RequireStopped) { Assert-Stopped -Port $ApiPort }
 
+# --- 2b. preflight: tools/container/server/smoke BEFORE any wipe ----------------
+$needApi = $RunMigrations -or $doSmoke
+if (-not [string]::IsNullOrWhiteSpace($Container)) {
+    # Explicit -Container wins (even when local tools exist) and is
+    # validated now — no silent fallback after destructive steps.
+    if (-not (Get-Command docker -ErrorAction SilentlyContinue)) { throw 'docker is required when -Container is used (preflight)' }
+    docker inspect $Container *> $null
+    if ($LASTEXITCODE -ne 0) { throw "container '$Container' not found (preflight)" }
+    $null = docker exec $Container pg_restore --version 2>&1
+    if ($LASTEXITCODE -ne 0) { throw "container '$Container' has no working pg_restore (preflight)" }
+    $null = docker exec $Container psql --version 2>&1
+    if ($LASTEXITCODE -ne 0) { throw "container '$Container' has no working psql (preflight)" }
+    $script:UseContainer = $true
+    $script:Container = $Container
+} else {
+    $hasLocal = (Get-Command psql -ErrorAction SilentlyContinue) -and (Get-Command pg_restore -ErrorAction SilentlyContinue)
+    if (-not $hasLocal) {
+        throw 'psql/pg_restore not found on PATH and no -Container given (preflight); install PostgreSQL tools or pass -Container <postgres container>'
+    }
+    $script:UseContainer = $false
+    $script:Container = ''
+}
+if ($needApi) {
+    if ([string]::IsNullOrWhiteSpace($ServerExe)) { $ServerExe = Join-Path $repoRoot 'target\debug\ishtar-server.exe' }
+    if (-not (Test-Path $ServerExe)) { throw "server binary not found at $ServerExe (preflight); build first: cargo build -p ishtar-server" }
+    if ([string]::IsNullOrWhiteSpace($MemGodsSidecar)) { $MemGodsSidecar = Join-Path $repoRoot 'integrations\mem-gods\sidecar.py' }
+    if (-not (Test-Path $MemGodsSidecar)) { throw "Mem_Gods sidecar not found at $MemGodsSidecar (preflight)" }
+    if ($doSmoke -and -not (Test-Path $smokePs1)) { throw "smoke script not found: $smokePs1 (preflight)" }
+}
+Write-Host "preflight ok: pg-tools=$(if ($script:UseContainer) { "container $Container" } else { 'local' }) api=$(if ($needApi) { 'required+present' } else { 'not required' })"
+
 # --- 3. wipe/create targets -----------------------------------------------------
 foreach ($pair in @(@($dataCanon, 'DataDir'), @($memCanon, 'MemGodsRoot'))) {
     $target = $pair[0]; $label = $pair[1]
@@ -320,18 +359,8 @@ foreach ($pair in @(@($dataCanon, 'DataDir'), @($memCanon, 'MemGodsRoot'))) {
 }
 
 # --- 4. database drop/create + pg_restore ---------------------------------------
-$hasLocal = (Get-Command psql -ErrorAction SilentlyContinue) -and (Get-Command pg_restore -ErrorAction SilentlyContinue)
-$script:UseContainer = $false
-$script:Container = $Container
-if (-not $hasLocal) {
-    if ([string]::IsNullOrWhiteSpace($Container)) {
-        throw 'psql/pg_restore not found on PATH; pass -Container <postgres container> to run them via docker'
-    }
-    if (-not (Get-Command docker -ErrorAction SilentlyContinue)) { throw 'docker is required when -Container is used' }
-    docker inspect $Container *> $null
-    if ($LASTEXITCODE -ne 0) { throw "container '$Container' not found" }
-    $script:UseContainer = $true
-}
+# Tool mode was resolved and validated in the preflight (step 2b):
+# $script:UseContainer / $script:Container are authoritative here.
 
 $null = Invoke-AdminPsql -Sql "DROP DATABASE IF EXISTS `"$($pg.Db)`" WITH (FORCE)"
 $null = Invoke-AdminPsql -Sql "CREATE DATABASE `"$($pg.Db)`""

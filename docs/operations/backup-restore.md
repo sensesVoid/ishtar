@@ -96,10 +96,16 @@ Fail-closed order inside `restore.ps1`:
    extra file throws **before** any deletion or DB change
    (proven by the drill's tamper case).
 2. Verify API+worker stopped (`-RequireStopped`).
-3. Wipe/create targets (`-Wipe` required to replace non-empty
+3. **Preflight, still before any wipe:** validate the PostgreSQL
+   tool path (explicit `-Container` wins and is checked incl.
+   in-container `pg_restore`/`psql`; otherwise local `psql` +
+   `pg_restore` must exist) and, when the API will start, the server
+   binary, Mem_Gods sidecar, and smoke script. Failures leave
+   targets and database untouched (drill cases I-1A/B/C).
+4. Wipe/create targets (`-Wipe` required to replace non-empty
    targets), `DROP DATABASE … WITH (FORCE)` + `CREATE DATABASE`,
    `pg_restore`, copy both trees from the same manifest.
-4. `-RunMigrations`: start the API once with migrations enabled.
+5. `-RunMigrations`: start the API once with migrations enabled.
    SQLx migrates to the binary's latest schema; restore then verifies
    `_sqlx_migrations` max equals the **recorded** `schema_version`.
    Restoring an older backup with a newer binary therefore fails the
@@ -110,7 +116,7 @@ Fail-closed order inside `restore.ps1`:
    `WAITING_APPROVAL` have their pending approvals force-expired and
    fail `approval_expired` (retryable) — a pending approval never
    survives a restore as actionable.
-5. Smoke (default; `-SkipSmoke` to skip) runs
+6. Smoke (default; `-SkipSmoke` to skip) runs
    `scripts/smoke-restore.ps1`: health, ready, audit-chain verify,
    projects, SSE event replay (`/api/v1/events?after=0`), memory
    recall, schedule run-now, artifact download.

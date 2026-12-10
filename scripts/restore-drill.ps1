@@ -300,7 +300,8 @@ try {
     $scheduleId = $schedule.Json.id
     # Force due-in-the-past so the restored schedule fires on worker start.
     Invoke-Psql "UPDATE scheduled_jobs SET next_run_at = now() - interval '1 minute' WHERE id = '$scheduleId'" | Out-Null
-    Write-Host "  seeded schedule $scheduleId (agent $agentId, forced due)"
+    $seededNextRunAt = Invoke-Psql "SELECT next_run_at::text FROM scheduled_jobs WHERE id = '$scheduleId'"
+    Write-Host "  seeded schedule $scheduleId (agent $agentId, forced due at $seededNextRunAt)"
 
     # Pending approval on a WAITING_APPROVAL task (restart must expire it).
     $approvalTaskId = [Guid]::NewGuid().ToString()
@@ -381,6 +382,75 @@ try {
     Assert-Equal 'tampered restore left DB untouched (project still there)' $projectsBefore `
         (Invoke-Psql "SELECT count(*) FROM projects WHERE id = '$projectId'")
 
+    # --- I-1: preflight failures must happen BEFORE any wipe --------------
+    # Each case targets fresh sentinel dirs; a correct restore.ps1 throws
+    # during preflight (container/tools/server), leaving sentinels + DB
+    # row untouched. A restore that checks tools only after wiping fails
+    # the KEEP assertions (this is the RED for the preflight fix).
+    $hasLocalPgTools = (Get-Command psql -ErrorAction SilentlyContinue) -and (Get-Command pg_restore -ErrorAction SilentlyContinue)
+
+    # Case A: invalid container (explicit -Container must be validated).
+    $pfAData = Join-Path $scratchRoot 'pf-a-data'
+    $pfAMem = Join-Path $scratchRoot 'pf-a-mem'
+    New-Item -ItemType Directory -Force -Path $pfAData, $pfAMem | Out-Null
+    Set-Content -Path (Join-Path $pfAData 'KEEP.txt') -Value 'pf-a' -Encoding ASCII
+    Set-Content -Path (Join-Path $pfAMem 'KEEP.txt') -Value 'pf-a' -Encoding ASCII
+    $pfAFailed = $false
+    try {
+        & $restorePs1 -BackupDir $backupDir -DatabaseUrl $databaseUrl `
+            -DataDir $pfAData -MemGodsRoot $pfAMem `
+            -ScratchRoot (Join-Path $env:TEMP 'opencode') -Wipe -RequireStopped -RunMigrations `
+            -Container 'ishtar_ext07_no_such_container' -ApiPort $ApiPort -AuthToken $Token -SkipSmoke
+    } catch { $pfAFailed = $true }
+    Assert-True $pfAFailed 'I-1A invalid container: restore fails'
+    Assert-True (Test-Path (Join-Path $pfAData 'KEEP.txt')) 'I-1A invalid container: data target untouched (no wipe)'
+    Assert-True (Test-Path (Join-Path $pfAMem 'KEEP.txt')) 'I-1A invalid container: mem target untouched (no wipe)'
+    Assert-Equal 'I-1A invalid container: DB untouched' $projectsBefore `
+        (Invoke-Psql "SELECT count(*) FROM projects WHERE id = '$projectId'")
+
+    # Case B: no PG tools (no -Container and none on PATH on this host).
+    if (-not $hasLocalPgTools) {
+        $pfBData = Join-Path $scratchRoot 'pf-b-data'
+        $pfBMem = Join-Path $scratchRoot 'pf-b-mem'
+        New-Item -ItemType Directory -Force -Path $pfBData, $pfBMem | Out-Null
+        Set-Content -Path (Join-Path $pfBData 'KEEP.txt') -Value 'pf-b' -Encoding ASCII
+        Set-Content -Path (Join-Path $pfBMem 'KEEP.txt') -Value 'pf-b' -Encoding ASCII
+        $pfBFailed = $false
+        try {
+            & $restorePs1 -BackupDir $backupDir -DatabaseUrl $databaseUrl `
+                -DataDir $pfBData -MemGodsRoot $pfBMem `
+                -ScratchRoot (Join-Path $env:TEMP 'opencode') -Wipe -RequireStopped -RunMigrations `
+                -ApiPort $ApiPort -AuthToken $Token -SkipSmoke
+        } catch { $pfBFailed = $true }
+        Assert-True $pfBFailed 'I-1B no PG tools: restore fails'
+        Assert-True (Test-Path (Join-Path $pfBData 'KEEP.txt')) 'I-1B no PG tools: data target untouched (no wipe)'
+        Assert-True (Test-Path (Join-Path $pfBMem 'KEEP.txt')) 'I-1B no PG tools: mem target untouched (no wipe)'
+        Assert-Equal 'I-1B no PG tools: DB untouched' $projectsBefore `
+            (Invoke-Psql "SELECT count(*) FROM projects WHERE id = '$projectId'")
+    } else {
+        Write-Host '  skip: I-1B no-tools case (local psql/pg_restore present on this host)'
+    }
+
+    # Case C: missing server binary (API needed for migrations/smoke).
+    $pfCData = Join-Path $scratchRoot 'pf-c-data'
+    $pfCMem = Join-Path $scratchRoot 'pf-c-mem'
+    New-Item -ItemType Directory -Force -Path $pfCData, $pfCMem | Out-Null
+    Set-Content -Path (Join-Path $pfCData 'KEEP.txt') -Value 'pf-c' -Encoding ASCII
+    Set-Content -Path (Join-Path $pfCMem 'KEEP.txt') -Value 'pf-c' -Encoding ASCII
+    $pfCFailed = $false
+    try {
+        & $restorePs1 -BackupDir $backupDir -DatabaseUrl $databaseUrl `
+            -DataDir $pfCData -MemGodsRoot $pfCMem `
+            -ScratchRoot (Join-Path $env:TEMP 'opencode') -Wipe -RequireStopped -RunMigrations `
+            -Container $ContainerName -ServerExe (Join-Path $scratchRoot 'no-such-server.exe') `
+            -ApiPort $ApiPort -AuthToken $Token -SkipSmoke
+    } catch { $pfCFailed = $true }
+    Assert-True $pfCFailed 'I-1C missing server binary: restore fails'
+    Assert-True (Test-Path (Join-Path $pfCData 'KEEP.txt')) 'I-1C missing server binary: data target untouched (no wipe)'
+    Assert-True (Test-Path (Join-Path $pfCMem 'KEEP.txt')) 'I-1C missing server binary: mem target untouched (no wipe)'
+    Assert-Equal 'I-1C missing server binary: DB untouched' $projectsBefore `
+        (Invoke-Psql "SELECT count(*) FROM projects WHERE id = '$projectId'")
+
     # --- wipe source, restore into fresh targets -------------------------
     Invoke-Psql "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = '$DatabaseName' AND pid <> pg_backend_pid()" | Out-Null
     Invoke-Psql "DROP DATABASE $DatabaseName" -TargetDb 'postgres'
@@ -425,13 +495,33 @@ try {
     Write-Host "  ok: standalone smoke-restore.ps1 passed"
     Stop-Owned -PidToStop $api2.Proc.Id -ExpectedName 'ishtar-server'
 
-    # --- restored schedule fires under the worker -------------------------
+    # --- I-2: restored schedule fires under the worker (non-vacuous) -----
+    # The smokes above already created MANUAL runs (run-now: scheduled_for
+    # = invocation time, task key contains ':manual:', next_run_at
+    # untouched), so a bare "job_runs >= 1" assert would pass without any
+    # scheduler firing. Require instead: a NEW run whose scheduled_for is
+    # exactly the seeded due occurrence, a non-manual task behind it,
+    # total count increased, and next_run_at advanced — all only possible
+    # via the worker's scheduler claim.
+    $runsBefore = [int](Invoke-Psql "SELECT count(*) FROM job_runs WHERE job_id = '$scheduleId'")
+    $manualBefore = [int](Invoke-Psql "SELECT count(*) FROM job_runs r JOIN tasks t ON t.id = r.task_id WHERE r.job_id = '$scheduleId' AND t.idempotency_key LIKE '%:manual:%'")
+    $schedRunsBefore = [int](Invoke-Psql "SELECT count(*) FROM job_runs WHERE job_id = '$scheduleId' AND scheduled_for = '$seededNextRunAt'::timestamptz")
+    Assert-True ($manualBefore -ge 1) 'I-2 manual smoke runs exist pre-worker (vacuity trap armed)' "manual=$manualBefore total=$runsBefore"
+    Assert-Equal 'I-2 no scheduled-occurrence run before worker' '0' "$schedRunsBefore"
+
     Set-ScratchEnv -DataDir $rstData -MemRoot $rstMem
     $worker = Start-Owned -Exe $workerExe -Tag 'worker-rst' -ExpectedName 'ishtar-worker'
-    Wait-Until 'restored schedule fired (job_runs row with task)' -TimeoutSec 120 -Condition {
-        [int](Invoke-Psql "SELECT count(*) FROM job_runs WHERE job_id = '$scheduleId' AND task_id IS NOT NULL") -ge 1
+    Wait-Until 'scheduled occurrence fired (run at seeded next_run_at)' -TimeoutSec 120 -Condition {
+        [int](Invoke-Psql "SELECT count(*) FROM job_runs WHERE job_id = '$scheduleId' AND scheduled_for = '$seededNextRunAt'::timestamptz AND task_id IS NOT NULL") -ge 1
     }
     Stop-Owned -PidToStop $worker.Proc.Id -ExpectedName 'ishtar-worker'
+
+    $runsAfter = [int](Invoke-Psql "SELECT count(*) FROM job_runs WHERE job_id = '$scheduleId'")
+    Assert-True ($runsAfter -gt $runsBefore) 'I-2 job_runs count increased across worker start' "before=$runsBefore after=$runsAfter"
+    $schedTaskOK = Invoke-Psql "SELECT count(*) FROM job_runs r JOIN tasks t ON t.id = r.task_id WHERE r.job_id = '$scheduleId' AND r.scheduled_for = '$seededNextRunAt'::timestamptz AND t.idempotency_key NOT LIKE '%:manual:%'"
+    Assert-True ([int]$schedTaskOK -ge 1) 'I-2 scheduled (non-manual) task exists for seeded occurrence'
+    $nextAdvanced = Invoke-Psql "SELECT (next_run_at > '$seededNextRunAt'::timestamptz)::text FROM scheduled_jobs WHERE id = '$scheduleId'"
+    Assert-Equal 'I-2 next_run_at advanced by scheduler claim' 'true' "$nextAdvanced".ToLowerInvariant()
 
     Write-Host ''
     Write-Host 'RESTORE DRILL PASSED'
