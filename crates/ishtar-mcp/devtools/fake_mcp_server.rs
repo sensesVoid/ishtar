@@ -6,11 +6,21 @@
 //!
 //! Behaviour knobs (argv / env):
 //! - `--crash-on-start`: exit(2) before serving, so connect fails.
+//! - `--stderr-secret-on-start`: write a secret sentinel to stderr
+//!   at startup (EXT-03 correction: client stderr must swallow it).
+//! - `--client-probe <bin> <out.json> <workdir>`: act as a client of
+//!   `<bin>` (serve mode with `--stderr-secret-on-start`), exercise
+//!   connect/list/call/error surfaces, and write a JSON summary to
+//!   `<out.json>` so the test can capture this process's stderr and
+//!   prove the sentinel never reaches it or the client surfaces.
 //! - Tools: `echo` (returns the args plus secret-looking sentinels and
 //!   an instruction-injection string, for scrub/wrap assertions),
 //!   `big` (400 KiB text, for truncation), `fail` (error result),
 //!   `env_report` (sorted env *keys* only), `pwd` (current directory),
-//!   `crash` (exit(3) without responding, for health-failure tests).
+//!   `crash` (exit(3) without responding, for health-failure tests),
+//!   `stderr_secret` (secret sentinel to stderr, ok result),
+//!   `uncappable_secret` (secret-keyed value + huge numeric array
+//!   that the output capper cannot shrink by string truncation).
 //! - One resource (`fake://hello`) and one prompt (`greet`).
 
 use std::sync::Arc;
@@ -100,6 +110,16 @@ impl ServerHandler for FakeServer {
                 "Exit the process without responding",
                 object_schema(),
             ),
+            Tool::new(
+                "stderr_secret",
+                "Write a secret sentinel to stderr and return ok",
+                object_schema(),
+            ),
+            Tool::new(
+                "uncappable_secret",
+                "Return a secret-keyed value plus a huge numeric array",
+                object_schema(),
+            ),
         ];
         Ok(ListToolsResult {
             tools,
@@ -145,6 +165,14 @@ impl ServerHandler for FakeServer {
                 // transport failure (used by health-failure tests).
                 std::process::exit(3);
             }
+            "stderr_secret" => {
+                eprintln!("FAKE_STDERR_SECRET_SENTINEL from stderr_secret tool");
+                Ok(text_result(json!({ "ok": true })))
+            }
+            "uncappable_secret" => Ok(text_result(json!({
+                "token": "FAKE_UNCAPPABLE_SECRET",
+                "values": vec![123_456_789u64; 60_000],
+            }))),
             other => {
                 let mut result = CallToolResult::error(vec![ContentBlock::text(format!(
                     "unknown fake tool {other}"
@@ -223,10 +251,66 @@ impl ServerHandler for FakeServer {
     }
 }
 
+/// EXT-03 correction probe: connect to `<bin>` in serve mode (which
+/// writes a secret sentinel to its stderr at startup and on the
+/// `stderr_secret` tool), exercise the client surfaces, and write
+/// a JSON summary. The invoking test captures *this* process's
+/// stderr: if the client ever inherits child stderr, the sentinel
+/// shows up there and the test fails.
+async fn run_client_probe(
+    server_bin: &str,
+    out_path: &str,
+    workdir: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use ishtar_mcp::client::McpClient;
+
+    let summary: Value = match McpClient::connect_stdio(
+        "fake-server",
+        server_bin,
+        &["--stderr-secret-on-start".to_owned()],
+        &[("MY_SECRET".to_owned(), "probe-resolved".to_owned())],
+        std::path::Path::new(workdir),
+    )
+    .await
+    {
+        Ok(client) => {
+            let tool_count = client.list_tools().await.map(|tools| tools.len());
+            let call = client.call_tool("stderr_secret", json!({})).await;
+            let unknown = client
+                .call_tool("no-such-tool", json!({ "probe": true }))
+                .await;
+            client.disconnect().await;
+            json!({
+                "connected": true,
+                "tool_count": tool_count.unwrap_or_default(),
+                "call_ok": call.is_ok(),
+                "call_value": call.map(|o| o.value.to_string()).unwrap_or_default(),
+                "unknown_error": unknown.err().map(|e| format!("{}: {}", e.code, e.message)).unwrap_or_default(),
+            })
+        }
+        Err(error) => json!({
+            "connected": false,
+            "error": format!("{}: {}", error.code, error.message),
+        }),
+    };
+    std::fs::write(out_path, summary.to_string())?;
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    if std::env::args().any(|arg| arg == "--crash-on-start") {
+    let args: Vec<String> = std::env::args().collect();
+    if let Some(pos) = args.iter().position(|arg| arg == "--client-probe") {
+        let server_bin = args.get(pos + 1).cloned().unwrap_or_default();
+        let out_path = args.get(pos + 2).cloned().unwrap_or_default();
+        let workdir = args.get(pos + 3).cloned().unwrap_or_default();
+        return run_client_probe(&server_bin, &out_path, &workdir).await;
+    }
+    if args.iter().any(|arg| arg == "--crash-on-start") {
         std::process::exit(2);
+    }
+    if args.iter().any(|arg| arg == "--stderr-secret-on-start") {
+        eprintln!("FAKE_STDERR_SECRET_SENTINEL at startup");
     }
     let server = FakeServer.serve(rmcp::transport::io::stdio()).await?;
     server.waiting().await?;

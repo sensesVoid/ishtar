@@ -326,3 +326,72 @@ async fn http_fake_server_discovery_and_call() {
     );
     client.disconnect().await;
 }
+
+#[test]
+fn stdio_stderr_secret_never_reaches_parent_stderr_or_client_surfaces() {
+    // Behavioral proof for the stderr fix: run the fixture in
+    // --client-probe mode as a separate process whose stderr we
+    // capture. The probe's client connects to a serve-mode child
+    // that writes a secret sentinel to stderr at startup and on the
+    // `stderr_secret` tool. If child stderr were inherited, the
+    // sentinel would land in the captured stderr below.
+    let workdir = scratch_dir("stderr-probe");
+    let out_path = workdir.join("probe-summary.json");
+    let output = std::process::Command::new(fake_bin())
+        .args([
+            "--client-probe",
+            fake_bin(),
+            out_path.to_str().unwrap(),
+            workdir.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run client probe");
+    assert!(
+        output.status.success(),
+        "probe failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let captured_stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !captured_stderr.contains("FAKE_STDERR_SECRET_SENTINEL"),
+        "child stderr leaked into parent stderr: {captured_stderr}"
+    );
+    let summary = std::fs::read_to_string(&out_path).expect("probe summary written");
+    assert!(
+        !summary.contains("FAKE_STDERR_SECRET_SENTINEL"),
+        "stderr sentinel reached a client surface: {summary}"
+    );
+    assert!(summary.contains("\"connected\":true"), "{summary}");
+    assert!(summary.contains("\"call_ok\":true"), "{summary}");
+}
+
+#[tokio::test]
+async fn uncappable_output_fallback_uses_scrubbed_value() {
+    // `uncappable_secret` returns a secret-keyed value plus a huge
+    // numeric array the capper cannot shrink by string truncation,
+    // forcing the textual fallback. The fallback must be built from
+    // the scrubbed value: no secret key or value may appear.
+    let client = connect_fake("uncappable").await;
+    let output = client
+        .call_tool("uncappable_secret", json!({}))
+        .await
+        .unwrap();
+    assert!(output.truncated, "uncappable payload must truncate");
+    let data = &output.value["untrusted_data"];
+    assert!(
+        data.get("truncated_text").is_some(),
+        "fallback shape expected: {data}"
+    );
+    let serialized = data.to_string();
+    assert!(
+        !serialized.contains("FAKE_UNCAPPABLE_SECRET"),
+        "secret value leaked via fallback: {}",
+        &serialized[..serialized.len().min(200)]
+    );
+    assert!(
+        !serialized.contains("\"token\""),
+        "secret key leaked via fallback: {}",
+        &serialized[..serialized.len().min(200)]
+    );
+    client.disconnect().await;
+}

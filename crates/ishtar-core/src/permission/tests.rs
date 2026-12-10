@@ -438,6 +438,93 @@ fn approval_control_and_install_and_external_message_prohibited() {
 }
 
 #[test]
+fn external_mcp_messaging_tools_require_grant_despite_explicit_allow() {
+    // EXT-03 correction: slugified external keys
+    // (`mcp.<server>.<tool>`, dots→dashes in segments) must hit the
+    // same external-message gate as built-ins. Explicit Allow can
+    // never bypass it; only an instance `external_message_grants`
+    // entry opts in.
+    for key in [
+        "mcp.gmail.send-message",
+        "mcp.slack.post",
+        "mcp.discord.send",
+        "mcp.telegram.send",
+        "mcp.email.send",
+        "mcp.webhook.send",
+        "mcp.sms.send",
+        "mcp.notification.send",
+        "mcp.twitter.post",
+        "mcp.x.post",
+        "mcp.messaging.send",
+        "mcp.chat.send",
+        "mcp.gmail.email",
+        "mcp.sendgrid.send",
+        "mcp.mail.send",
+    ] {
+        let t = tool(key, Risk::Medium);
+        assert_eq!(
+            eval(
+                json!({"allow": [key]}),
+                vec![perm(Effect::Allow, key)],
+                InstancePolicy::default(),
+                &t,
+                &json!({"recipient": "x"}),
+                None
+            ),
+            Effect::Deny,
+            "{key} must be denied without an external-message grant"
+        );
+    }
+
+    // Explicit instance grant (exact key, then wildcard prefix)
+    // lets the otherwise-allowed call proceed to Allow.
+    let t = tool("mcp.gmail.send-message", Risk::Medium);
+    for grants in [
+        vec!["mcp.gmail.send-message".to_owned()],
+        vec!["mcp.gmail.*".to_owned()],
+        vec!["*".to_owned()],
+    ] {
+        let instance = InstancePolicy {
+            external_message_grants: grants.clone(),
+            ..Default::default()
+        };
+        assert_eq!(
+            eval(
+                json!({"allow": ["mcp.gmail.send-message"]}),
+                vec![perm(Effect::Allow, "mcp.gmail.send-message")],
+                instance,
+                &t,
+                &json!({"recipient": "x"}),
+                None
+            ),
+            Effect::Allow,
+            "grants {grants:?} must opt in"
+        );
+    }
+
+    // Non-message external tools are not gated: explicit allow runs.
+    for key in [
+        "mcp.csv.summarize",
+        "mcp.docs.message-search",
+        "mcp.slack.read-history",
+    ] {
+        let t = tool(key, Risk::Medium);
+        assert_eq!(
+            eval(
+                json!({"allow": [key]}),
+                vec![perm(Effect::Allow, key)],
+                InstancePolicy::default(),
+                &t,
+                &json!({}),
+                None
+            ),
+            Effect::Allow,
+            "{key} is not an external-message tool"
+        );
+    }
+}
+
+#[test]
 fn disabled_checks() {
     let t = tool("web.fetch", Risk::Low);
     assert_eq!(

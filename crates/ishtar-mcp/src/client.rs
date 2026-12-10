@@ -123,15 +123,19 @@ impl McpClient {
             .current_dir(working_dir)
             .env_clear()
             .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null());
+            .stdout(Stdio::piped());
         for (key, value) in minimal_platform_env() {
             cmd.env(key, value);
         }
         for (key, value) in env {
             cmd.env(key, value);
         }
+        // Stderr is set on the builder (which overwrites the
+        // command's stdio): child stderr is discarded, never
+        // inherited — an external server must not be able to write
+        // secrets or log noise into ISHTAR's stderr.
         let (transport, _stderr) = TokioChildProcess::builder(cmd)
+            .stderr(Stdio::null())
             .spawn()
             .map_err(|error| unavailable(format!("could not spawn MCP server: {error}")))?;
         Self::handshake(server_name, transport).await
@@ -402,6 +406,9 @@ impl McpClient {
 
         let raw = content_value(&result.content, result.structured_content);
         let scrubbed = sanitize_config_value(&raw);
+        // The textual fallback below is built from the scrubbed
+        // value only — never the raw payload.
+        let scrubbed_for_fallback = scrubbed.clone();
         let (capped, truncated) =
             match ishtar_tools::cap_output(scrubbed, ishtar_tools::MAX_TOOL_OUTPUT_BYTES) {
                 Some(pair) => pair,
@@ -409,7 +416,7 @@ impl McpClient {
                     // Uncappable by string truncation (e.g. a giant array
                     // of numbers): keep a bounded textual prefix instead
                     // of failing the call or leaking an unbounded value.
-                    let repr = raw.to_string();
+                    let repr = scrubbed_for_fallback.to_string();
                     let keep = repr.len().min(200_000);
                     let mut end = keep;
                     while end > 0 && !repr.is_char_boundary(end) {

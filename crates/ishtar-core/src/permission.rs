@@ -343,6 +343,94 @@ fn external_message_tool(tool_key: &str) -> bool {
         || key.starts_with("slack.")
         || key.starts_with("discord.")
         || key.starts_with("telegram.")
+        || external_mcp_message_tool(&key)
+}
+
+/// Messaging services whose servers send external communications
+/// (segment-exact slug match on `mcp.<server>.<tool>` keys).
+const MCP_MESSAGING_SERVERS: &[&str] = &[
+    "gmail",
+    "slack",
+    "discord",
+    "telegram",
+    "twitter",
+    "x",
+    "whatsapp",
+    "signal",
+    "messenger",
+    "messaging",
+    "chat",
+    "email",
+    "mail",
+    "sms",
+    "notification",
+    "notifications",
+    "webhook",
+    "webhooks",
+    "sendgrid",
+    "mailgun",
+    "twilio",
+];
+
+/// Read-only tool tokens: a messaging-shaped tool that only reads
+/// (history, search, inbox listing) does not send external
+/// messages and stays ungated.
+const MCP_READ_TOKENS: &[&str] = &[
+    "read", "list", "search", "get", "fetch", "history", "download", "view", "show", "inbox",
+];
+
+/// Sending verbs in an external tool slug (`send-message`, `post`,
+/// `notify`, …). A verb gates regardless of server or read tokens
+/// (`send-read-receipt` still sends).
+const MCP_SEND_TOKENS: &[&str] = &["send", "post", "notify"];
+
+/// Messaging nouns in an external tool slug. Gated unless the tool
+/// is read-only (`message-search` stays ungated).
+const MCP_MESSAGE_NOUN_TOKENS: &[&str] = &[
+    "message",
+    "messages",
+    "messaging",
+    "notification",
+    "notifications",
+    "email",
+    "mail",
+    "sms",
+    "webhook",
+    "dm",
+];
+
+/// EXT-03 correction: slugified external MCP keys
+/// (`mcp.<server_slug>.<tool_slug>`, dots inside segments already
+/// slugified to dashes by discovery) that send external messages.
+/// Conservative by design: messaging servers (unless read-only),
+/// sending verbs, and messaging nouns (unless read-only) are
+/// gated; non-message tools such as `mcp.csv.summarize` are not.
+/// The legacy built-in patterns above are unchanged.
+fn external_mcp_message_tool(key: &str) -> bool {
+    let Some(rest) = key.strip_prefix("mcp.") else {
+        return false;
+    };
+    let mut segments = rest.split('.');
+    let Some(server) = segments.next() else {
+        return false;
+    };
+    let tool_segment = segments.collect::<Vec<_>>().join(".");
+    if tool_segment.is_empty() {
+        return false;
+    }
+    let tokens: Vec<&str> = tool_segment
+        .split(['-', '_'])
+        .filter(|token| !token.is_empty())
+        .collect();
+    let has = |list: &[&str]| tokens.iter().any(|token| list.contains(token));
+    let read_only = has(MCP_READ_TOKENS);
+    if MCP_MESSAGING_SERVERS.contains(&server) && !read_only {
+        return true;
+    }
+    if has(MCP_SEND_TOKENS) {
+        return true;
+    }
+    has(MCP_MESSAGE_NOUN_TOKENS) && !read_only
 }
 
 fn external_message_granted(
