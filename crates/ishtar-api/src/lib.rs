@@ -18,7 +18,7 @@ use tracing_subscriber::EnvFilter;
 use tracing_subscriber::prelude::*;
 
 use crate::routes::{
-    agents, approvals, artifacts, config_versions, events, generative, health, improvements,
+    agents, approvals, artifacts, config_versions, events, generative, health, improvements, mcp,
     memories, messages, models, projects, schedules, sessions, tasks, tools, workflows,
 };
 
@@ -255,6 +255,44 @@ pub fn router(state: AppState) -> Router {
             "/api/v1/config/{entity_type}/{entity_id}/rollback",
             post(config_versions::rollback),
         )
+        // EXT-03: external MCP server management (secret-scrubbed
+        // views; assignment only via the ToolRepository port).
+        .route(
+            "/api/v1/mcp/servers",
+            get(mcp::list_servers).post(mcp::create_server),
+        )
+        .route("/api/v1/mcp/servers/test", post(mcp::test_config))
+        .route("/api/v1/mcp/test", post(mcp::test_config))
+        .route(
+            "/api/v1/mcp/servers/{id}",
+            get(mcp::get_server)
+                .put(mcp::update_server)
+                .patch(mcp::patch_server)
+                .delete(mcp::delete_server),
+        )
+        .route("/api/v1/mcp/servers/{id}/test", post(mcp::test_server))
+        .route(
+            "/api/v1/mcp/servers/{id}/connect",
+            post(mcp::connect_server),
+        )
+        .route(
+            "/api/v1/mcp/servers/{id}/disconnect",
+            post(mcp::disconnect_server),
+        )
+        .route("/api/v1/mcp/servers/{id}/enable", post(mcp::enable_server))
+        .route(
+            "/api/v1/mcp/servers/{id}/disable",
+            post(mcp::disable_server),
+        )
+        .route(
+            "/api/v1/mcp/servers/{id}/discover",
+            post(mcp::discover_server),
+        )
+        .route(
+            "/api/v1/mcp/servers/{id}/capabilities",
+            get(mcp::get_capabilities),
+        )
+        .route("/api/v1/mcp/servers/{id}/assign", post(mcp::assign_tool))
         .route("/api/v1/history", get(tasks::history))
         .route("/api/v1/workflow-runs/{id}", get(workflows::get_run))
         .route(

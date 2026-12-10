@@ -14,7 +14,7 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 const SELECT_COLUMNS: &str = "id, execution_id, tool_key, args, result, status, risk, approval_id, \
-     started_at, ended_at, error, opencode_call_id";
+     started_at, ended_at, error, opencode_call_id, server_name";
 
 #[derive(sqlx::FromRow)]
 struct ToolCallRow {
@@ -30,6 +30,7 @@ struct ToolCallRow {
     ended_at: Option<DateTime<Utc>>,
     error: Option<Value>,
     opencode_call_id: Option<String>,
+    server_name: String,
 }
 
 impl ToolCallRow {
@@ -47,6 +48,7 @@ impl ToolCallRow {
             ended_at: self.ended_at,
             error: self.error,
             opencode_call_id: self.opencode_call_id,
+            server_name: self.server_name,
         })
     }
 }

@@ -8,6 +8,7 @@ import { AgentListPage } from "@/features/agents/AgentListPage";
 import { ChatPage } from "@/features/chat/ChatPage";
 import { ExecutionPage } from "@/features/executions/ExecutionPage";
 import { HistoryPage } from "@/features/executions/HistoryPage";
+import { McpPage } from "@/features/integrations/McpPage";
 import { MemoryPage } from "@/features/memory/MemoryPage";
 import { SchedulesPage } from "@/features/schedules/SchedulesPage";
 import { WorkflowRunPage } from "@/features/workflows/WorkflowRunPage";
@@ -48,6 +49,7 @@ export const router = createBrowserRouter([
       { path: "workflows", element: <WorkflowsPage /> },
       { path: "workflows/:workflowId/runs/:runId", element: <WorkflowRunPage /> },
       { path: "artifacts", element: <ArtifactsPage /> },
+      { path: "integrations/mcp", element: <McpPage /> },
     ],
   },
 ]);

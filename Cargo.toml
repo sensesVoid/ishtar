@@ -17,9 +17,15 @@ chrono = { version = "0.4", features = ["serde"] }
 chrono-tz = "0.10"
 cron = "0.15"
 hmac = "0.12"
+http = "1"
 rmcp = { version = "3", default-features = false, features = [
   "server",
+  "client",
+  "reqwest",
+  "transport-child-process",
+  "transport-io",
   "transport-streamable-http-server",
+  "transport-streamable-http-client-reqwest",
   "tower",
 ] }
 dotenvy = "0.15"
@@ -41,5 +47,6 @@ tower = "0.5"
 tower-http = { version = "0.6", features = ["cors", "trace", "request-id", "limit"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+url = "2"
 uuid = { version = "1", features = ["v7", "serde"] }
 wiremock = "0.6"

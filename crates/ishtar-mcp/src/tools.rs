@@ -74,7 +74,9 @@ pub struct GateError {
 }
 
 impl GateError {
-    fn new(code: &str, message: impl Into<String>) -> Self {
+    /// Build a gate error with a stable code (EXT-03 manager/client
+    /// errors reuse this type across the crate).
+    pub fn new(code: &str, message: impl Into<String>) -> Self {
         Self {
             code: code.to_owned(),
             message: message.into(),
@@ -137,6 +139,12 @@ pub struct McpToolGateway {
     signer: TokenSigner,
     waiters: Arc<Mutex<WaiterMap>>,
     claimed: Arc<Mutex<HashSet<Uuid>>>,
+    /// EXT-03: external MCP manager. When wired, tools absent from
+    /// the built-in registry resolve through
+    /// [`crate::manager::McpManager::descriptor`] and dispatch
+    /// through the manager **after** the same assignment +
+    /// permission + approval + budget evaluation below.
+    mcp: Option<Arc<crate::manager::McpManager>>,
 }
 
 impl McpToolGateway {
@@ -156,7 +164,16 @@ impl McpToolGateway {
             signer,
             waiters: Arc::new(Mutex::new(HashMap::new())),
             claimed: Arc::new(Mutex::new(HashSet::new())),
+            mcp: None,
         }
+    }
+
+    /// Wire the EXT-03 external MCP manager: external tools join
+    /// the catalog and dispatch after the identical gate checks.
+    /// Registration/discovery grants nothing by itself.
+    pub fn with_mcp(mut self, manager: Arc<crate::manager::McpManager>) -> Self {
+        self.mcp = Some(manager);
+        self
     }
 
     /// Wire the agent repository.
@@ -202,9 +219,30 @@ impl McpToolGateway {
             .await;
     }
 
-    /// The full registered catalog.
+    /// The full catalog: built-in registry first (key order), then
+    /// discovered external tools not shadowed by a built-in key.
     pub fn catalog(&self) -> Vec<ToolDescriptor> {
-        self.registry.list().iter().map(|d| (*d).clone()).collect()
+        let mut out: Vec<ToolDescriptor> =
+            self.registry.list().iter().map(|d| (*d).clone()).collect();
+        if let Some(manager) = &self.mcp {
+            for descriptor in manager.catalog() {
+                if !out.iter().any(|d| d.key == descriptor.key) {
+                    out.push(descriptor);
+                }
+            }
+        }
+        out
+    }
+
+    /// Resolve a callable descriptor: built-in registry first, then
+    /// the external manager's discovered catalog.
+    fn resolve_descriptor(&self, name: &str) -> Option<ToolDescriptor> {
+        if let Some(descriptor) = self.registry.find(name) {
+            return Some(descriptor.clone());
+        }
+        self.mcp
+            .as_ref()
+            .and_then(|manager| manager.descriptor(name))
     }
 
     pub fn verify_token(&self, token: &str) -> Result<ExecutionClaims, GateError> {
@@ -285,10 +323,8 @@ impl McpToolGateway {
         }
 
         let descriptor = self
-            .registry
-            .find(name)
-            .ok_or_else(|| GateError::new("tool_not_found", "tool is not registered"))?
-            .clone();
+            .resolve_descriptor(name)
+            .ok_or_else(|| GateError::new("tool_not_found", "tool is not registered"))?;
 
         let mut assigned_skill_ids: Vec<i64> = Vec::new();
         let agent_config = if let Some(agents) = &self.agents {
@@ -653,6 +689,14 @@ impl McpToolGateway {
         ctx: ToolContext,
         args: Value,
     ) -> Result<ToolOutput, GateError> {
+        // External tools dispatch through the manager only after
+        // the full gate above (assignment, permission evaluation,
+        // approval when required) has allowed this exact call.
+        if self.registry.find(name).is_none()
+            && let Some(manager) = &self.mcp
+        {
+            return manager.call(name, args, &ctx).await;
+        }
         self.registry
             .execute(name, ctx, args)
             .await
@@ -749,10 +793,8 @@ impl McpToolGateway {
             return Err(GateError::new("tool_disabled", "shell.exec is disabled"));
         }
         let descriptor = self
-            .registry
-            .find(name)
-            .ok_or_else(|| GateError::new("tool_not_found", "tool is not registered"))?
-            .clone();
+            .resolve_descriptor(name)
+            .ok_or_else(|| GateError::new("tool_not_found", "tool is not registered"))?;
 
         let agent_config = if let Some(agents) = &self.agents {
             let agent = agents
