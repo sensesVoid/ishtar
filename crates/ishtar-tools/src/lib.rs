@@ -15,9 +15,11 @@ pub mod registry;
 
 pub use builtins::web::{MAX_WEB_FETCH_BYTES, validate_public_url};
 pub use builtins::{
-    AuditedMemoryRemember, BUILTIN_TOOL_KEYS, ReqwestWebFetcher, ToolDeps,
+    AuditedMemoryRemember, BUILTIN_TOOL_KEYS, DEFAULT_SEARXNG_TIMEOUT_MS,
+    MAX_SEARXNG_RESPONSE_BYTES, MAX_SEARXNG_SNIPPET_CHARS, MAX_SEARXNG_TITLE_CHARS,
+    MAX_SEARXNG_URL_CHARS, ReqwestWebFetcher, SearXNGWebSearchProvider, ToolDeps,
     UnavailableTaskStatusPort, UnavailableWebSearchProvider, build_registry,
-    project_workspace_root,
+    parse_searxng_timeout_ms, project_workspace_root, web_search_provider_from_values,
 };
 pub use registry::{
     MAX_TOOL_ARGS_BYTES, MAX_TOOL_OUTPUT_BYTES, RegistryError, ToolRegistry, cap_output,
