@@ -19,8 +19,8 @@ use ishtar_core::ports::{
     AgentPage, AgentRepoError, AgentRepository, AgentToolAssignment, Approval,
     ApprovalCreateResult, ApprovalDecision, ApprovalDecisionOutcome, ApprovalList,
     ApprovalRepository, ApprovalStatus, ApprovalTaskPort, ApprovalTaskSnapshot, NewApproval,
-    NewPlugin, NewPluginToolCall, Plugin, PluginRepository, PluginStatus, RepoError, Risk,
-    ToolContext, ToolRepository,
+    NewPlugin, NewPluginToolCall, NewToolRecord, Plugin, PluginRepository, PluginStatus, RepoError,
+    Risk, ToolContext, ToolDescriptor, ToolRepository,
 };
 use ishtar_database::{MIGRATOR, PgPluginRepository, PgToolRepository};
 use ishtar_domain::agent::{Agent, AgentConfig, AgentSnapshot, AgentStatus, MemoryScope};
@@ -795,6 +795,228 @@ async fn truncation_and_fuel_rules(pool: PgPool) {
     .await
     .unwrap();
     assert_eq!(failed, 1);
+}
+
+#[sqlx::test]
+async fn enable_second_version_conflicts_and_first_stays_intact(pool: PgPool) {
+    let (manager, tools, _data, incoming) = pg_manager(pool.clone(), "collision-ver").await;
+    let (agent_id, task_id, execution_id) = seed_execution(&pool).await;
+    let wasm = guest_bytes("echo.wat");
+
+    let (s1, _s) = write_bundle(&incoming, "v1", &echo_manifest(), &wasm, None);
+    let v1 = manager.install(&s1, None).await.unwrap();
+    manager.enable(v1.id, None).await.unwrap();
+
+    // Same plugin key, newer version, identical generated keys:
+    // enabling v0.2.0 must conflict, never hijack v0.1.0's tools.
+    let mut v2_manifest = echo_manifest();
+    v2_manifest["version"] = json!("0.2.0");
+    let (s2, _s) = write_bundle(&incoming, "v2", &v2_manifest, &wasm, None);
+    let v2 = manager.install(&s2, None).await.unwrap();
+    let err = manager.enable(v2.id, None).await.unwrap_err();
+    assert_eq!(err.code, "conflict", "{err}");
+    assert_eq!(
+        manager.get(v1.id).await.unwrap().status,
+        PluginStatus::Enabled
+    );
+    assert_eq!(
+        manager.get(v2.id).await.unwrap().status,
+        PluginStatus::Installed
+    );
+
+    let record = tools.find_by_key(GENERATED_KEY).await.unwrap().unwrap();
+    assert!(record.enabled && record.handler == "wasm");
+    let ctx = tool_ctx(agent_id, task_id, execution_id);
+    let out = manager
+        .call(GENERATED_KEY, json!({ "text": "still mine" }), &ctx)
+        .await
+        .unwrap();
+    assert_eq!(out.value["text"], "still mine");
+
+    // Disabling v1 does not enable or disturb v2 (still never
+    // enabled), and v1 (disabled) still owns the key.
+    manager.disable(v1.id).await.unwrap();
+    assert_eq!(
+        manager.get(v2.id).await.unwrap().status,
+        PluginStatus::Installed
+    );
+    let err = manager.enable(v2.id, None).await.unwrap_err();
+    assert_eq!(err.code, "conflict", "{err}");
+
+    // Uninstalling v1 releases the key; v2 now enables cleanly.
+    manager.uninstall(v1.id).await.unwrap();
+    let enabled2 = manager.enable(v2.id, None).await.unwrap();
+    assert_eq!(enabled2.status, PluginStatus::Enabled);
+}
+
+#[sqlx::test]
+async fn enable_slug_colliding_plugins_conflict(pool: PgPool) {
+    let (manager, tools, _data, incoming) = pg_manager(pool.clone(), "collision-slug").await;
+    let wasm = guest_bytes("echo.wat");
+    // `a.b` and `a-b` slugify to the same segment: identical
+    // generated keys for the same tool key.
+    let mut a_manifest = manifest_json(
+        "a.b",
+        "0.1.0",
+        "csv.summarize",
+        json!({ "type": "object" }),
+        json!({}),
+        json!({ "type": "object" }),
+    );
+    a_manifest["tools"][0]["name"] = json!("A Summarize");
+    let mut b_manifest = manifest_json(
+        "a-b",
+        "0.1.0",
+        "csv.summarize",
+        json!({ "type": "object" }),
+        json!({}),
+        json!({ "type": "object" }),
+    );
+    b_manifest["tools"][0]["name"] = json!("B Summarize");
+
+    let (sa, _s) = write_bundle(&incoming, "pa", &a_manifest, &wasm, None);
+    let pa = manager.install(&sa, None).await.unwrap();
+    manager.enable(pa.id, None).await.unwrap();
+
+    let (sb, _s) = write_bundle(&incoming, "pb", &b_manifest, &wasm, None);
+    let pb = manager.install(&sb, None).await.unwrap();
+    let err = manager.enable(pb.id, None).await.unwrap_err();
+    assert_eq!(err.code, "conflict", "{err}");
+
+    let record = tools
+        .find_by_key("plugin.a-b.csv-summarize")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(record.handler, "wasm");
+    assert_eq!(
+        record.descriptor.name, "A Summarize",
+        "B must not hijack A's tool"
+    );
+    assert_eq!(
+        manager.get(pa.id).await.unwrap().status,
+        PluginStatus::Enabled
+    );
+    assert_eq!(
+        manager.get(pb.id).await.unwrap().status,
+        PluginStatus::Installed
+    );
+}
+
+#[sqlx::test]
+async fn enable_conflicts_with_existing_non_wasm_tool(pool: PgPool) {
+    let (manager, tools, _data, incoming) = pg_manager(pool.clone(), "collision-nonwasm").await;
+    // A pre-existing non-WASM tool already owns the generated key.
+    tools
+        .upsert(NewToolRecord {
+            handler: "custom-handler".to_owned(),
+            enabled: true,
+            descriptor: ToolDescriptor {
+                key: GENERATED_KEY.to_owned(),
+                name: "Pre-existing".to_owned(),
+                description: "seeded".to_owned(),
+                input_schema: json!({ "type": "object" }),
+                output_schema: json!({}),
+                risk: Risk::Medium,
+                timeout: Duration::from_secs(5),
+            },
+        })
+        .await
+        .unwrap();
+
+    let (source, _s) = write_bundle(
+        &incoming,
+        "csv",
+        &echo_manifest(),
+        &guest_bytes("echo.wat"),
+        None,
+    );
+    let installed = manager.install(&source, None).await.unwrap();
+    let err = manager.enable(installed.id, None).await.unwrap_err();
+    assert_eq!(err.code, "conflict", "{err}");
+    assert_eq!(
+        manager.get(installed.id).await.unwrap().status,
+        PluginStatus::Installed
+    );
+    let record = tools.find_by_key(GENERATED_KEY).await.unwrap().unwrap();
+    assert_eq!(record.handler, "custom-handler");
+    assert_eq!(record.descriptor.name, "Pre-existing");
+}
+
+#[sqlx::test]
+async fn enable_checked_against_plugins_in_every_live_status(pool: PgPool) {
+    let (manager, _tools, _data, incoming) = pg_manager(pool.clone(), "collision-statuses").await;
+    let wasm = guest_bytes("echo.wat");
+    for (idx, target) in [
+        PluginStatus::Discovered,
+        PluginStatus::Installed,
+        PluginStatus::Configured,
+        PluginStatus::Enabled,
+        PluginStatus::Disabled,
+    ]
+    .iter()
+    .enumerate()
+    {
+        // Slug-colliding pair: dotted vs dashed id, same tool key.
+        let other_manifest = manifest_json(
+            &format!("com-example-case{idx}"),
+            "0.1.0",
+            "csv.summarize",
+            json!({ "type": "object" }),
+            json!({}),
+            json!({ "type": "object" }),
+        );
+        let main_manifest = manifest_json(
+            &format!("com.example.case{idx}"),
+            "0.1.0",
+            "csv.summarize",
+            json!({ "type": "object" }),
+            json!({}),
+            json!({ "type": "object" }),
+        );
+        let (so, _s) = write_bundle(
+            &incoming,
+            &format!("other{idx}"),
+            &other_manifest,
+            &wasm,
+            None,
+        );
+        let other = match target {
+            PluginStatus::Discovered => manager.discover(&so).await.unwrap(),
+            PluginStatus::Installed => manager.install(&so, None).await.unwrap(),
+            PluginStatus::Configured => {
+                let p = manager.install(&so, None).await.unwrap();
+                manager.configure(p.id, &json!({}), None).await.unwrap()
+            }
+            PluginStatus::Enabled => {
+                let p = manager.install(&so, None).await.unwrap();
+                manager.enable(p.id, None).await.unwrap()
+            }
+            PluginStatus::Disabled => {
+                let p = manager.install(&so, None).await.unwrap();
+                manager.enable(p.id, None).await.unwrap();
+                manager.disable(p.id).await.unwrap()
+            }
+            _ => unreachable!("statuses under test are live only"),
+        };
+        assert_eq!(other.status, *target, "case {idx} setup");
+
+        let (sm, _s) = write_bundle(
+            &incoming,
+            &format!("main{idx}"),
+            &main_manifest,
+            &wasm,
+            None,
+        );
+        let main = manager.install(&sm, None).await.unwrap();
+        let err = manager.enable(main.id, None).await.unwrap_err();
+        assert_eq!(err.code, "conflict", "case {idx} target {target:?}: {err}");
+        assert_eq!(
+            manager.get(main.id).await.unwrap().status,
+            PluginStatus::Installed
+        );
+        assert_eq!(manager.get(other.id).await.unwrap().status, *target);
+    }
 }
 
 #[sqlx::test]

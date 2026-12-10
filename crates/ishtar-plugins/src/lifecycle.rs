@@ -22,6 +22,12 @@
 //!   rejects secret-valued keys outright, and bumps the
 //!   optimistic `row_version` (stale writers get
 //!   `version_conflict`).
+//! - Enable first proves generated-key ownership: a key already
+//!   claimed by another live plugin (any status except
+//!   `uninstalled`, including other versions and slug-colliding
+//!   ids) or by a pre-existing non-WASM tool is an explicit
+//!   `conflict` with no side effects — enabling never hijacks
+//!   another plugin's tools. Same-row re-enable stays legal.
 //! - Enable re-verifies the installed checksum, compiles the
 //!   component, registers tools (`handler="wasm"`,
 //!   `risk="medium"`, owner `plugin:<key>`) and forces them
@@ -461,7 +467,13 @@ impl PluginManager {
                 "installed, configured, disabled, or enabled",
             ));
         }
-        // Checksum + compile first: failures change nothing
+        // Generated-key ownership first: a colliding key is an
+        // explicit conflict with zero side effects — enabling must
+        // never hijack another plugin version's tools (I-1).
+        let manifest = parse_manifest(&plugin.manifest)?;
+        self.check_generated_key_collisions(&plugin, &manifest)
+            .await?;
+        // Checksum + compile next: failures change nothing
         // (except a checksum mismatch, which disables fail-closed).
         let wasm = self.read_installed_wasm(&plugin).await?;
         self.verify_checksum(&plugin, &wasm).await?;
@@ -479,7 +491,7 @@ impl PluginManager {
 
         // Register + force-enable the tool projection, then cache
         // the runtime. Registration grants nothing by itself.
-        let manifest = parse_manifest(&plugin.manifest)?;
+        // (`manifest` was parsed + collision-checked above.)
         for decl in &manifest.tools {
             let key = generated_tool_key(&manifest.id, &decl.key);
             let descriptor = descriptor_for(&manifest, decl, self.limits.timeout);
@@ -806,6 +818,83 @@ impl PluginManager {
 
     // ---------- internal helpers ----------
 
+    /// Reject enabling when any generated tool key of this plugin
+    /// is already owned elsewhere (EXT-04 I-1):
+    ///
+    /// - another plugin row — different key, different version of
+    ///   the same key, or a slug-colliding id (`a.b` vs `a-b`) —
+    ///   in any live status (`discovered` through `disabled`;
+    ///   `uninstalled` rows released their keys) declares the same
+    ///   generated key; or
+    /// - a `tools` projection row with the key exists and is not
+    ///   this plugin's own row from an earlier enable (covers
+    ///   pre-existing non-WASM tools and orphan WASM rows).
+    ///
+    /// Same-row re-enable / already-enabled recheck stays legal:
+    /// the row's own earlier WASM projection is allowed once no
+    /// other live plugin claims the key.
+    async fn check_generated_key_collisions(
+        &self,
+        plugin: &Plugin,
+        manifest: &PluginManifest,
+    ) -> Result<(), PluginError> {
+        let my_keys: Vec<String> = manifest
+            .tools
+            .iter()
+            .map(|decl| generated_tool_key(&manifest.id, &decl.key))
+            .collect();
+
+        for other in self.repo.list().await.map_err(PluginError::from)? {
+            if other.id == plugin.id || other.status == PluginStatus::Uninstalled {
+                continue;
+            }
+            for key in generated_keys_for(&other) {
+                if my_keys.contains(&key) {
+                    return Err(PluginError::new(
+                        "conflict",
+                        format!(
+                            "generated tool key {key:?} collides with plugin {}@{} (status {})",
+                            other.key,
+                            other.version,
+                            other.status.as_str()
+                        ),
+                    ));
+                }
+            }
+        }
+
+        let own_existing = matches!(
+            plugin.status,
+            PluginStatus::Enabled | PluginStatus::Disabled
+        );
+        for key in &my_keys {
+            if let Some(record) = self
+                .tools
+                .find_by_key(key)
+                .await
+                .map_err(PluginError::from)?
+            {
+                if record.handler != "wasm" {
+                    return Err(PluginError::new(
+                        "conflict",
+                        format!(
+                            "generated tool key {key:?} collides with existing non-plugin tool"
+                        ),
+                    ));
+                }
+                if !own_existing {
+                    return Err(PluginError::new(
+                        "conflict",
+                        format!("generated tool key {key:?} collides with an existing plugin tool"),
+                    ));
+                }
+                // Own WASM row from this plugin's earlier enable;
+                // other-plugin ownership was excluded above.
+            }
+        }
+        Ok(())
+    }
+
     async fn load_runtime(&self, plugin: &Plugin) -> Result<(), PluginError> {
         let wasm = self.read_installed_wasm(plugin).await?;
         self.verify_checksum(plugin, &wasm).await?;
@@ -831,6 +920,21 @@ impl PluginManager {
             ));
         }
         let mut state = self.runtimes.write().await;
+        // Runtime-insert guard (defense in depth behind the
+        // enable-time ownership check): never overwrite another
+        // plugin's live runtime entry. Validated for all entries
+        // before any insertion so a conflict leaves no partial
+        // runtime behind.
+        for (key, _) in &entries {
+            if let Some(existing) = state.tools.get(key)
+                && existing.plugin_id != plugin.id
+            {
+                return Err(PluginError::new(
+                    "conflict",
+                    format!("generated tool key {key:?} is owned by another plugin"),
+                ));
+            }
+        }
         state.by_plugin.insert(plugin.id, compiled);
         for (key, entry) in entries {
             state.tools.insert(key, entry);

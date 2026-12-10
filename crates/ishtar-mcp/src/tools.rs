@@ -728,9 +728,7 @@ impl McpToolGateway {
                 .mcp
                 .as_ref()
                 .is_some_and(|manager| manager.descriptor(name).is_some());
-            if is_external
-                && let Some(manager) = &self.mcp
-            {
+            if is_external && let Some(manager) = &self.mcp {
                 return manager.call(name, args, &ctx).await;
             }
             if let Some(manager) = &self.plugins
