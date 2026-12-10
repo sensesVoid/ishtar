@@ -17,7 +17,13 @@
 [CmdletBinding()]
 param(
     # Skip the Postgres reachability check / auto-start.
-    [switch]$SkipPostgres
+    [switch]$SkipPostgres,
+
+    # Keep an in-memory OpenCode token injected by the ishtar launcher.
+    [switch]$PreserveOpenCodeAuthToken,
+
+    # Keep an in-memory OpenCode base URL injected by the ishtar launcher.
+    [switch]$PreserveOpenCodeBaseUrl
 )
 
 $ErrorActionPreference = 'Stop'
@@ -89,6 +95,15 @@ foreach ($line in Get-Content -LiteralPath $envFile) {
     if ($split.Count -ne 2) { continue }
     $key = $split[0].Trim()
     $value = $split[1].Trim()
+    if ($PreserveOpenCodeAuthToken -and $key -eq 'OPENCODE_AUTH_TOKEN' -and
+        -not [string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable('OPENCODE_AUTH_TOKEN', 'Process'))) {
+        continue
+    }
+    if ($PreserveOpenCodeBaseUrl -and $key -eq 'OPENCODE_BASE_URL' -and
+        -not [string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable('OPENCODE_BASE_URL', 'Process')) -and
+        [Environment]::GetEnvironmentVariable('OPENCODE_BASE_URL', 'Process') -ne $value) {
+        continue
+    }
     Set-Item -Path "Env:$key" -Value $value
     if ($key -eq 'ISHTAR_AUTH_TOKEN') { $token = $value }
 }
