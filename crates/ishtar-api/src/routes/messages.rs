@@ -168,6 +168,20 @@ pub async fn list(
     Ok(Json(json!({ "items": items, "next_cursor": null })).into_response())
 }
 
+/// `DELETE /api/v1/sessions/{id}/messages/{message_id}` — remove one
+/// terminal message from this app transcript. Returns 204.
+pub async fn delete_message(
+    State(state): State<AppState>,
+    Path((session_id, message_id)): Path<(Uuid, Uuid)>,
+) -> Result<Response, ApiError> {
+    state
+        .chat_service()
+        .delete_message(session_id, message_id)
+        .await
+        .map_err(map_service_error)?;
+    Ok(StatusCode::NO_CONTENT.into_response())
+}
+
 /// `GET /api/v1/sessions/{id}/messages/{message_id}`
 pub async fn get(
     State(state): State<AppState>,

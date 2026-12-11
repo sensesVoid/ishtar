@@ -14,6 +14,7 @@ export interface TranscriptProps {
   hasSession: boolean;
   onRetry: (message: ChatMessage) => void;
   retryPending?: boolean;
+  onDelete?: (message: ChatMessage) => void;
   onRefetch?: () => void;
 }
 
@@ -29,6 +30,7 @@ export function Transcript({
   hasSession,
   onRetry,
   retryPending = false,
+  onDelete,
   onRefetch,
 }: TranscriptProps) {
   const bottomRef = useRef<HTMLDivElement>(null);
@@ -107,6 +109,7 @@ export function Transcript({
           message={message}
           onRetry={onRetry}
           retryPending={retryPending}
+          onDelete={onDelete}
         />
       ))}
       <div ref={bottomRef} />

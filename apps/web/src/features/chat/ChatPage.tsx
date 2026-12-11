@@ -50,8 +50,8 @@ function errorMessage(error: unknown, fallback: string): string {
 /**
  * Chat workspace (COR-04): three regions — session history on the left,
  * the live transcript and composer in the centre, and an inspector on
- * the right (model for the next message, project, token usage
- * placeholder). Streaming arrives over the shared event stream.
+ * the right (model for the next message, project). Streaming arrives
+ * over the shared event stream.
  */
 export function ChatPage() {
   const { sessionId } = useParams<{ sessionId: string }>();
@@ -163,6 +163,17 @@ export function ChatPage() {
     }
   }
 
+  async function handleDelete(message: ChatMessage) {
+    if (!window.confirm("Delete this message from this conversation?")) {
+      return;
+    }
+    try {
+      await chat.deleteMessage(message.id);
+    } catch (error) {
+      toast.error(describeApiError(error, "Could not delete this message.").message);
+    }
+  }
+
   // The composer's paperclip saves the file as an artifact in the session's
   // project (unfiled when the session has none) — Phase 1 does not attach
   // files to the prompt itself (COR-06).
@@ -243,6 +254,7 @@ export function ChatPage() {
             hasSession={sessionId != null}
             onRetry={(message) => void handleRetryMessage(message)}
             retryPending={chat.isRetrying}
+            onDelete={(message) => void handleDelete(message)}
             onRefetch={() =>
               queryClient.invalidateQueries({ queryKey: ["chat-messages", sessionId ?? ""] })
             }
@@ -338,13 +350,6 @@ export function ChatPage() {
             </dl>
           </div>
 
-          <div>
-            <h2 className="pb-1 text-sm font-semibold">Token usage</h2>
-            <p className="text-sm text-muted-foreground">
-              Not reported by the gateway yet — usage will appear here once
-              streaming exposes it.
-            </p>
-          </div>
         </div>
       </aside>
     </div>

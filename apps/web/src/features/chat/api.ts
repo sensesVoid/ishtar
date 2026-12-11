@@ -90,6 +90,16 @@ export function interruptSession(sessionId: string): Promise<void> {
   return apiFetchEmpty(`/sessions/${sessionId}/interrupt`, { method: "POST" });
 }
 
+/** Delete one terminal message from this app transcript (204). */
+export function deleteMessage(
+  sessionId: string,
+  messageId: string,
+): Promise<void> {
+  return apiFetchEmpty(`/sessions/${sessionId}/messages/${messageId}`, {
+    method: "DELETE",
+  });
+}
+
 /** Re-send a turn as the next attempt (202). */
 export function retryMessage(
   sessionId: string,

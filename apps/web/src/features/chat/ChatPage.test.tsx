@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { act, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { http, HttpResponse } from "msw";
@@ -34,6 +34,7 @@ interface FakeChat {
   prompts: Array<Record<string, unknown>>;
   interrupts: string[];
   retries: string[];
+  deleted: string[];
   failNextPrompt: boolean;
   /** One-shot structured COR-07 failure for the next prompt. */
   nextPromptError: { status: number; code: string; message: string; retryAfter?: string } | null;
@@ -96,6 +97,7 @@ function installFake(): FakeChat {
     prompts: [],
     interrupts: [],
     retries: [],
+    deleted: [],
     failNextPrompt: false,
     nextPromptError: null,
     turn: 0,
@@ -187,6 +189,12 @@ function installFake(): FakeChat {
           break;
         }
       }
+      return new HttpResponse(null, { status: 204 });
+    }),
+    http.delete(`/api/v1/sessions/${SESSION_ID}/messages/:messageId`, ({ params }) => {
+      const messageId = String(params.messageId);
+      fake.deleted.push(messageId);
+      fake.transcript = fake.transcript.filter((message) => message.id !== messageId);
       return new HttpResponse(null, { status: 204 });
     }),
     http.post(`/api/v1/sessions/${SESSION_ID}/retry`, async ({ request }) => {
@@ -528,5 +536,22 @@ describe("ChatPage", () => {
     expect(warning).toBeVisible();
     expect(warning).toHaveTextContent("project context not applied");
     expect(screen.getByText("Q1 Research")).toBeVisible();
+  });
+
+  it("deletes an individual message after confirmation", async () => {
+    const fake = installFake();
+    const user = userEvent.setup();
+    const message = userMessage("0192f0c0-0000-7000-8000-0000000000d1", "old test clutter");
+    fake.transcript.push(message);
+    const confirmDelete = vi.spyOn(window, "confirm").mockReturnValue(true);
+    renderChat();
+
+    expect(await screen.findByText("old test clutter")).toBeVisible();
+    await user.click(screen.getByRole("button", { name: "Delete message" }));
+
+    await waitFor(() => expect(screen.queryByText("old test clutter")).not.toBeInTheDocument());
+    expect(fake.deleted).toEqual([message.id]);
+    expect(confirmDelete).toHaveBeenCalledWith("Delete this message from this conversation?");
+    confirmDelete.mockRestore();
   });
 });

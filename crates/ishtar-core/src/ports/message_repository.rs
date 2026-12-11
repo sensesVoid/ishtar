@@ -243,6 +243,10 @@ pub trait MessageRepository: Send + Sync {
         update: OpenUiPartUpdate,
     ) -> Result<MessagePart, RepoError>;
 
+    /// Delete one terminal message's visible content and parts. A tombstone
+    /// prevents OpenCode mirror reconciliation from restoring it.
+    async fn delete_message(&self, session_id: Uuid, message_id: Uuid) -> Result<bool, RepoError>;
+
     /// Reconcile one gateway message into the store: create it (with
     /// `message.started` plus a terminal event when applicable) or update
     /// its model/status/parts in place. Terminal local states are never

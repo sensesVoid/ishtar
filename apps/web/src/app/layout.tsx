@@ -1,10 +1,12 @@
-import { Activity, Archive, Bot, Brain, CalendarClock, FolderKanban, History, KeyRound, LayoutDashboard, MessageSquare, PlayCircle, Plug, Puzzle, Workflow } from "lucide-react";
+import { Activity, Archive, Bot, Brain, CalendarClock, FolderKanban, History, KeyRound, LayoutDashboard, MessageSquare, Moon, PlayCircle, Plug, Puzzle, Sun, Workflow } from "lucide-react";
 import { useQuery } from "@tanstack/react-query";
+import { useEffect, useState } from "react";
 import { NavLink, Outlet } from "react-router-dom";
 
 import { useEventStreamContext } from "@/app/event-stream";
 import { listApprovals, pollInterval, useExecutionLiveInvalidation } from "@/features/executions/api";
 import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
 import { apiFetch } from "@/lib/api";
 import { healthSchema } from "@/lib/schemas";
 import { cn } from "@/lib/utils";
@@ -32,9 +34,29 @@ const STREAM_LABEL: Record<string, string> = {
   closed: "Reconnecting…",
 };
 
+const THEME_KEY = "ishtar-theme";
+
+function persistedDarkMode(): boolean {
+  try {
+    return window.localStorage.getItem(THEME_KEY) === "dark";
+  } catch {
+    return false;
+  }
+}
+
 /** Application shell: sidebar navigation plus a status header. */
 export function Layout() {
   const { status } = useEventStreamContext();
+  const [darkMode, setDarkMode] = useState(persistedDarkMode);
+
+  useEffect(() => {
+    document.documentElement.classList.toggle("dark", darkMode);
+    try {
+      window.localStorage.setItem(THEME_KEY, darkMode ? "dark" : "light");
+    } catch {
+      // Theme preference is optional when storage is unavailable.
+    }
+  }, [darkMode]);
   const health = useQuery({
     queryKey: ["health"],
     queryFn: () => apiFetch("/health", healthSchema),
@@ -57,8 +79,9 @@ export function Layout() {
   return (
     <div className="flex min-h-screen">
       <aside className="flex w-56 flex-col border-r bg-muted/30">
-        <div className="flex h-14 items-center border-b px-4 text-lg font-semibold">
-          ISHTAR
+        <div className="flex h-14 items-center gap-2 border-b px-4 text-lg font-semibold">
+          <img src="/Ishtar.png" alt="" className="h-8 w-8 shrink-0 object-contain" />
+          <span>ISHTAR</span>
         </div>
         <nav className="flex flex-1 flex-col gap-1 p-2">
           {NAV.map(({ to, label, icon: Icon, end }) => (
@@ -93,6 +116,17 @@ export function Layout() {
 
       <div className="flex min-w-0 flex-1 flex-col">
         <header className="flex h-14 items-center justify-end gap-3 border-b px-6">
+          <Button
+            type="button"
+            variant="ghost"
+            size="icon"
+            aria-label={darkMode ? "Switch to light mode" : "Switch to dark mode"}
+            aria-pressed={darkMode}
+            title={darkMode ? "Switch to light mode" : "Switch to dark mode"}
+            onClick={() => setDarkMode((current) => !current)}
+          >
+            {darkMode ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
+          </Button>
           <span className="text-sm text-muted-foreground">API</span>
           <Badge
             variant={apiState === "up" ? "secondary" : "destructive"}

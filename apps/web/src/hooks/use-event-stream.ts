@@ -32,6 +32,7 @@ export const EVENT_TYPES = [
   "message.delta",
   "message.completed",
   "message.failed",
+  "message.deleted",
   "generation.started",
   "generation.delta",
   "generation.completed",

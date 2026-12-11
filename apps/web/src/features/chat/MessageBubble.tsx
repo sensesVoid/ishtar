@@ -1,5 +1,5 @@
 import { useRef, type ComponentPropsWithoutRef } from "react";
-import { Bot, Brain, RotateCcw, TriangleAlert, User } from "lucide-react";
+import { Bot, Brain, RotateCcw, Trash2, TriangleAlert, User } from "lucide-react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import rehypeHighlight from "rehype-highlight";
@@ -36,6 +36,8 @@ export interface MessageBubbleProps {
   /** Retry this turn (failed/interrupted assistant messages, error parts). */
   onRetry?: (message: ChatMessage) => void;
   retryPending?: boolean;
+  /** Delete this message from the app transcript. */
+  onDelete?: (message: ChatMessage) => void;
 }
 
 /** Format an ISO timestamp as a short local date/time. */
@@ -259,7 +261,12 @@ const STATUS_LABEL: Record<ChatMessage["status"], string> = {
  * badges, and its ordered parts (markdown text/reasoning, collapsible
  * tool calls, and error cards with retry).
  */
-export function MessageBubble({ message, onRetry, retryPending = false }: MessageBubbleProps) {
+export function MessageBubble({
+  message,
+  onRetry,
+  retryPending = false,
+  onDelete,
+}: MessageBubbleProps) {
   const isUser = message.role === "user";
   const streaming = isStreaming(message);
   const showRetry =
@@ -408,6 +415,23 @@ export function MessageBubble({ message, onRetry, retryPending = false }: Messag
               >
                 <RotateCcw className="h-3.5 w-3.5" />
                 Retry
+              </Button>
+            </div>
+          ) : null}
+
+          {onDelete && !streaming ? (
+            <div className={cn("mt-1", isUser && "text-right")}>
+              <Button
+                type="button"
+                size="sm"
+                variant="ghost"
+                className="h-7 px-2 text-muted-foreground hover:text-destructive"
+                aria-label="Delete message"
+                title="Delete message"
+                onClick={() => onDelete(message)}
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+                Delete
               </Button>
             </div>
           ) : null}

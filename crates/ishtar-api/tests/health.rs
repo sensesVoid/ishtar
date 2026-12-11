@@ -232,6 +232,14 @@ impl MessageRepository for NoMessages {
         Err(RepoError::Database("no messages in health tests".into()))
     }
 
+    async fn delete_message(
+        &self,
+        _session_id: Uuid,
+        _message_id: Uuid,
+    ) -> Result<bool, RepoError> {
+        Ok(false)
+    }
+
     async fn mirror_message(
         &self,
         _session_id: Uuid,

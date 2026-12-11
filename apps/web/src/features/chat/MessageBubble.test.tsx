@@ -346,3 +346,21 @@ describe("MessageBubble markdown", () => {
     expect(part).toHaveTextContent("rate_limited");
   });
 });
+
+describe("Message deletion", () => {
+  it("offers per-message delete for completed messages", async () => {
+    const user = userEvent.setup();
+    const onDelete = vi.fn();
+    const message = makeMessage({ id: MESSAGE_ID, status: "completed" });
+    render(<MessageBubble message={message} onDelete={onDelete} />);
+
+    await user.click(screen.getByRole("button", { name: "Delete message" }));
+
+    expect(onDelete).toHaveBeenCalledWith(message);
+  });
+
+  it("does not offer delete while streaming", () => {
+    render(<MessageBubble message={makeMessage({ status: "streaming" })} onDelete={vi.fn()} />);
+    expect(screen.queryByRole("button", { name: "Delete message" })).not.toBeInTheDocument();
+  });
+});

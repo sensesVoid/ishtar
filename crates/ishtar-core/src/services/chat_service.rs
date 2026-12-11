@@ -441,6 +441,21 @@ impl ChatService {
         }
     }
 
+    /// Delete one terminal message from this conversation without removing it
+    /// from any separate upstream session history.
+    pub async fn delete_message(
+        &self,
+        session_id: Uuid,
+        message_id: Uuid,
+    ) -> Result<(), ChatServiceError> {
+        self.load_session(session_id).await?;
+        if self.messages.delete_message(session_id, message_id).await? {
+            Ok(())
+        } else {
+            Err(ChatServiceError::NotFound)
+        }
+    }
+
     /// Fetch one message (with parts) belonging to a session.
     pub async fn get_message(
         &self,

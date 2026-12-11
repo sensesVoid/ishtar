@@ -26,7 +26,7 @@ use uuid::Uuid;
 use crate::tx::{AppendedEvent, NewEventRow, append_event};
 
 const MESSAGE_COLUMNS: &str = "id, session_id, opencode_message_id, role, status, \
-    model_provider, model_id, attempt, output_mode, content, metadata, created_at";
+    model_provider, model_id, attempt, output_mode, content, metadata, created_at, deleted_at";
 const PART_COLUMNS: &str = "id, message_id, ordinal, part_type, content, metadata, created_at";
 
 #[derive(sqlx::FromRow)]
@@ -43,6 +43,7 @@ struct MessageRow {
     content: Value,
     metadata: Value,
     created_at: DateTime<Utc>,
+    deleted_at: Option<DateTime<Utc>>,
 }
 
 impl MessageRow {
@@ -359,7 +360,7 @@ impl MessageRepository for PgMessageRepository {
 
     async fn get_message(&self, id: Uuid) -> Result<Option<Message>, RepoError> {
         let row = sqlx::query_as::<_, MessageRow>(&format!(
-            "SELECT {MESSAGE_COLUMNS} FROM messages WHERE id = $1"
+            "SELECT {MESSAGE_COLUMNS} FROM messages WHERE id = $1 AND deleted_at IS NULL"
         ))
         .bind(id)
         .fetch_optional(&self.pool)
@@ -381,7 +382,7 @@ impl MessageRepository for PgMessageRepository {
 
     async fn list_messages(&self, session_id: Uuid) -> Result<Vec<MessageWithParts>, RepoError> {
         let rows = sqlx::query_as::<_, MessageRow>(&format!(
-            "SELECT {MESSAGE_COLUMNS} FROM messages WHERE session_id = $1 \
+            "SELECT {MESSAGE_COLUMNS} FROM messages WHERE session_id = $1 AND deleted_at IS NULL \
              ORDER BY created_at ASC, id ASC"
         ))
         .bind(session_id)
@@ -957,6 +958,56 @@ impl MessageRepository for PgMessageRepository {
             .await
     }
 
+    async fn delete_message(&self, session_id: Uuid, message_id: Uuid) -> Result<bool, RepoError> {
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        let existing = sqlx::query_as::<_, MessageRow>(&format!(
+            "SELECT {MESSAGE_COLUMNS} FROM messages WHERE id = $1 FOR UPDATE"
+        ))
+        .bind(message_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db_err)?;
+
+        let Some(row) = existing else {
+            return Ok(false);
+        };
+        if row.session_id != session_id {
+            return Ok(false);
+        }
+        if row.deleted_at.is_some() {
+            return Ok(true);
+        }
+        if !MessageStatus::from_db(&row.status).is_terminal() {
+            return Err(RepoError::Conflict(
+                "only completed, failed, or interrupted messages can be deleted".to_owned(),
+            ));
+        }
+
+        sqlx::query("DELETE FROM message_parts WHERE message_id = $1")
+            .bind(message_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
+        sqlx::query(
+            "UPDATE messages SET content = '{}'::jsonb, metadata = '{}'::jsonb, deleted_at = now() \
+             WHERE id = $1",
+        )
+        .bind(message_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+
+        let event = event_row(
+            "message.deleted",
+            session_id,
+            json!({ "message_id": message_id, "session_id": session_id }),
+        );
+        let appended = append_event(&mut *tx, &event).await.map_err(db_err)?;
+        tx.commit().await.map_err(db_err)?;
+        self.publish(&event, &appended);
+        Ok(true)
+    }
+
     async fn mirror_message(
         &self,
         session_id: Uuid,
@@ -1057,6 +1108,7 @@ impl MessageRepository for PgMessageRepository {
                 }
                 message
             }
+            Some(row) if row.deleted_at.is_some() => row.into_domain(),
             Some(row) => {
                 let existing = row.into_domain();
                 let parts = select_parts(&mut *tx, existing.id).await.map_err(db_err)?;

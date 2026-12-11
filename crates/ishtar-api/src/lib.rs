@@ -130,7 +130,7 @@ pub fn router(state: AppState) -> Router {
         )
         .route(
             "/api/v1/sessions/{id}/messages/{message_id}",
-            get(messages::get),
+            get(messages::get).delete(messages::delete_message),
         )
         .route(
             "/api/v1/messages/{id}/parts/{part_id}",

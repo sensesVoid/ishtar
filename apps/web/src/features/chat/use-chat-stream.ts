@@ -3,7 +3,13 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 
 import { useEventStreamContext } from "@/app/event-stream";
 
-import { interruptSession, listMessages, promptMessage, retryMessage } from "@/features/chat/api";
+import {
+  deleteMessage as deleteMessageRequest,
+  interruptSession,
+  listMessages,
+  promptMessage,
+  retryMessage,
+} from "@/features/chat/api";
 import {
   chatEventDataSchema,
   isStreaming,
@@ -23,6 +29,7 @@ const CHAT_EVENT_TYPES = new Set([
   "message.delta",
   "message.completed",
   "message.failed",
+  "message.deleted",
   "tool_call.started",
   "tool_call.completed",
   "tool_call.failed",
@@ -49,6 +56,8 @@ export interface UseChatStreamResult {
   stop: () => Promise<void>;
   /** Re-send a failed/interrupted turn as the next attempt. */
   retry: (message: ChatMessage) => Promise<void>;
+  /** Delete one terminal message from this app transcript. */
+  deleteMessage: (messageId: string) => Promise<void>;
   isSending: boolean;
   isStopping: boolean;
   isRetrying: boolean;
@@ -494,6 +503,17 @@ export function useChatStream(sessionId: string | undefined): UseChatStreamResul
         continue;
       }
 
+      if (event.type === "message.deleted") {
+        const messageId = data.message_id ?? data.id;
+        if (messageId) {
+          queryClient.setQueryData<ChatMessage[]>(key, (prev) =>
+            prev ? prev.filter((message) => message.id !== messageId) : prev,
+          );
+          void queryClient.invalidateQueries({ queryKey: key });
+        }
+        continue;
+      }
+
       if (event.type === "message.started") {
         queryClient.setQueryData<ChatMessage[]>(key, (prev) =>
           prev ? applyStarted(prev, data, event.occurred_at) : prev,
@@ -688,6 +708,21 @@ export function useChatStream(sessionId: string | undefined): UseChatStreamResul
     await interruptMutation.mutateAsync();
   }, [interruptMutation, sessionId]);
 
+  const deleteMessage = useCallback(
+    async (messageId: string) => {
+      if (!sessionId) {
+        return;
+      }
+      await deleteMessageRequest(sessionId, messageId);
+      const key = chatMessagesKey(sessionId);
+      queryClient.setQueryData<ChatMessage[]>(key, (prev) =>
+        prev ? prev.filter((message) => message.id !== messageId) : prev,
+      );
+      await queryClient.invalidateQueries({ queryKey: key });
+    },
+    [queryClient, sessionId],
+  );
+
   const retry = useCallback(
     async (message: ChatMessage) => {
       if (!sessionId) {
@@ -721,6 +756,7 @@ export function useChatStream(sessionId: string | undefined): UseChatStreamResul
     send,
     stop,
     retry,
+    deleteMessage,
     isSending: promptMutation.isPending,
     isStopping: interruptMutation.isPending,
     isRetrying: retryMutation.isPending,
