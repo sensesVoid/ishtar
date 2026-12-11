@@ -3,10 +3,9 @@
     Start the local ISHTAR development stack.
 
 .DESCRIPTION
-    - Ensures PostgreSQL is reachable, starting it with Docker Compose if needed.
+    - Ensures PostgreSQL is reachable, starting Docker Desktop and Docker Compose if needed.
     - Ensures `.env` exists (delegates to init-dev.ps1 when missing).
-    - Launches the Rust API (`cargo run -p ishtar-server`) and the Vite web shell
-      (`pnpm --filter web dev`) each in its own PowerShell window.
+    - Builds once, then launches hidden API + Vite web processes without extra terminals.
     - Prints the local web URL with the bearer token pre-seeded.
 
 .EXAMPLE
@@ -31,6 +30,100 @@ $ErrorActionPreference = 'Stop'
 $repoRoot = Split-Path -Parent $PSScriptRoot
 $composeFile = Join-Path $repoRoot 'infrastructure/docker-compose.yml'
 $envFile = Join-Path $repoRoot '.env'
+
+function Start-HiddenProcess {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$FilePath,
+        [string[]]$Arguments = @(),
+        [string]$WorkingDirectory = (Get-Location).Path
+    )
+
+    $startProcessArgs = @{
+        FilePath = $FilePath
+        WorkingDirectory = $WorkingDirectory
+        WindowStyle = 'Hidden'
+        PassThru = $true
+    }
+    if ($Arguments -and $Arguments.Count -gt 0) { $startProcessArgs['ArgumentList'] = $Arguments }
+
+    Start-Process @startProcessArgs
+}
+
+function Find-DockerDesktop {
+    param([string[]]$Candidates)
+
+    if (-not $Candidates) {
+        $programFiles = [Environment]::GetFolderPath('ProgramFiles')
+        $programFilesX86 = [Environment]::GetFolderPath('ProgramFilesX86')
+        $localAppData = [Environment]::GetFolderPath('LocalApplicationData')
+        $Candidates = @(
+            (Join-Path $programFiles 'Docker\Docker\Docker Desktop.exe'),
+            (Join-Path $programFilesX86 'Docker\Docker\Docker Desktop.exe'),
+            (Join-Path $localAppData 'Docker\Docker\Docker Desktop.exe')
+        )
+    }
+
+    foreach ($candidate in $Candidates) {
+        if ($candidate -and (Test-Path -LiteralPath $candidate)) { return $candidate }
+    }
+    return $null
+}
+
+function Test-DockerDaemon {
+    $previousErrorActionPreference = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        & docker info *> $null
+        return $LASTEXITCODE -eq 0
+    }
+    catch { return $false }
+    finally { $ErrorActionPreference = $previousErrorActionPreference }
+}
+
+function Start-DockerDesktopIfAvailable {
+    if (Test-DockerDaemon) { return }
+
+    $dockerDesktop = Find-DockerDesktop
+    if (-not $dockerDesktop) {
+        throw 'Docker daemon is not running. Start Docker Desktop or start PostgreSQL 16 manually.'
+    }
+
+    Write-Host 'Starting Docker Desktop...'
+    Start-Process -FilePath $dockerDesktop
+    $deadline = (Get-Date).AddSeconds(90)
+    while ((Get-Date) -lt $deadline) {
+        if (Test-DockerDaemon) { return }
+        Start-Sleep -Seconds 2
+    }
+    throw 'Docker Desktop did not become ready within 90 seconds.'
+}
+
+function Invoke-Native {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$FilePath,
+        [string[]]$Arguments = @(),
+        [string]$Failure = 'Native command failed.'
+    )
+
+    $previousErrorActionPreference = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $output = @(& $FilePath @Arguments 2>&1)
+        $exitCode = $LASTEXITCODE
+        if ($null -eq $exitCode) { $exitCode = 0 }
+        if ($exitCode -ne 0) {
+            if ($output.Count -gt 0) {
+                $output | ForEach-Object { Write-Output $_.ToString() }
+            }
+            throw "$Failure (exit code $exitCode)"
+        }
+    }
+    finally {
+        $ErrorActionPreference = $previousErrorActionPreference
+    }
+}
 
 function Test-Port {
     param(
@@ -62,11 +155,12 @@ if (-not $SkipPostgres) {
         if (-not (Get-Command docker -ErrorAction SilentlyContinue)) {
             throw "PostgreSQL is not reachable on 5432 and docker is not installed. Start PostgreSQL 16 manually or install Docker Desktop."
         }
+        Start-DockerDesktopIfAvailable
         Write-Host 'Starting PostgreSQL via Docker Compose...'
-        docker compose -f $composeFile up -d postgres
-        if ($LASTEXITCODE -ne 0) {
-            throw "docker compose up -d postgres failed with exit code $LASTEXITCODE"
-        }
+        Invoke-Native `
+            -FilePath 'docker' `
+            -Arguments @('compose', '-f', $composeFile, 'up', '-d', 'postgres') `
+            -Failure 'docker compose up -d postgres failed.'
 
         $deadline = (Get-Date).AddSeconds(90)
         while ((Get-Date) -lt $deadline) {
@@ -112,21 +206,52 @@ if ([string]::IsNullOrWhiteSpace($token)) {
     throw "ISHTAR_AUTH_TOKEN is empty in .env. Run ./scripts/init-dev.ps1."
 }
 
-# 4. Launch the API and web shell in separate windows.
-$apiWindow = Start-Process -FilePath 'powershell' `
-    -ArgumentList '-NoExit', '-Command', 'cargo run -p ishtar-server' `
-    -WorkingDirectory $repoRoot -PassThru
+# 4. Build once, then launch hidden API and web processes (no extra terminals).
+Invoke-Native `
+    -FilePath 'cargo' `
+    -Arguments @('build', '-p', 'ishtar-server', '-p', 'ishtar-worker') `
+    -Failure 'Rust build failed.'
 
-$webWindow = Start-Process -FilePath 'powershell' `
-    -ArgumentList '-NoExit', '-Command', 'pnpm --filter web dev' `
-    -WorkingDirectory $repoRoot -PassThru
+$cargoTargetDir = [Environment]::GetEnvironmentVariable('CARGO_TARGET_DIR', 'Process')
+if ([string]::IsNullOrWhiteSpace($cargoTargetDir)) {
+    $cargoTargetDir = Join-Path $repoRoot 'target'
+}
+elseif (-not [IO.Path]::IsPathRooted($cargoTargetDir)) {
+    $cargoTargetDir = Join-Path $repoRoot $cargoTargetDir
+}
+$serverBinary = Join-Path $cargoTargetDir 'debug\ishtar-server.exe'
+if (-not (Test-Path -LiteralPath $serverBinary)) { throw 'Built API binary was not found.' }
+
+$apiProcess = Start-HiddenProcess `
+    -FilePath $serverBinary `
+    -WorkingDirectory $repoRoot
+
+$pnpm = (Get-Command pnpm -ErrorAction Stop).Source
+$pnpmDir = Split-Path -Parent $pnpm
+$pnpmExtension = [IO.Path]::GetExtension($pnpm).ToLowerInvariant()
+$webArguments = @('--filter', 'web', 'dev')
+$pnpmCmd = Join-Path $pnpmDir 'pnpm.cmd'
+
+if ($pnpmExtension -eq '.cmd' -or $pnpmExtension -eq '.exe') {
+    $webProcess = Start-HiddenProcess -FilePath $pnpm -Arguments $webArguments -WorkingDirectory $repoRoot
+}
+elseif ($pnpmExtension -eq '.ps1' -and (Test-Path -LiteralPath $pnpmCmd)) {
+    $webProcess = Start-HiddenProcess -FilePath $pnpmCmd -Arguments $webArguments -WorkingDirectory $repoRoot
+}
+elseif ($pnpmExtension -eq '.ps1') {
+    $pnpmArguments = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $pnpm) + $webArguments
+    $webProcess = Start-HiddenProcess -FilePath 'powershell' -Arguments $pnpmArguments -WorkingDirectory $repoRoot
+}
+else {
+    $webProcess = Start-HiddenProcess -FilePath $pnpm -Arguments $webArguments -WorkingDirectory $repoRoot
+}
 
 Write-Host ''
-Write-Host 'ISHTAR development stack starting:'
-Write-Host "  API  (cargo run -p ishtar-server)  window PID $($apiWindow.Id)"
-Write-Host "  Web  (pnpm --filter web dev)       window PID $($webWindow.Id)"
+Write-Host 'ISHTAR development stack starting in hidden background processes:'
+Write-Host "  API  PID $($apiProcess.Id)"
+Write-Host "  Web  PID $($webProcess.Id)"
 Write-Host ''
 Write-Host 'When both are ready, open:'
 Write-Host "  http://localhost:5173/?token=$token"
 Write-Host ''
-Write-Host 'Stop each service with Ctrl+C in its window.'
+Write-Host 'No separate API or web terminal was opened.'

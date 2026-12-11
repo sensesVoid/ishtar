@@ -51,6 +51,32 @@ if ($showHelp) {
     return
 }
 
+function Invoke-Native {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$FilePath,
+        [string[]]$Arguments = @(),
+        [string]$Failure = 'Native command failed.'
+    )
+
+    $previousErrorActionPreference = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $output = @(& $FilePath @Arguments 2>&1)
+        $exitCode = $LASTEXITCODE
+        if ($null -eq $exitCode) { $exitCode = 0 }
+        if ($exitCode -ne 0) {
+            if ($output.Count -gt 0) {
+                $output | ForEach-Object { Write-Output $_.ToString() }
+            }
+            throw "$Failure (exit code $exitCode)"
+        }
+    }
+    finally {
+        $ErrorActionPreference = $previousErrorActionPreference
+    }
+}
+
 function Test-Url {
     param([string]$Uri)
     try {
@@ -88,10 +114,16 @@ function Get-DotEnvValue {
 }
 
 function Wait-Until {
-    param([scriptblock]$Condition, [int]$Seconds = 120, [string]$Failure)
+    param(
+        [scriptblock]$Condition,
+        [int]$Seconds = 120,
+        [string]$Failure,
+        [scriptblock]$StopIf
+    )
     $deadline = (Get-Date).AddSeconds($Seconds)
     while ((Get-Date) -lt $deadline) {
         if (& $Condition) { return }
+        if ($StopIf -and (& $StopIf)) { throw $Failure }
         Start-Sleep -Milliseconds 500
     }
     throw $Failure
@@ -106,16 +138,21 @@ function Ensure-MemGods {
     }
 
     $version = $null
+    $previousErrorActionPreference = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
     try {
         $versionOutput = & $python -c "import importlib.metadata; print(importlib.metadata.version('mem_gods'))" 2>$null
         if ($LASTEXITCODE -eq 0) { $version = ($versionOutput | Out-String).Trim() }
     }
     catch { $version = $null }
+    finally { $ErrorActionPreference = $previousErrorActionPreference }
 
     if ($version -ne '1.0.2') {
         Write-Output 'Installing pinned Mem_Gods 1.0.2 for Python...'
-        & $python -m pip install 'mem_gods==1.0.2'
-        if ($LASTEXITCODE -ne 0) { throw 'Could not install pinned mem_gods==1.0.2.' }
+        Invoke-Native `
+            -FilePath $python `
+            -Arguments @('-m', 'pip', 'install', 'mem_gods==1.0.2') `
+            -Failure 'Could not install pinned mem_gods==1.0.2.'
     }
 }
 
@@ -154,7 +191,14 @@ function Find-OpenCodeService {
     if (-not (Get-Command opencode -ErrorAction SilentlyContinue)) { return $null }
 
     $stateDir = $null
-    try { $stateDir = (opencode debug paths state | Out-String).Trim() } catch { $stateDir = $null }
+    $previousErrorActionPreference = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $stateOutput = @(opencode debug paths state 2>$null)
+        if ($LASTEXITCODE -eq 0) { $stateDir = ($stateOutput | Out-String).Trim() }
+    }
+    catch { $stateDir = $null }
+    finally { $ErrorActionPreference = $previousErrorActionPreference }
     if ([string]::IsNullOrWhiteSpace($stateDir)) {
         $userProfile = [Environment]::GetFolderPath('UserProfile')
         if ([string]::IsNullOrWhiteSpace($userProfile)) { $userProfile = $HOME }
@@ -238,29 +282,66 @@ function Start-OpenCodeIfLocal {
     Wait-Until -Condition { Test-OpenCode -BaseUrl $baseUrl -Token $token } -Seconds 90 -Failure "OpenCode server did not become ready at $baseUrl."
 }
 
+function Stop-IshtarStartupProcesses {
+    Get-Process ishtar-server,ishtar-worker -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+
+    $repoRootPattern = [regex]::Escape($repoRoot)
+    Get-CimInstance Win32_Process -Filter "Name='node.exe'" -ErrorAction SilentlyContinue |
+        Where-Object { $_.CommandLine -match "$repoRootPattern.*vite" } |
+        ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+}
+
 function Start-IshtarApp {
     $apiUp = Test-Url $apiHealthUrl
     $webUp = Test-Url $webUrl
+    $startedApp = $false
 
-    if (-not $apiUp -and -not $webUp) {
-        $devScript = Join-Path $PSScriptRoot 'dev.ps1'
-        & $devScript -PreserveOpenCodeAuthToken -PreserveOpenCodeBaseUrl *> $null
-    }
-    elseif (-not $apiUp -or -not $webUp) {
-        throw 'Only one of API/web is running; stop the partial instance before launching ISHTAR.'
-    }
+    try {
+        if (-not $apiUp -and -not $webUp) {
+            $startedApp = $true
+            $devScript = Join-Path $PSScriptRoot 'dev.ps1'
+            & $devScript -PreserveOpenCodeAuthToken -PreserveOpenCodeBaseUrl *> $null
+        }
+        elseif (-not $apiUp -or -not $webUp) {
+            throw 'Only one of API/web is running; stop the partial instance before launching ISHTAR.'
+        }
 
-    Wait-Until -Condition { Test-Url $apiHealthUrl } -Seconds 300 -Failure 'ISHTAR API did not become ready.'
-    Wait-Until -Condition { Test-Url $webUrl } -Seconds 120 -Failure 'ISHTAR web did not become ready.'
+        Wait-Until `
+            -Condition { Test-Url $apiHealthUrl } `
+            -Seconds 300 `
+            -Failure 'ISHTAR API did not become ready; API process exited. Check database migration checksums and startup errors.' `
+            -StopIf { -not (Get-Process ishtar-server -ErrorAction SilentlyContinue) }
+        Wait-Until -Condition { Test-Url $webUrl } -Seconds 120 -Failure 'ISHTAR web did not become ready.'
+    }
+    catch {
+        if ($startedApp) { Stop-IshtarStartupProcesses }
+        throw
+    }
 }
 
 function Start-IshtarWorker {
     if (Get-Process ishtar-worker -ErrorAction SilentlyContinue) { return }
 
-    $workerCommand = 'Set-Location "' + $repoRoot + '"; cargo run -p ishtar-worker'
-    Start-Process -FilePath 'powershell' `
-        -ArgumentList @('-NoProfile', '-Command', $workerCommand) `
-        -WorkingDirectory $repoRoot -WindowStyle Hidden
+    $cargoTargetDir = [Environment]::GetEnvironmentVariable('CARGO_TARGET_DIR', 'Process')
+    if ([string]::IsNullOrWhiteSpace($cargoTargetDir)) {
+        $cargoTargetDir = Join-Path $repoRoot 'target'
+    }
+    elseif (-not [IO.Path]::IsPathRooted($cargoTargetDir)) {
+        $cargoTargetDir = Join-Path $repoRoot $cargoTargetDir
+    }
+    $workerBinary = Join-Path $cargoTargetDir 'debug\ishtar-worker.exe'
+
+    if (-not (Test-Path -LiteralPath $workerBinary)) {
+        Invoke-Native `
+            -FilePath 'cargo' `
+            -Arguments @('build', '-p', 'ishtar-worker') `
+            -Failure 'Worker build failed.'
+    }
+
+    Start-Process `
+        -FilePath $workerBinary `
+        -WorkingDirectory $repoRoot `
+        -WindowStyle Hidden
 }
 
 function Find-StandaloneBrowser {
@@ -330,8 +411,7 @@ if (-not (Test-Path -LiteralPath $envFile)) {
 }
 
 if (-not (Test-Path -LiteralPath (Join-Path $repoRoot 'node_modules'))) {
-    & pnpm install
-    if ($LASTEXITCODE -ne 0) { throw 'pnpm install failed.' }
+    Invoke-Native -FilePath 'pnpm' -Arguments @('install') -Failure 'pnpm install failed.'
 }
 
 Ensure-MemGods
