@@ -285,14 +285,14 @@ fn assert_no_secret_leaks(body: &Value) {
 }
 
 #[sqlx::test]
-async fn migration_tail_is_20_and_connections_tables_exist(pool: PgPool) {
+async fn migration_tail_is_22_and_connections_tables_exist(pool: PgPool) {
     MIGRATOR.run(&pool).await.unwrap();
     let max: i64 = sqlx::query_scalar("SELECT MAX(version) FROM _sqlx_migrations")
         .fetch_one(&pool)
         .await
         .unwrap();
-    // EXT-06 added 0021_audit_chain after this test's 0020 tail.
-    assert_eq!(max, 21);
+    // Message deletion added 0022_message_deletion after EXT-06's tail.
+    assert_eq!(max, 22);
     for table in ["credentials", "connections"] {
         let exists: Option<String> = sqlx::query_scalar("SELECT to_regclass($1)::text")
             .bind(format!("public.{table}"))
